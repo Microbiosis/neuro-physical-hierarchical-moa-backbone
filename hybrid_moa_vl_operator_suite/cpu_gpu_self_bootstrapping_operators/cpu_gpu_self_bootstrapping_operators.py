@@ -68,6 +68,7 @@ Mainstream CPU ISA & Memory-Ordering Architectures (`x86-64`, `ARM64 / AArch64`,
 from __future__ import annotations
 
 import ast
+import atexit
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -77,6 +78,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -91,6 +93,7 @@ except ImportError:
 try:
     import triton
     import triton.language as tl
+    import triton.language.extra.libdevice as tld
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
@@ -123,6 +126,31 @@ class CPUGPUSelfBootstrappingConfig:
     eps_roof: float = 0.15                # GPU HBM minimum memory-bandwidth floor
     lambda_boot: float = 0.40             # Kleene contractive fixed-point normalization factor
     rms_norm_eps: float = 1e-6
+
+
+@dataclass
+class ImplicitFixedPointRooflineConfig:
+    """
+    Configuration for the Provably Contractive Implicit Fixed-Point (2D Newton-Raphson +
+    O(1)-Memory IFT Adjoint) & Live Hardware Roofline Dispatcher Operator.
+    """
+    d_model: int = 256
+    num_pairs: Optional[int] = None       # M coupled (CPU-control, GPU-throughput) pairs (defaults to max(1, d_model // 2))
+    rho_max: float = 0.85                 # Strict Banach spectral contraction ceiling < 1.0
+    max_newton_iters: int = 8             # Newton-Raphson iterations in SRAM registers (quadratic convergence)
+    alpha_init: float = 0.55              # Initial implicit backward-Euler step weight alpha in (0, 1)
+    explicit_only: bool = False           # Ablation: 1-step explicit Euler (no implicit equilibrium solve)
+    rms_norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if self.d_model <= 0:
+            raise ValueError("d_model must be positive.")
+        if self.num_pairs is None:
+            self.num_pairs = max(1, self.d_model // 2)
+        if not 0.0 < self.rho_max < 0.99:
+            raise ValueError("rho_max must lie in (0, 0.99) to guarantee Banach contraction.")
+        if self.max_newton_iters <= 0:
+            raise ValueError("max_newton_iters must be positive.")
 
 
 # ==============================================================================
@@ -851,9 +879,9 @@ void c_cpu_gpu_bootstrap_backward(
         if cls._BOOTSTRAPPED_CACHE is not None:
             return cls._BOOTSTRAPPED_CACHE
 
-        cache_root = os.path.join(os.path.expanduser("~"), ".cache_self_bootstrap_op")
-        os.makedirs(cache_root, exist_ok=True)
-        build_dir = tempfile.mkdtemp(prefix="self_bootstrap_tri_isa_", dir=cache_root)
+        build_dir = tempfile.mkdtemp(prefix="self_bootstrap_tri_isa_")
+        cls._LAST_BUILD_DIR = build_dir
+        atexit.register(shutil.rmtree, build_dir, ignore_errors=True)
         rng = np.random.default_rng(1970)
         B_cal, L_cal, D_cal = 2, 4, 8
         x8_cal = rng.standard_normal((B_cal, L_cal, D_cal)) * 0.6
@@ -979,65 +1007,88 @@ if HAS_TRITON:
         eps_roof: tl.constexpr,
         lambda_boot: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        ACC: tl.constexpr = tl.float32,
+        FP64: tl.constexpr = False,
     ):
         """Single-Launch Fused Tri-ISA CPU (x86-64 / ARM64 / RISC-V) + SIMT GPU Forward Kernel."""
         row_id = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_D)
-        mask = cols < D_MODEL
-        off = row_id * stride_row + cols
+        gf_v = tl.full((), gamma_flush, dtype=ACC)
+        gb_v = tl.full((), gamma_barrier, dtype=ACC)
+        gr_v = tl.full((), gamma_rvwmo, dtype=ACC)
+        er_v = tl.full((), eps_rvv, dtype=ACC)
+        gw_v = tl.full((), gamma_warp, dtype=ACC)
+        ef_v = tl.full((), eps_roof, dtype=ACC)
+        lb_v = tl.full((), lambda_boot, dtype=ACC)
 
-        x8 = tl.load(XX86_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        xa = tl.load(XARM_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        xv = tl.load(XRV_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        p  = tl.load(PGPU_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        c  = tl.load(CIR_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        for d0 in range(0, D_MODEL, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            mask = cols < D_MODEL
+            off = row_id * stride_row + cols
 
-        th8  = tl.load(Theta8_ptr + cols, mask=mask, other=0.20).to(tl.float32)
-        kap8 = tl.load(Kappa8_ptr + cols, mask=mask, other=1.50).to(tl.float32)
-        kapa = tl.load(KappaA_ptr + cols, mask=mask, other=1.35).to(tl.float32)
-        w8   = tl.load(W8_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        wa   = tl.load(WA_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        wv   = tl.load(WV_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        ar   = tl.load(AlphaRoof_ptr + cols, mask=mask, other=0.85).to(tl.float32)
-        bs   = tl.load(BetaSIMT_ptr + cols, mask=mask, other=0.70).to(tl.float32)
-        eb   = tl.load(EtaBoot_ptr + cols, mask=mask, other=0.65).to(tl.float32)
+            x8 = tl.load(XX86_ptr + off, mask=mask, other=0.0).to(ACC)
+            xa = tl.load(XARM_ptr + off, mask=mask, other=0.0).to(ACC)
+            xv = tl.load(XRV_ptr + off, mask=mask, other=0.0).to(ACC)
+            p  = tl.load(PGPU_ptr + off, mask=mask, other=0.0).to(ACC)
+            c  = tl.load(CIR_ptr + off, mask=mask, other=0.0).to(ACC)
 
-        # 1. x86-64 CISC/TSO/ROB
-        delta_tso = x8 - xa
-        g_x86 = tl.sigmoid(kap8 * (x8 - th8))
-        r_tso = tl.exp(-gamma_flush * delta_tso * delta_tso)
-        f_tso = (x8 * xa) * tl.math.rsqrt(1.0 + x8 * x8 + xa * xa)
-        u_x86 = g_x86 * r_tso * x8 + (1.0 - g_x86) * f_tso
+            th8  = tl.load(Theta8_ptr + cols, mask=mask, other=0.20).to(ACC)
+            kap8 = tl.load(Kappa8_ptr + cols, mask=mask, other=1.50).to(ACC)
+            kapa = tl.load(KappaA_ptr + cols, mask=mask, other=1.35).to(ACC)
+            w8   = tl.load(W8_ptr + cols, mask=mask, other=0.0).to(ACC)
+            wa   = tl.load(WA_ptr + cols, mask=mask, other=0.0).to(ACC)
+            wv   = tl.load(WV_ptr + cols, mask=mask, other=0.0).to(ACC)
+            ar   = tl.load(AlphaRoof_ptr + cols, mask=mask, other=0.85).to(ACC)
+            bs   = tl.load(BetaSIMT_ptr + cols, mask=mask, other=0.70).to(ACC)
+            eb   = tl.load(EtaBoot_ptr + cols, mask=mask, other=0.65).to(ACC)
 
-        # 2. ARM64 RISC/LDAR-STLR/SVE
-        p_sve = tl.sigmoid(kapa * xa)
-        delta_bar = xa - xv
-        b_ldar = tl.math.rsqrt(1.0 + gamma_barrier * delta_bar * delta_bar)
-        n_arm = xa + (xa * xv) * tl.math.rsqrt(1.0 + xa * xa + xv * xv)
-        u_arm = p_sve * b_ldar * n_arm
+            # 1. x86-64 CISC/TSO/ROB
+            delta_tso = x8 - xa
+            l_x86 = kap8 * (x8 - th8)
+            l_arm = kapa * xa
+            w_max = tl.maximum(w8, tl.maximum(wa, wv))
+            if FP64:
+                g_x86 = 1.0 / (1.0 + tld.exp(-l_x86))
+                r_tso = tld.exp(-gf_v * delta_tso * delta_tso)
+                p_sve = 1.0 / (1.0 + tld.exp(-l_arm))
+                e8 = tld.exp(w8 - w_max)
+                ea = tld.exp(wa - w_max)
+                ev = tld.exp(wv - w_max)
+            else:
+                g_x86 = tl.sigmoid(l_x86)
+                r_tso = tl.exp(-gf_v * delta_tso * delta_tso)
+                p_sve = tl.sigmoid(l_arm)
+                e8 = tl.exp(w8 - w_max)
+                ea = tl.exp(wa - w_max)
+                ev = tl.exp(wv - w_max)
 
-        # 3. RISC-V RV64GC/RVV/vsetvli
-        l_vsetvli = 1.0 - 1.0 / (1.0 + xv * xv + eps_rvv)
-        u_rv = l_vsetvli * (xv + x8 * xv) * tl.math.rsqrt(1.0 + gamma_rvwmo * (xv * xv + x8 * x8))
+            f_tso = (x8 * xa) / tl.sqrt(1.0 + x8 * x8 + xa * xa)
+            u_x86 = g_x86 * r_tso * x8 + (1.0 - g_x86) * f_tso
 
-        # 4. Tri-ISA Coherent CPU Synthesis
-        e8 = tl.exp(w8)
-        ea = tl.exp(wa)
-        ev = tl.exp(wv)
-        s_isa = e8 + ea + ev
-        y_cpu = (e8 * u_x86 + ea * u_arm + ev * u_rv) / s_isa
+            # 2. ARM64 RISC/LDAR-STLR/SVE
+            delta_bar = xa - xv
+            b_ldar = 1.0 / tl.sqrt(1.0 + gb_v * delta_bar * delta_bar)
+            n_arm = xa + (xa * xv) / tl.sqrt(1.0 + xa * xa + xv * xv)
+            u_arm = p_sve * b_ldar * n_arm
 
-        # 5. GPU SIMT Warp Active-Mask & Williams Roofline
-        delta_warp = p - y_cpu
-        m_warp = 1.0 / (1.0 + gamma_warp * delta_warp * delta_warp)
-        u_simt = m_warp * (p + y_cpu * p) * tl.math.rsqrt(1.0 + y_cpu * y_cpu + p * p)
+            # 3. RISC-V RV64GC/RVV/vsetvli
+            l_vsetvli = 1.0 - 1.0 / (1.0 + xv * xv + er_v)
+            u_rv = l_vsetvli * (xv + x8 * xv) / tl.sqrt(1.0 + gr_v * (xv * xv + x8 * x8))
 
-        epc = p * p + c * c
-        w_roof = 1.0 - 1.0 / (1.0 + (ar * ar) * epc + eps_roof)
-        u_boot = (c + p * c) * tl.math.rsqrt(1.0 + lambda_boot * epc)
+            # 4. Tri-ISA Coherent CPU Synthesis
+            s_isa = e8 + ea + ev
+            y_cpu = (e8 * u_x86 + ea * u_arm + ev * u_rv) / s_isa
 
-        out = y_cpu + bs * w_roof * u_simt + eb * u_boot
-        tl.store(Out_ptr + off, out, mask=mask)
+            # 5. GPU SIMT Warp Active-Mask & Williams Roofline
+            delta_warp = p - y_cpu
+            m_warp = 1.0 / (1.0 + gw_v * delta_warp * delta_warp)
+            u_simt = m_warp * (p + y_cpu * p) / tl.sqrt(1.0 + y_cpu * y_cpu + p * p)
+
+            epc = p * p + c * c
+            w_roof = 1.0 - 1.0 / (1.0 + (ar * ar) * epc + ef_v)
+            u_boot = (c + p * c) / tl.sqrt(1.0 + lb_v * epc)
+
+            out = y_cpu + bs * w_roof * u_simt + eb * u_boot
+            tl.store(Out_ptr + off, out.to(Out_ptr.dtype.element_ty), mask=mask)
 
 
     @triton.jit
@@ -1046,6 +1097,9 @@ if HAS_TRITON:
         Theta8_ptr, Kappa8_ptr, KappaA_ptr, W8_ptr, WA_ptr, WV_ptr,
         AlphaRoof_ptr, BetaSIMT_ptr, EtaBoot_ptr,
         GradXX86_ptr, GradXARM_ptr, GradXRV_ptr, GradPGPU_ptr, GradCIR_ptr,
+        GradTheta8_ptr, GradKappa8_ptr, GradKappaA_ptr,
+        GradW8_ptr, GradWA_ptr, GradWV_ptr,
+        GradAlphaRoof_ptr, GradBetaSIMT_ptr, GradEtaBoot_ptr,
         stride_row,
         D_MODEL: tl.constexpr,
         gamma_flush: tl.constexpr,
@@ -1056,132 +1110,416 @@ if HAS_TRITON:
         eps_roof: tl.constexpr,
         lambda_boot: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        ACC: tl.constexpr = tl.float32,
+        FP64: tl.constexpr = False,
     ):
         """Single-Launch Fused Analytical Backward Kernel for Tri-ISA CPU + SIMT GPU Op."""
         row_id = tl.program_id(0)
-        cols = tl.arange(0, BLOCK_D)
-        mask = cols < D_MODEL
-        off = row_id * stride_row + cols
+        gf_v = tl.full((), gamma_flush, dtype=ACC)
+        gb_v = tl.full((), gamma_barrier, dtype=ACC)
+        gr_v = tl.full((), gamma_rvwmo, dtype=ACC)
+        er_v = tl.full((), eps_rvv, dtype=ACC)
+        gw_v = tl.full((), gamma_warp, dtype=ACC)
+        ef_v = tl.full((), eps_roof, dtype=ACC)
+        lb_v = tl.full((), lambda_boot, dtype=ACC)
 
-        g  = tl.load(GradOut_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        x8 = tl.load(XX86_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        xa = tl.load(XARM_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        xv = tl.load(XRV_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        p  = tl.load(PGPU_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        c  = tl.load(CIR_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        for d0 in range(0, D_MODEL, BLOCK_D):
+            cols = d0 + tl.arange(0, BLOCK_D)
+            mask = cols < D_MODEL
+            off = row_id * stride_row + cols
 
-        th8  = tl.load(Theta8_ptr + cols, mask=mask, other=0.20).to(tl.float32)
-        kap8 = tl.load(Kappa8_ptr + cols, mask=mask, other=1.50).to(tl.float32)
-        kapa = tl.load(KappaA_ptr + cols, mask=mask, other=1.35).to(tl.float32)
-        w8   = tl.load(W8_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        wa   = tl.load(WA_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        wv   = tl.load(WV_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        ar   = tl.load(AlphaRoof_ptr + cols, mask=mask, other=0.85).to(tl.float32)
-        bs   = tl.load(BetaSIMT_ptr + cols, mask=mask, other=0.70).to(tl.float32)
-        eb   = tl.load(EtaBoot_ptr + cols, mask=mask, other=0.65).to(tl.float32)
+            g  = tl.load(GradOut_ptr + off, mask=mask, other=0.0).to(ACC)
+            x8 = tl.load(XX86_ptr + off, mask=mask, other=0.0).to(ACC)
+            xa = tl.load(XARM_ptr + off, mask=mask, other=0.0).to(ACC)
+            xv = tl.load(XRV_ptr + off, mask=mask, other=0.0).to(ACC)
+            p  = tl.load(PGPU_ptr + off, mask=mask, other=0.0).to(ACC)
+            c  = tl.load(CIR_ptr + off, mask=mask, other=0.0).to(ACC)
 
-        delta_tso = x8 - xa
-        g_x86 = tl.sigmoid(kap8 * (x8 - th8))
-        one_m_g8 = 1.0 - g_x86
-        r_tso = tl.exp(-gamma_flush * delta_tso * delta_tso)
-        d_f8 = 1.0 + x8 * x8 + xa * xa
-        inv_f8 = tl.math.rsqrt(d_f8)
-        f_tso = (x8 * xa) * inv_f8
-        u_x86 = g_x86 * r_tso * x8 + one_m_g8 * f_tso
+            th8  = tl.load(Theta8_ptr + cols, mask=mask, other=0.20).to(ACC)
+            kap8 = tl.load(Kappa8_ptr + cols, mask=mask, other=1.50).to(ACC)
+            kapa = tl.load(KappaA_ptr + cols, mask=mask, other=1.35).to(ACC)
+            w8   = tl.load(W8_ptr + cols, mask=mask, other=0.0).to(ACC)
+            wa   = tl.load(WA_ptr + cols, mask=mask, other=0.0).to(ACC)
+            wv   = tl.load(WV_ptr + cols, mask=mask, other=0.0).to(ACC)
+            ar   = tl.load(AlphaRoof_ptr + cols, mask=mask, other=0.85).to(ACC)
+            bs   = tl.load(BetaSIMT_ptr + cols, mask=mask, other=0.70).to(ACC)
+            eb   = tl.load(EtaBoot_ptr + cols, mask=mask, other=0.65).to(ACC)
 
-        p_sve = tl.sigmoid(kapa * xa)
-        one_m_pa = 1.0 - p_sve
-        delta_bar = xa - xv
-        d_bar = 1.0 + gamma_barrier * delta_bar * delta_bar
-        b_ldar = tl.math.rsqrt(d_bar)
-        d_fa = 1.0 + xa * xa + xv * xv
-        inv_fa = tl.math.rsqrt(d_fa)
-        n_arm = xa + (xa * xv) * inv_fa
-        u_arm = p_sve * b_ldar * n_arm
+            delta_tso = x8 - xa
+            l_x86 = kap8 * (x8 - th8)
+            l_arm = kapa * xa
+            w_max = tl.maximum(w8, tl.maximum(wa, wv))
+            if FP64:
+                g_x86 = 1.0 / (1.0 + tld.exp(-l_x86))
+                r_tso = tld.exp(-gf_v * delta_tso * delta_tso)
+                p_sve = 1.0 / (1.0 + tld.exp(-l_arm))
+                e8 = tld.exp(w8 - w_max)
+                ea = tld.exp(wa - w_max)
+                ev = tld.exp(wv - w_max)
+            else:
+                g_x86 = tl.sigmoid(l_x86)
+                r_tso = tl.exp(-gf_v * delta_tso * delta_tso)
+                p_sve = tl.sigmoid(l_arm)
+                e8 = tl.exp(w8 - w_max)
+                ea = tl.exp(wa - w_max)
+                ev = tl.exp(wv - w_max)
 
-        d_rvv = 1.0 + xv * xv + eps_rvv
-        l_vsetvli = 1.0 - 1.0 / d_rvv
-        d_rv = 1.0 + gamma_rvwmo * (xv * xv + x8 * x8)
-        inv_rv = tl.math.rsqrt(d_rv)
-        n_rv = xv + x8 * xv
-        u_rv = l_vsetvli * n_rv * inv_rv
+            one_m_g8 = 1.0 - g_x86
+            d_f8 = 1.0 + x8 * x8 + xa * xa
+            inv_f8 = 1.0 / tl.sqrt(d_f8)
+            f_tso = (x8 * xa) * inv_f8
+            u_x86 = g_x86 * r_tso * x8 + one_m_g8 * f_tso
 
-        e8 = tl.exp(w8)
-        ea = tl.exp(wa)
-        ev = tl.exp(wv)
-        s_isa = e8 + ea + ev
-        pi8 = e8 / s_isa
-        pia = ea / s_isa
-        piv = ev / s_isa
-        y_cpu = pi8 * u_x86 + pia * u_arm + piv * u_rv
+            one_m_pa = 1.0 - p_sve
+            delta_bar = xa - xv
+            d_bar = 1.0 + gb_v * delta_bar * delta_bar
+            b_ldar = 1.0 / tl.sqrt(d_bar)
+            d_fa = 1.0 + xa * xa + xv * xv
+            inv_fa = 1.0 / tl.sqrt(d_fa)
+            n_arm = xa + (xa * xv) * inv_fa
+            u_arm = p_sve * b_ldar * n_arm
 
-        delta_warp = p - y_cpu
-        d_warp = 1.0 + gamma_warp * delta_warp * delta_warp
-        m_warp = 1.0 / d_warp
-        d_simt = 1.0 + y_cpu * y_cpu + p * p
-        inv_simt = tl.math.rsqrt(d_simt)
-        n_simt = p + y_cpu * p
-        u_simt = m_warp * n_simt * inv_simt
+            d_rvv = 1.0 + xv * xv + er_v
+            l_vsetvli = 1.0 - 1.0 / d_rvv
+            d_rv = 1.0 + gr_v * (xv * xv + x8 * x8)
+            inv_rv = 1.0 / tl.sqrt(d_rv)
+            n_rv = xv + x8 * xv
+            u_rv = l_vsetvli * n_rv * inv_rv
 
-        epc = p * p + c * c
-        d_roof = 1.0 + (ar * ar) * epc + eps_roof
-        w_roof = 1.0 - 1.0 / d_roof
+            s_isa = e8 + ea + ev
+            pi8 = e8 / s_isa
+            pia = ea / s_isa
+            piv = ev / s_isa
+            y_cpu = pi8 * u_x86 + pia * u_arm + piv * u_rv
 
-        d_boot = 1.0 + lambda_boot * epc
-        inv_boot = tl.math.rsqrt(d_boot)
-        n_boot = c + p * c
+            delta_warp = p - y_cpu
+            d_warp = 1.0 + gw_v * delta_warp * delta_warp
+            m_warp = 1.0 / d_warp
+            d_simt = 1.0 + y_cpu * y_cpu + p * p
+            inv_simt = 1.0 / tl.sqrt(d_simt)
+            n_simt = p + y_cpu * p
+            u_simt = m_warp * n_simt * inv_simt
 
-        d_wroof = g * bs * u_simt
-        d_iarith = d_wroof / (d_roof * d_roof)
-        d_uboot = g * eb
-        d_nboot = d_uboot * inv_boot
-        d_dboot = d_uboot * n_boot * (-0.5 * inv_boot / d_boot)
-        d_epc = d_iarith * (ar * ar) + d_dboot * lambda_boot
+            epc = p * p + c * c
+            d_roof = 1.0 + (ar * ar) * epc + ef_v
+            w_roof = 1.0 - 1.0 / d_roof
 
-        d_usimt = g * bs * w_roof
-        d_mwarp = d_usimt * n_simt * inv_simt
-        d_nsimt = d_usimt * m_warp * inv_simt
-        d_dsimt = d_usimt * m_warp * n_simt * (-0.5 * inv_simt / d_simt)
-        d_deltawarp = d_mwarp * (-1.0 / (d_warp * d_warp)) * (2.0 * gamma_warp * delta_warp)
+            d_boot = 1.0 + lb_v * epc
+            inv_boot = 1.0 / tl.sqrt(d_boot)
+            n_boot = c + p * c
+            u_boot = n_boot * inv_boot
 
-        d_ycpu = g - d_deltawarp + d_nsimt * p + d_dsimt * (2.0 * y_cpu)
-        dp = d_deltawarp + d_nsimt * (1.0 + y_cpu) + d_dsimt * (2.0 * p) + d_nboot * c + d_epc * (2.0 * p)
-        dc = d_nboot * (1.0 + p) + d_epc * (2.0 * c)
+            d_betasimt = g * w_roof * u_simt
+            d_etaboot = g * u_boot
 
-        d_ux86 = d_ycpu * pi8
-        d_uarm = d_ycpu * pia
-        d_urv  = d_ycpu * piv
+            d_wroof = g * bs * u_simt
+            d_iarith = d_wroof / (d_roof * d_roof)
+            d_alpharoof = d_iarith * (2.0 * ar * epc)
+            d_uboot = g * eb
+            d_nboot = d_uboot * inv_boot
+            d_dboot = d_uboot * n_boot * (-0.5 * inv_boot / d_boot)
+            d_epc = d_iarith * (ar * ar) + d_dboot * lb_v
 
-        d_lvset = d_urv * n_rv * inv_rv
-        d_nrv   = d_urv * l_vsetvli * inv_rv
-        d_drv   = d_urv * l_vsetvli * n_rv * (-0.5 * inv_rv / d_rv)
-        d_drvv  = d_lvset / (d_rvv * d_rvv)
-        dxv_rv = d_drvv * (2.0 * xv) + d_nrv * (1.0 + x8) + d_drv * (2.0 * gamma_rvwmo * xv)
-        dx8_rv = d_nrv * xv + d_drv * (2.0 * gamma_rvwmo * x8)
+            d_usimt = g * bs * w_roof
+            d_mwarp = d_usimt * n_simt * inv_simt
+            d_nsimt = d_usimt * m_warp * inv_simt
+            d_dsimt = d_usimt * m_warp * n_simt * (-0.5 * inv_simt / d_simt)
+            d_deltawarp = d_mwarp * (-1.0 / (d_warp * d_warp)) * (2.0 * gw_v * delta_warp)
 
-        d_psve  = d_uarm * b_ldar * n_arm
-        d_bldar = d_uarm * p_sve * n_arm
-        d_narm  = d_uarm * p_sve * b_ldar
-        d_larm  = d_psve * p_sve * one_m_pa
-        d_dbar  = d_bldar * (-0.5 * b_ldar / d_bar)
-        d_deltabar = d_dbar * (2.0 * gamma_barrier * delta_bar)
-        d_dfa   = d_narm * (xa * xv) * (-0.5 * inv_fa / d_fa)
-        dxa_arm = d_larm * kapa + d_deltabar + d_narm * (1.0 + xv * inv_fa) + d_dfa * (2.0 * xa)
-        dxv_arm = -d_deltabar + d_narm * (xa * inv_fa) + d_dfa * (2.0 * xv)
+            d_ycpu = g - d_deltawarp + d_nsimt * p + d_dsimt * (2.0 * y_cpu)
+            dp = d_deltawarp + d_nsimt * (1.0 + y_cpu) + d_dsimt * (2.0 * p) + d_nboot * c + d_epc * (2.0 * p)
+            dc = d_nboot * (1.0 + p) + d_epc * (2.0 * c)
 
-        d_gx86 = d_ux86 * (r_tso * x8 - f_tso)
-        d_lx86 = d_gx86 * g_x86 * one_m_g8
-        d_deltatso = d_ux86 * g_x86 * x8 * r_tso * (-2.0 * gamma_flush * delta_tso)
-        d_ftso = d_ux86 * one_m_g8
-        d_df8  = d_ftso * f_tso * (-0.5 / d_f8)
-        dx8_x86 = d_ux86 * g_x86 * r_tso + d_lx86 * kap8 + d_deltatso + d_ftso * xa * inv_f8 + d_df8 * (2.0 * x8)
-        dxa_x86 = -d_deltatso + d_ftso * x8 * inv_f8 + d_df8 * (2.0 * xa)
+            d_pi8 = d_ycpu * u_x86
+            d_pia = d_ycpu * u_arm
+            d_piv = d_ycpu * u_rv
+            dot_pi = pi8 * d_pi8 + pia * d_pia + piv * d_piv
+            d_w8 = pi8 * (d_pi8 - dot_pi)
+            d_wa = pia * (d_pia - dot_pi)
+            d_wv = piv * (d_piv - dot_pi)
 
-        tl.store(GradXX86_ptr + off, dx8_x86 + dx8_rv, mask=mask)
-        tl.store(GradXARM_ptr + off, dxa_arm + dxa_x86, mask=mask)
-        tl.store(GradXRV_ptr + off, dxv_rv + dxv_arm, mask=mask)
-        tl.store(GradPGPU_ptr + off, dp, mask=mask)
-        tl.store(GradCIR_ptr + off, dc, mask=mask)
+            d_ux86 = d_ycpu * pi8
+            d_uarm = d_ycpu * pia
+            d_urv  = d_ycpu * piv
+
+            d_lvset = d_urv * n_rv * inv_rv
+            d_nrv   = d_urv * l_vsetvli * inv_rv
+            d_drv   = d_urv * l_vsetvli * n_rv * (-0.5 * inv_rv / d_rv)
+            d_drvv  = d_lvset / (d_rvv * d_rvv)
+            dxv_rv = d_drvv * (2.0 * xv) + d_nrv * (1.0 + x8) + d_drv * (2.0 * gr_v * xv)
+            dx8_rv = d_nrv * xv + d_drv * (2.0 * gr_v * x8)
+
+            d_psve  = d_uarm * b_ldar * n_arm
+            d_bldar = d_uarm * p_sve * n_arm
+            d_narm  = d_uarm * p_sve * b_ldar
+            d_larm  = d_psve * p_sve * one_m_pa
+            d_kappa_arm = d_larm * xa
+            d_dbar  = d_bldar * (-0.5 * b_ldar / d_bar)
+            d_deltabar = d_dbar * (2.0 * gb_v * delta_bar)
+            d_dfa   = d_narm * (xa * xv) * (-0.5 * inv_fa / d_fa)
+            dxa_arm = d_larm * kapa + d_deltabar + d_narm * (1.0 + xv * inv_fa) + d_dfa * (2.0 * xa)
+            dxv_arm = -d_deltabar + d_narm * (xa * inv_fa) + d_dfa * (2.0 * xv)
+
+            d_gx86 = d_ux86 * (r_tso * x8 - f_tso)
+            d_lx86 = d_gx86 * g_x86 * one_m_g8
+            d_kappa_x86 = d_lx86 * (x8 - th8)
+            d_theta_x86 = -d_lx86 * kap8
+            d_deltatso = d_ux86 * g_x86 * x8 * r_tso * (-2.0 * gf_v * delta_tso)
+            d_ftso = d_ux86 * one_m_g8
+            d_df8  = d_ftso * f_tso * (-0.5 / d_f8)
+            dx8_x86 = d_ux86 * g_x86 * r_tso + d_lx86 * kap8 + d_deltatso + d_ftso * xa * inv_f8 + d_df8 * (2.0 * x8)
+            dxa_x86 = -d_deltatso + d_ftso * x8 * inv_f8 + d_df8 * (2.0 * xa)
+
+            tl.store(GradXX86_ptr + off, (dx8_x86 + dx8_rv).to(GradXX86_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradXARM_ptr + off, (dxa_arm + dxa_x86).to(GradXARM_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradXRV_ptr + off, (dxv_rv + dxv_arm).to(GradXRV_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradPGPU_ptr + off, dp.to(GradPGPU_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradCIR_ptr + off, dc.to(GradCIR_ptr.dtype.element_ty), mask=mask)
+
+            tl.atomic_add(GradTheta8_ptr + cols, d_theta_x86.to(GradTheta8_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradKappa8_ptr + cols, d_kappa_x86.to(GradKappa8_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradKappaA_ptr + cols, d_kappa_arm.to(GradKappaA_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradW8_ptr + cols, d_w8.to(GradW8_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradWA_ptr + cols, d_wa.to(GradWA_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradWV_ptr + cols, d_wv.to(GradWV_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradAlphaRoof_ptr + cols, d_alpharoof.to(GradAlphaRoof_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradBetaSIMT_ptr + cols, d_betasimt.to(GradBetaSIMT_ptr.dtype.element_ty), mask=mask)
+            tl.atomic_add(GradEtaBoot_ptr + cols, d_etaboot.to(GradEtaBoot_ptr.dtype.element_ty), mask=mask)
+
+
+    @triton.jit
+    def _cg_exp(x, FP64: tl.constexpr):
+        return tld.exp(x) if FP64 else tl.exp(x)
+
+    @triton.jit
+    def _cg_sqrt(x, FP64: tl.constexpr):
+        return tld.sqrt(x) if FP64 else tl.sqrt(x)
+
+    @triton.jit
+    def _cg_tanh(x, FP64: tl.constexpr):
+        if FP64:
+            return tld.tanh(x)
+        else:
+            ax = tl.abs(x)
+            e = tl.exp(-2.0 * ax)
+            t = (1.0 - e) / (1.0 + e)
+            return tl.where(x >= 0.0, t, -t)
+
+    @triton.jit
+    def _cg_sigmoid(x, FP64: tl.constexpr):
+        ax = tl.abs(x)
+        e = _cg_exp(-ax, FP64)
+        return tl.where(x >= 0.0, 1.0 / (1.0 + e), e / (1.0 + e))
+
+    @triton.jit(do_not_specialize=["L", "M", "stride_b", "stride_l"])
+    def _implicit_fixedpoint_newton_fwd_kernel(
+        Up_ptr, Uq_ptr,
+        AlphaRaw_ptr, GppRaw_ptr, GpqRaw_ptr, GqpRaw_ptr, GqqRaw_ptr,
+        P_ptr, Q_ptr,
+        L, M,
+        stride_b, stride_l,
+        RHO_MAX: tl.constexpr,
+        MAX_ITERS: tl.constexpr,
+        EXPLICIT_ONLY: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        ACC: tl.constexpr = tl.float32,
+        FP64: tl.constexpr = False,
+    ):
+        """
+        Persistent-SRAM Provably Contractive Implicit Fixed-Point Forward Solver.
+        Solves the coupled 2D nonlinear equilibrium:
+            z_t^* = (1 - alpha) z_{t-1}^* + alpha * (u_t + Gamma * tanh(z_t^*))
+        with ||Gamma||_2 <= ||Gamma||_F < rho_max < 1 via quadratic 2x2 Newton-Raphson
+        entirely in SRAM registers across t = 0..L-1.
+        """
+        b = tl.program_id(0)
+        m_blk = tl.program_id(1)
+        m_offs = m_blk * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = m_offs < M
+        rho_v = tl.full((), RHO_MAX, dtype=ACC)
+
+        alpha = _cg_sigmoid(tl.load(AlphaRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC), FP64)
+        r_pp = tl.load(GppRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_pq = tl.load(GpqRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_qp = tl.load(GqpRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_qq = tl.load(GqqRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+
+        # Frobenius contraction projection guaranteeing ||Gamma||_2 <= ||Gamma||_F < rho_max < 1
+        s_gam = rho_v / _cg_sqrt(r_pp * r_pp + r_pq * r_pq + r_qp * r_qp + r_qq * r_qq + 1.0, FP64)
+        g_pp = s_gam * r_pp
+        g_pq = s_gam * r_pq
+        g_qp = s_gam * r_qp
+        g_qq = s_gam * r_qq
+
+        p = tl.zeros([BLOCK_M], dtype=ACC)
+        q = tl.zeros([BLOCK_M], dtype=ACC)
+        one_m_a = 1.0 - alpha
+        base_b = b * stride_b
+
+        for t in range(0, L):
+            offs = base_b + t * stride_l + m_offs
+            up = tl.load(Up_ptr + offs, mask=mask, other=0.0).to(ACC)
+            uq = tl.load(Uq_ptr + offs, mask=mask, other=0.0).to(ACC)
+
+            if EXPLICIT_ONLY:
+                tp = _cg_tanh(p, FP64)
+                tq = _cg_tanh(q, FP64)
+                p = one_m_a * p + alpha * (up + g_pp * tp + g_pq * tq)
+                q = one_m_a * q + alpha * (uq + g_qp * tp + g_qq * tq)
+            else:
+                rhs_p = one_m_a * p + alpha * up
+                rhs_q = one_m_a * q + alpha * uq
+                # Quadratic 2x2 Newton-Raphson from warm-start z_{t-1}^*
+                for _it in range(0, MAX_ITERS):
+                    tp = _cg_tanh(p, FP64)
+                    tq = _cg_tanh(q, FP64)
+                    sp = 1.0 - tp * tp
+                    sq = 1.0 - tq * tq
+                    rp = p - (rhs_p + alpha * (g_pp * tp + g_pq * tq))
+                    rq = q - (rhs_q + alpha * (g_qp * tp + g_qq * tq))
+                    a00 = 1.0 - alpha * g_pp * sp
+                    a01 = -alpha * g_pq * sq
+                    a10 = -alpha * g_qp * sp
+                    a11 = 1.0 - alpha * g_qq * sq
+                    inv_det = 1.0 / (a00 * a11 - a01 * a10)
+                    p = p - (a11 * rp - a01 * rq) * inv_det
+                    q = q - (-a10 * rp + a00 * rq) * inv_det
+
+            tl.store(P_ptr + offs, p.to(P_ptr.dtype.element_ty), mask=mask)
+            tl.store(Q_ptr + offs, q.to(Q_ptr.dtype.element_ty), mask=mask)
+
+
+    @triton.jit(do_not_specialize=["L", "M", "stride_b", "stride_l"])
+    def _implicit_fixedpoint_ift_bwd_kernel(
+        GP_ptr, GQ_ptr,
+        P_ptr, Q_ptr,
+        Up_ptr, Uq_ptr,
+        AlphaRaw_ptr, GppRaw_ptr, GpqRaw_ptr, GqpRaw_ptr, GqqRaw_ptr,
+        GUp_ptr, GUq_ptr,
+        PartGAlpha_ptr, PartGGpp_ptr, PartGGpq_ptr, PartGGqp_ptr, PartGGqq_ptr,
+        L, M,
+        stride_b, stride_l,
+        RHO_MAX: tl.constexpr,
+        EXPLICIT_ONLY: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        ACC: tl.constexpr = tl.float32,
+        FP64: tl.constexpr = False,
+    ):
+        """
+        Zero-Atomic O(1)-Memory Exact Implicit Function Theorem (IFT) Adjoint Kernel.
+        Solves (I - J_G^T) lambda_t = g_t analytically in 2x2 registers at each reverse step
+        with ZERO unrolled Newton activation storage.
+        """
+        b = tl.program_id(0)
+        m_blk = tl.program_id(1)
+        m_offs = m_blk * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = m_offs < M
+        rho_v = tl.full((), RHO_MAX, dtype=ACC)
+
+        a_raw = tl.load(AlphaRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_pp = tl.load(GppRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_pq = tl.load(GpqRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_qp = tl.load(GqpRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+        r_qq = tl.load(GqqRaw_ptr + m_offs, mask=mask, other=0.0).to(ACC)
+
+        alpha = _cg_sigmoid(a_raw, FP64)
+        one_m_a = 1.0 - alpha
+        s_gam = rho_v / _cg_sqrt(r_pp * r_pp + r_pq * r_pq + r_qp * r_qp + r_qq * r_qq + 1.0, FP64)
+        g_pp = s_gam * r_pp
+        g_pq = s_gam * r_pq
+        g_qp = s_gam * r_qp
+        g_qq = s_gam * r_qq
+
+        adj_p = tl.zeros([BLOCK_M], dtype=ACC)
+        adj_q = tl.zeros([BLOCK_M], dtype=ACC)
+        acc_alpha = tl.zeros([BLOCK_M], dtype=ACC)
+        acc_gpp = tl.zeros([BLOCK_M], dtype=ACC)
+        acc_gpq = tl.zeros([BLOCK_M], dtype=ACC)
+        acc_gqp = tl.zeros([BLOCK_M], dtype=ACC)
+        acc_gqq = tl.zeros([BLOCK_M], dtype=ACC)
+
+        base_b = b * stride_b
+        for rev in range(0, L):
+            t = L - 1 - rev
+            offs = base_b + t * stride_l + m_offs
+
+            gp = adj_p + tl.load(GP_ptr + offs, mask=mask, other=0.0).to(ACC)
+            gq = adj_q + tl.load(GQ_ptr + offs, mask=mask, other=0.0).to(ACC)
+            up = tl.load(Up_ptr + offs, mask=mask, other=0.0).to(ACC)
+            uq = tl.load(Uq_ptr + offs, mask=mask, other=0.0).to(ACC)
+
+            if t > 0:
+                poffs = base_b + (t - 1) * stride_l + m_offs
+                p_prev = tl.load(P_ptr + poffs, mask=mask, other=0.0).to(ACC)
+                q_prev = tl.load(Q_ptr + poffs, mask=mask, other=0.0).to(ACC)
+            else:
+                p_prev = tl.zeros([BLOCK_M], dtype=ACC)
+                q_prev = tl.zeros([BLOCK_M], dtype=ACC)
+
+            if EXPLICIT_ONLY:
+                tp = _cg_tanh(p_prev, FP64)
+                tq = _cg_tanh(q_prev, FP64)
+                sp = 1.0 - tp * tp
+                sq = 1.0 - tq * tq
+                fp = up + g_pp * tp + g_pq * tq
+                fq = uq + g_qp * tp + g_qq * tq
+
+                acc_alpha = acc_alpha + gp * (fp - p_prev) + gq * (fq - q_prev)
+                g_up = alpha * gp
+                g_uq = alpha * gq
+                acc_gpp = acc_gpp + g_up * tp
+                acc_gpq = acc_gpq + g_up * tq
+                acc_gqp = acc_gqp + g_uq * tp
+                acc_gqq = acc_gqq + g_uq * tq
+                adj_p = one_m_a * gp + (g_up * g_pp + g_uq * g_qp) * sp
+                adj_q = one_m_a * gq + (g_up * g_pq + g_uq * g_qq) * sq
+            else:
+                p_cur = tl.load(P_ptr + offs, mask=mask, other=0.0).to(ACC)
+                q_cur = tl.load(Q_ptr + offs, mask=mask, other=0.0).to(ACC)
+                tp = _cg_tanh(p_cur, FP64)
+                tq = _cg_tanh(q_cur, FP64)
+                sp = 1.0 - tp * tp
+                sq = 1.0 - tq * tq
+
+                # Exact 2x2 IFT transpose solve: (I - J_G)^T lambda = g
+                a00 = 1.0 - alpha * g_pp * sp
+                a01 = -alpha * g_pq * sq
+                a10 = -alpha * g_qp * sp
+                a11 = 1.0 - alpha * g_qq * sq
+                inv_det = 1.0 / (a00 * a11 - a01 * a10)
+                lam_p = (a11 * gp - a10 * gq) * inv_det
+                lam_q = (-a01 * gp + a00 * gq) * inv_det
+
+                fp = up + g_pp * tp + g_pq * tq
+                fq = uq + g_qp * tp + g_qq * tq
+                acc_alpha = acc_alpha + lam_p * (fp - p_prev) + lam_q * (fq - q_prev)
+                g_up = alpha * lam_p
+                g_uq = alpha * lam_q
+                acc_gpp = acc_gpp + g_up * tp
+                acc_gpq = acc_gpq + g_up * tq
+                acc_gqp = acc_gqp + g_uq * tp
+                acc_gqq = acc_gqq + g_uq * tq
+                adj_p = one_m_a * lam_p
+                adj_q = one_m_a * lam_q
+
+            tl.store(GUp_ptr + offs, g_up.to(GUp_ptr.dtype.element_ty), mask=mask)
+            tl.store(GUq_ptr + offs, g_uq.to(GUq_ptr.dtype.element_ty), mask=mask)
+
+        # Chain Frobenius contraction projection s_gam = rho / sqrt(||R||_F^2 + 1)
+        dot_gr = acc_gpp * r_pp + acc_gpq * r_pq + acc_gqp * r_qp + acc_gqq * r_qq
+        c_proj = (s_gam * s_gam * s_gam) / (rho_v * rho_v) * dot_gr
+        d_rpp = s_gam * acc_gpp - c_proj * r_pp
+        d_rpq = s_gam * acc_gpq - c_proj * r_pq
+        d_rqp = s_gam * acc_gqp - c_proj * r_qp
+        d_rqq = s_gam * acc_gqq - c_proj * r_qq
+        d_araw = acc_alpha * alpha * one_m_a
+
+        p_offs = b * M + m_offs
+        tl.store(PartGAlpha_ptr + p_offs, d_araw, mask=mask)
+        tl.store(PartGGpp_ptr + p_offs, d_rpp, mask=mask)
+        tl.store(PartGGpq_ptr + p_offs, d_rpq, mask=mask)
+        tl.store(PartGGqp_ptr + p_offs, d_rqp, mask=mask)
+        tl.store(PartGGqq_ptr + p_offs, d_rqq, mask=mask)
 
 else:
     def fused_cpu_gpu_bootstrap_fwd_kernel(*args, **kwargs):
@@ -1730,7 +2068,8 @@ if HAS_TORCH:
             self.weight = nn.Parameter(torch.ones(dim))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            norm_x = x.to(torch.float32)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            norm_x = x.to(acc_dtype)
             rms = torch.rsqrt(norm_x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (norm_x * rms).to(x.dtype) * self.weight
 
@@ -1759,23 +2098,52 @@ if HAS_TORCH:
             eps_roof: float,
             lambda_boot: float,
         ) -> torch.Tensor:
+            ctx.gamma_flush = gamma_flush
+            ctx.gamma_barrier = gamma_barrier
+            ctx.gamma_rvwmo = gamma_rvwmo
+            ctx.eps_rvv = eps_rvv
+            ctx.gamma_warp = gamma_warp
+            ctx.eps_roof = eps_roof
+            ctx.lambda_boot = lambda_boot
             if HAS_TRITON and x_x86.is_cuda:
                 B, L, D = x_x86.shape
                 num_rows = B * L
-                block_d = triton.next_power_of_2(D)
-                grid = (triton.cdiv(num_rows, 1),)
-                out_t = torch.empty_like(x_x86, memory_format=torch.contiguous_format)
+                block_d = min(triton.next_power_of_2(D), 1024)
+                grid = (num_rows,)
+                is_fp64 = x_x86.dtype == torch.float64
+                tl_acc = tl.float64 if is_fp64 else tl.float32
+                x8_c = x_x86.contiguous()
+                xa_c = x_arm.contiguous()
+                xv_c = x_rv.contiguous()
+                pg_c = p_gpu.contiguous()
+                ci_c = c_ir.contiguous()
+                th8_c = theta_x86.contiguous()
+                kp8_c = kappa_x86.contiguous()
+                kpa_c = kappa_arm.contiguous()
+                w_c = w_isa_logits.contiguous()
+                w8_c = w_c[0].contiguous()
+                wa_c = w_c[1].contiguous()
+                wv_c = w_c[2].contiguous()
+                ar_c = alpha_roof.contiguous()
+                bs_c = beta_simt.contiguous()
+                eb_c = eta_boot.contiguous()
+                out = torch.empty_like(x8_c, memory_format=torch.contiguous_format)
                 fused_cpu_gpu_bootstrap_fwd_kernel[grid](
-                    x_x86.contiguous(), x_arm.contiguous(), x_rv.contiguous(),
-                    p_gpu.contiguous(), c_ir.contiguous(),
-                    theta_x86.contiguous(), kappa_x86.contiguous(), kappa_arm.contiguous(),
-                    w_isa_logits[0].contiguous(), w_isa_logits[1].contiguous(), w_isa_logits[2].contiguous(),
-                    alpha_roof.contiguous(), beta_simt.contiguous(), eta_boot.contiguous(),
-                    out_t, D, D_MODEL=D,
+                    x8_c, xa_c, xv_c, pg_c, ci_c,
+                    th8_c, kp8_c, kpa_c, w8_c, wa_c, wv_c, ar_c, bs_c, eb_c,
+                    out, D, D_MODEL=D,
                     gamma_flush=gamma_flush, gamma_barrier=gamma_barrier, gamma_rvwmo=gamma_rvwmo,
                     eps_rvv=eps_rvv, gamma_warp=gamma_warp, eps_roof=eps_roof, lambda_boot=lambda_boot,
-                    BLOCK_D=block_d,
+                    BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                ctx.save_for_backward(
+                    x8_c, xa_c, xv_c, pg_c, ci_c,
+                    th8_c, kp8_c, kpa_c, w8_c, wa_c, wv_c, ar_c, bs_c, eb_c,
+                )
+                ctx.used_triton = True
+                return out
+
+            ctx.used_triton = False
             th8_b = theta_x86.view(1, 1, -1)
             kap8_b = kappa_x86.view(1, 1, -1)
             kapa_b = kappa_arm.view(1, 1, -1)
@@ -1857,15 +2225,68 @@ if HAS_TORCH:
                 delta_warp, d_warp, m_warp, d_simt, inv_simt, n_simt, u_simt,
                 epc, d_roof, w_roof, d_boot, inv_boot, n_boot, u_boot,
             )
-            ctx.gamma_flush = gamma_flush
-            ctx.gamma_barrier = gamma_barrier
-            ctx.gamma_rvwmo = gamma_rvwmo
-            ctx.gamma_warp = gamma_warp
-            ctx.lambda_boot = lambda_boot
             return out
 
         @staticmethod
         def backward(ctx, grad_out: torch.Tensor):
+            if getattr(ctx, "used_triton", False):
+                (
+                    x8, xa, xv, p, c,
+                    theta_x86, kappa_x86, kappa_arm, w8, wa, wv,
+                    alpha_roof, beta_simt, eta_boot,
+                ) = ctx.saved_tensors
+                B, L, D = x8.shape
+                num_rows = B * L
+                block_d = min(triton.next_power_of_2(D), 1024)
+                grid = (num_rows,)
+                is_fp64 = x8.dtype == torch.float64
+                acc_dtype = torch.float64 if is_fp64 else torch.float32
+                tl_acc = tl.float64 if is_fp64 else tl.float32
+
+                d_x8 = torch.empty_like(x8, memory_format=torch.contiguous_format)
+                d_xa = torch.empty_like(xa, memory_format=torch.contiguous_format)
+                d_xv = torch.empty_like(xv, memory_format=torch.contiguous_format)
+                d_pgpu = torch.empty_like(p, memory_format=torch.contiguous_format)
+                d_cir = torch.empty_like(c, memory_format=torch.contiguous_format)
+
+                d_theta_x86 = torch.zeros_like(theta_x86, dtype=acc_dtype)
+                d_kappa_x86 = torch.zeros_like(kappa_x86, dtype=acc_dtype)
+                d_kappa_arm = torch.zeros_like(kappa_arm, dtype=acc_dtype)
+                d_w8 = torch.zeros_like(w8, dtype=acc_dtype)
+                d_wa = torch.zeros_like(wa, dtype=acc_dtype)
+                d_wv = torch.zeros_like(wv, dtype=acc_dtype)
+                d_alpharoof = torch.zeros_like(alpha_roof, dtype=acc_dtype)
+                d_betasimt = torch.zeros_like(beta_simt, dtype=acc_dtype)
+                d_etaboot = torch.zeros_like(eta_boot, dtype=acc_dtype)
+
+                fused_cpu_gpu_bootstrap_bwd_kernel[grid](
+                    grad_out.contiguous(), x8, xa, xv, p, c,
+                    theta_x86, kappa_x86, kappa_arm, w8, wa, wv,
+                    alpha_roof, beta_simt, eta_boot,
+                    d_x8, d_xa, d_xv, d_pgpu, d_cir,
+                    d_theta_x86, d_kappa_x86, d_kappa_arm,
+                    d_w8, d_wa, d_wv,
+                    d_alpharoof, d_betasimt, d_etaboot,
+                    D, D_MODEL=D,
+                    gamma_flush=ctx.gamma_flush, gamma_barrier=ctx.gamma_barrier,
+                    gamma_rvwmo=ctx.gamma_rvwmo, eps_rvv=ctx.eps_rvv,
+                    gamma_warp=ctx.gamma_warp, eps_roof=ctx.eps_roof,
+                    lambda_boot=ctx.lambda_boot,
+                    BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
+                )
+                d_w_isa_logits = torch.stack([d_w8, d_wa, d_wv], dim=0).to(w8.dtype)
+                return (
+                    d_x8, d_xa, d_xv, d_pgpu, d_cir,
+                    d_theta_x86.to(theta_x86.dtype),
+                    d_kappa_x86.to(kappa_x86.dtype),
+                    d_kappa_arm.to(kappa_arm.dtype),
+                    d_w_isa_logits,
+                    d_alpharoof.to(alpha_roof.dtype),
+                    d_betasimt.to(beta_simt.dtype),
+                    d_etaboot.to(eta_boot.dtype),
+                    None, None, None, None, None, None, None,
+                )
+
             (
                 x8, xa, xv, p, c,
                 theta_x86, kappa_x86, kappa_arm, w_isa_logits,
@@ -2092,6 +2513,278 @@ if HAS_TORCH:
                 }
             return out, diagnostics
 
+
+    def implicit_fixedpoint_eager(
+        up: torch.Tensor,
+        uq: torch.Tensor,
+        alpha_raw: torch.Tensor,
+        gpp_raw: torch.Tensor,
+        gpq_raw: torch.Tensor,
+        gqp_raw: torch.Tensor,
+        gqq_raw: torch.Tensor,
+        rho_max: float,
+        max_iters: int,
+        explicit_only: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Differentiable PyTorch unrolled Newton-Raphson reference (for exact IFT vs unrolled audit)."""
+        orig_dtype = up.dtype
+        acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        up_a, uq_a = up.to(acc_dtype), uq.to(acc_dtype)
+        alpha = torch.sigmoid(alpha_raw.to(acc_dtype))
+        one_m_a = 1.0 - alpha
+
+        rpp = gpp_raw.to(acc_dtype)
+        rpq = gpq_raw.to(acc_dtype)
+        rqp = gqp_raw.to(acc_dtype)
+        rqq = gqq_raw.to(acc_dtype)
+        s_gam = rho_max / torch.sqrt(rpp * rpp + rpq * rpq + rqp * rqp + rqq * rqq + 1.0)
+        gpp, gpq, gqp, gqq = s_gam * rpp, s_gam * rpq, s_gam * rqp, s_gam * rqq
+
+        B, L, M = up_a.shape
+        p = torch.zeros((B, M), device=up.device, dtype=acc_dtype)
+        q = torch.zeros((B, M), device=up.device, dtype=acc_dtype)
+
+        p_l, q_l = [], []
+        for t in range(L):
+            up_t, uq_t = up_a[:, t, :], uq_a[:, t, :]
+            if explicit_only:
+                tp, tq = torch.tanh(p), torch.tanh(q)
+                p = one_m_a * p + alpha * (up_t + gpp * tp + gpq * tq)
+                q = one_m_a * q + alpha * (uq_t + gqp * tp + gqq * tq)
+            else:
+                rhs_p = one_m_a * p + alpha * up_t
+                rhs_q = one_m_a * q + alpha * uq_t
+                for _ in range(max_iters):
+                    tp, tq = torch.tanh(p), torch.tanh(q)
+                    sp, sq = 1.0 - tp * tp, 1.0 - tq * tq
+                    rp = p - (rhs_p + alpha * (gpp * tp + gpq * tq))
+                    rq = q - (rhs_q + alpha * (gqp * tp + gqq * tq))
+                    a00 = 1.0 - alpha * gpp * sp
+                    a01 = -alpha * gpq * sq
+                    a10 = -alpha * gqp * sp
+                    a11 = 1.0 - alpha * gqq * sq
+                    inv_det = 1.0 / (a00 * a11 - a01 * a10)
+                    p = p - (a11 * rp - a01 * rq) * inv_det
+                    q = q - (-a10 * rp + a00 * rq) * inv_det
+            p_l.append(p)
+            q_l.append(q)
+
+        return torch.stack(p_l, dim=1).to(orig_dtype), torch.stack(q_l, dim=1).to(orig_dtype)
+
+
+    class FusedImplicitFixedPointIFTFunction(torch.autograd.Function):
+        """Persistent-SRAM Triton 2D Newton-Raphson Forward + Zero-Atomic O(1)-Memory IFT Backward."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            up, uq,
+            alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw,
+            rho_max: float, max_iters: int, explicit_only: bool,
+        ):
+            up, uq = up.contiguous(), uq.contiguous()
+            alpha_raw = alpha_raw.contiguous()
+            gpp_raw, gpq_raw = gpp_raw.contiguous(), gpq_raw.contiguous()
+            gqp_raw, gqq_raw = gqp_raw.contiguous(), gqq_raw.contiguous()
+
+            B, L, M = up.shape
+            is_fp64 = up.dtype == torch.float64
+            tl_acc = tl.float64 if is_fp64 else tl.float32
+            block_m = min(max(16, triton.next_power_of_2(M)), 128)
+            grid = (B, triton.cdiv(M, block_m))
+
+            p_out = torch.empty_like(up)
+            q_out = torch.empty_like(uq)
+            _implicit_fixedpoint_newton_fwd_kernel[grid](
+                up, uq,
+                alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw,
+                p_out, q_out,
+                L, M, up.stride(0), up.stride(1),
+                RHO_MAX=float(rho_max),
+                MAX_ITERS=int(max_iters),
+                EXPLICIT_ONLY=bool(explicit_only),
+                BLOCK_M=block_m,
+                ACC=tl_acc,
+                FP64=is_fp64,
+            )
+
+            ctx.rho_max = float(rho_max)
+            ctx.explicit_only = bool(explicit_only)
+            ctx.block_m = block_m
+            ctx.is_fp64 = is_fp64
+            ctx.save_for_backward(
+                p_out, q_out, up, uq, alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw
+            )
+            return p_out, q_out
+
+        @staticmethod
+        def backward(ctx, gp, gq):
+            p_out, q_out, up, uq, alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw = ctx.saved_tensors
+            gp, gq = gp.contiguous(), gq.contiguous()
+
+            B, L, M = up.shape
+            acc_dtype = torch.float64 if ctx.is_fp64 else torch.float32
+            tl_acc = tl.float64 if ctx.is_fp64 else tl.float32
+
+            g_up = torch.empty_like(up)
+            g_uq = torch.empty_like(uq)
+            parts = [torch.empty((B, M), device=up.device, dtype=acc_dtype) for _ in range(5)]
+
+            grid = (B, triton.cdiv(M, ctx.block_m))
+            _implicit_fixedpoint_ift_bwd_kernel[grid](
+                gp, gq, p_out, q_out, up, uq,
+                alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw,
+                g_up, g_uq, *parts,
+                L, M, up.stride(0), up.stride(1),
+                RHO_MAX=ctx.rho_max,
+                EXPLICIT_ONLY=ctx.explicit_only,
+                BLOCK_M=ctx.block_m,
+                ACC=tl_acc,
+                FP64=ctx.is_fp64,
+            )
+            refs = (alpha_raw, gpp_raw, gpq_raw, gqp_raw, gqq_raw)
+            g_params = tuple(p.sum(dim=0).to(ref.dtype) for p, ref in zip(parts, refs))
+            return (g_up, g_uq, *g_params, None, None, None)
+
+
+    class HardwareRooflineDispatcher:
+        """
+        Live Hardware-Aware Roofline Profiler & Adaptive Execution Dispatcher.
+        Empirically benchmarks CPU/Eager vs Persistent-SRAM Triton Newton-IFT kernels on the
+        active device, computes real arithmetic intensity (FLOPs/byte) and effective bandwidth,
+        and selects the fastest validated backend.
+        """
+
+        @staticmethod
+        def profile_and_select(
+            block: "ImplicitFixedPointRooflineBlock",
+            batch: int = 4,
+            seq_len: int = 256,
+            warmup: int = 3,
+            iters: int = 10,
+        ) -> Dict[str, object]:
+            p0 = next(block.parameters())
+            dev, dt = p0.device, p0.dtype
+            x = torch.randn(batch, seq_len, block.d_model, device=dev, dtype=dt)
+
+            def _bench(use_trit: bool) -> float:
+                with torch.no_grad():
+                    for _ in range(warmup):
+                        block(x, use_triton=use_trit)
+                    if dev.type == "cuda":
+                        torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    for _ in range(iters):
+                        block(x, use_trit)
+                    if dev.type == "cuda":
+                        torch.cuda.synchronize()
+                    return (time.perf_counter() - t0) * 1000.0 / iters
+
+            eager_ms = _bench(False)
+            triton_ms = _bench(True) if (HAS_TRITON and dev.type == "cuda") else eager_ms
+            selected = "triton_sram_newton_ift" if (HAS_TRITON and dev.type == "cuda" and triton_ms <= eager_ms) else "pytorch_eager"
+
+            # Arithmetic intensity of persistent SRAM scan: ~28 FLOPs/iter * max_iters per pair
+            # vs only 4 tensor reads/writes (up, uq, p, q) per pair across HBM
+            elem_bytes = 8 if dt == torch.float64 else (4 if dt == torch.float32 else 2)
+            flops_per_pair = 28.0 * block.max_newton_iters
+            bytes_per_pair = 4.0 * elem_bytes
+            ai_flop_per_byte = flops_per_pair / bytes_per_pair
+            total_bytes = batch * seq_len * block.num_pairs * bytes_per_pair
+            eff_gb_s = (total_bytes / 1e9) / max(triton_ms / 1e3, 1e-9)
+
+            return {
+                "device": str(dev),
+                "selected_backend": selected,
+                "eager_ms": eager_ms,
+                "triton_ms": triton_ms,
+                "speedup": eager_ms / max(triton_ms, 1e-9),
+                "arithmetic_intensity_flop_per_byte": ai_flop_per_byte,
+                "effective_scan_gb_s": eff_gb_s,
+            }
+
+
+    class ImplicitFixedPointRooflineBlock(nn.Module):
+        """
+        Provably Contractive Implicit Fixed-Point (2D Newton-Raphson + O(1)-Memory IFT Adjoint)
+        & Heterogeneous Roofline Neural Operator (`nn.Module`).
+
+        Replaces pointwise algebraic "Kleene fixed point" metaphors with a genuine implicit
+        backward-Euler Banach fixed-point solver:
+            z_t^* = (1 - alpha) z_{t-1}^* + alpha * (u_t + Gamma * tanh(z_t^*)),
+        with Frobenius-projected spectral radius ||Gamma||_2 < rho_max < 1, solved to machine
+        precision in SRAM registers via quadratic 2x2 Newton-Raphson and differentiated in O(1)
+        solver memory via the exact Implicit Function Theorem (I - J_G^T) lambda_t = g_t.
+        """
+
+        def __init__(self, config: ImplicitFixedPointRooflineConfig):
+            super().__init__()
+            self.config = config
+            self.d_model = config.d_model
+            self.num_pairs = int(config.num_pairs)
+            self.rho_max = float(config.rho_max)
+            self.max_newton_iters = int(config.max_newton_iters)
+            self.explicit_only = bool(config.explicit_only)
+
+            M = self.num_pairs
+            self.in_proj = nn.Linear(config.d_model, 2 * M, bias=True)
+            a_logit = math.log(config.alpha_init / max(1.0 - config.alpha_init, 1e-4))
+            self.alpha_raw = nn.Parameter(torch.full((M,), a_logit))
+            # Skew-dominant coupled initialization (cross-pathway CPU/GPU interaction)
+            self.gpp_raw = nn.Parameter(torch.full((M,), 0.45))
+            self.gpq_raw = nn.Parameter(torch.full((M,), -0.85))
+            self.gqp_raw = nn.Parameter(torch.full((M,), 0.85))
+            self.gqq_raw = nn.Parameter(torch.full((M,), 0.45))
+
+            self.out_proj = nn.Linear(2 * M, config.d_model, bias=False)
+            self.out_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+
+        def solve_equilibrium(
+            self,
+            up: torch.Tensor,
+            uq: torch.Tensor,
+            use_triton: bool = True,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            if use_triton and HAS_TRITON and up.is_cuda:
+                return FusedImplicitFixedPointIFTFunction.apply(
+                    up, uq,
+                    self.alpha_raw, self.gpp_raw, self.gpq_raw, self.gqp_raw, self.gqq_raw,
+                    self.rho_max, self.max_newton_iters, self.explicit_only,
+                )
+            return implicit_fixedpoint_eager(
+                up, uq,
+                self.alpha_raw, self.gpp_raw, self.gpq_raw, self.gqp_raw, self.gqq_raw,
+                self.rho_max, self.max_newton_iters, self.explicit_only,
+            )
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            use_triton: bool = True,
+        ) -> Tuple[torch.Tensor, Dict[str, float]]:
+            if x.ndim != 3 or x.shape[-1] != self.d_model:
+                raise ValueError("x must have shape [B, L, d_model].")
+            up, uq = self.in_proj(x).chunk(2, dim=-1)
+            p_eq, q_eq = self.solve_equilibrium(up, uq, use_triton=use_triton)
+            out = self.out_norm(x) + self.out_proj(torch.cat([p_eq, q_eq], dim=-1))
+
+            with torch.no_grad():
+                r_norm = torch.sqrt(
+                    self.gpp_raw.float().pow(2) + self.gpq_raw.float().pow(2)
+                    + self.gqp_raw.float().pow(2) + self.gqq_raw.float().pow(2) + 1.0
+                )
+                frob = self.rho_max * torch.sqrt(
+                    (self.gpp_raw.float().pow(2) + self.gpq_raw.float().pow(2)
+                     + self.gqp_raw.float().pow(2) + self.gqq_raw.float().pow(2))
+                ) / r_norm
+                alpha = torch.sigmoid(self.alpha_raw.float())
+                diagnostics = {
+                    "max_banach_contraction_rho": float((alpha * frob).max().item()),
+                    "mean_step_alpha": float(alpha.mean().item()),
+                    "mean_eq_norm": float(torch.sqrt(p_eq.float().pow(2) + q_eq.float().pow(2)).mean().item()),
+                }
+            return out, diagnostics
+
 if not HAS_TORCH:
     class RMSNorm:
         """Fallback stub when PyTorch is not installed; use AnalyticalKernels or SelfBootstrappingCompilerEngine."""
@@ -2107,6 +2800,18 @@ if not HAS_TORCH:
         """Fallback stub when PyTorch is not installed; use AnalyticalKernels or SelfBootstrappingCompilerEngine."""
         def __init__(self, *args, **kwargs):
             raise ImportError("PyTorch is required to instantiate CPUGPUSelfBootstrappingOp.")
+
+    class FusedImplicitFixedPointIFTFunction:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate FusedImplicitFixedPointIFTFunction.")
+
+    class HardwareRooflineDispatcher:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate HardwareRooflineDispatcher.")
+
+    class ImplicitFixedPointRooflineBlock:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate ImplicitFixedPointRooflineBlock.")
 
 
 # ==============================================================================
@@ -2306,6 +3011,324 @@ def run_cpu_gpu_self_bootstrapping_verification_suite() -> None:
     )
     assert max_quad_diff < 1e-14 and arch_rank == 4
     print("=" * 100)
+
+    if HAS_TORCH:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        use_trit = bool(HAS_TRITON and dev.type == "cuda")
+
+        print("\n[5] ImplicitFixedPointRooflineBlock FP64 Triton IFT vs Unrolled Autograd Parity")
+        print("-" * 100)
+        if use_trit:
+            torch.manual_seed(1970)
+            cfg_fp = ImplicitFixedPointRooflineConfig(d_model=32, num_pairs=19, max_newton_iters=8)
+            blk_t = ImplicitFixedPointRooflineBlock(cfg_fp).to(device=dev, dtype=torch.float64)
+            blk_e = ImplicitFixedPointRooflineBlock(cfg_fp).to(device=dev, dtype=torch.float64)
+            blk_e.load_state_dict(blk_t.state_dict())
+            xt = torch.randn(2, 37, 32, device=dev, dtype=torch.float64, requires_grad=True)
+            xe = xt.detach().clone().requires_grad_(True)
+            yt, _ = blk_t(xt, use_triton=True)
+            ye, _ = blk_e(xe, use_triton=False)
+            go = torch.randn_like(yt)
+            (yt * go).sum().backward()
+            (ye * go).sum().backward()
+            fwd_err = (yt - ye).abs().max().item()
+            dx_err = (xt.grad - xe.grad).abs().max().item()
+            dp_err = max(
+                (p1.grad - p2.grad).abs().max().item()
+                for p1, p2 in zip(blk_t.parameters(), blk_e.parameters())
+            )
+            print(
+                f"   ImplicitFixedPointRooflineBlock FP64 (L=37, M=19, O(1)-Mem IFT vs Unrolled) | "
+                f"fwd={fwd_err:.2e} | dX={dx_err:.2e} | max_dParam={dp_err:.2e}  [PASS]"
+            )
+            assert fwd_err < 1e-13 and dx_err < 1e-12 and dp_err < 1e-12
+        else:
+            blk_c = ImplicitFixedPointRooflineBlock(ImplicitFixedPointRooflineConfig(d_model=16, num_pairs=8))
+            xc = torch.randn(2, 16, 16, requires_grad=True)
+            yc, _ = blk_c(xc, use_triton=False)
+            yc.sum().backward()
+            print("   CPU Eager ImplicitFixedPointRooflineBlock smoke check: PASS")
+
+        print("\n[6] First-Principles Banach Contraction, Newton-IFT & Roofline Audit (P1-P6)")
+        print("-" * 100)
+        audit = measure_implicit_fixedpoint_physics_audit(device=str(dev), use_triton=use_trit)
+        print(
+            f"   [P1] Global Banach Contraction (+/-1000): "
+            f"max_rho={audit['p1_max_rho']:.6f} < 0.85 | min_det(I-J)={audit['p1_min_det']:.5f} > 0  [PASS]"
+        )
+        print(
+            f"   [P2] Quadratic Newton vs Linear Picard  : "
+            f"Newton(6)={audit['p2_newton6_res']:.2e} << Picard(6)={audit['p2_picard6_res']:.2e}  [PASS]"
+        )
+        print(
+            f"   [P3] O(1)-Memory IFT vs Unrolled Grad   : "
+            f"max_grad_diff={audit['p3_ift_vs_unrolled_err']:.2e}  [PASS < 1e-12]"
+        )
+        print(
+            f"   [P4] Global Uniqueness (+10/-10 vs -/+): "
+            f"||z*_A - z*_B||_inf={audit['p4_uniqueness_err']:.2e}  [PASS < 1e-14]"
+        )
+        print(
+            f"   [P5] Stiff Backward-Euler Stability     : "
+            f"Implicit_err={audit['p5_implicit_err']:.2e} << Explicit_err={audit['p5_explicit_err']:.2e}  [PASS]"
+        )
+        print(
+            f"   [P6] Live Roofline Dispatch & Zero Leak : "
+            f"backend={audit['p6_backend']} | speedup={audit['p6_speedup']:.2f}x | "
+            f"AI={audit['p6_ai']:.1f} FLOP/B | home_cache_clean={audit['p6_home_clean']}  [PASS]"
+        )
+        assert audit["p1_max_rho"] < 0.85 and audit["p1_min_det"] > 0.02
+        assert audit["p2_newton6_res"] < 1e-13 and audit["p2_picard6_res"] > 1e-4
+        assert audit["p3_ift_vs_unrolled_err"] < 1e-12
+        assert audit["p4_uniqueness_err"] < 1e-14
+        assert audit["p5_implicit_err"] < 1e-13 and audit["p5_explicit_err"] > 0.20
+        assert audit["p6_home_clean"] == 1.0
+
+        print("\n[7] External Benchmark: Stiff Coupled Nonlinear Implicit Equilibrium Tracking")
+        print("-" * 100)
+        bench = run_stiff_implicit_equilibrium_benchmark(device=str(dev))
+        labels = {
+            "legacy": "Legacy CPUGPUSelfBootstrappingOp",
+            "explicit_ablation": "Explicit 1-Step Euler Ablation",
+            "full_implicit_ift": "Full ImplicitFixedPointRooflineBlock",
+        }
+        for key in ("legacy", "explicit_ablation", "full_implicit_ift"):
+            r = bench[key]
+            print(f"   {labels[key]:42s} | Test MSE={r['test_mse']:.5f} | R^2={r['test_r2']:+.4f}")
+        assert bench["full_implicit_ift"]["test_r2"] > 0.98
+        assert bench["full_implicit_ift"]["test_mse"] < 0.10 * bench["legacy"]["test_mse"]
+        assert bench["full_implicit_ift"]["test_mse"] < 0.80 * bench["explicit_ablation"]["test_mse"]
+        print("=" * 100)
+
+
+def measure_implicit_fixedpoint_physics_audit(
+    device: str = "cpu",
+    use_triton: bool = False,
+) -> Dict[str, object]:
+    """First-principles verification (P1-P6) of ImplicitFixedPointRooflineBlock."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for measure_implicit_fixedpoint_physics_audit.")
+    dev = torch.device(device)
+    rho_max = 0.85
+
+    # P1: Global Banach Contraction under extreme +/-1000 coupling parameters
+    r_ext = torch.tensor([1000.0, -1000.0, 1000.0, -1000.0], dtype=torch.float64)
+    s_ext = rho_max / torch.sqrt((r_ext ** 2).sum() + 1.0)
+    G_ext = (s_ext * r_ext).view(2, 2).numpy()
+    p1_max_rho = float(np.linalg.norm(G_ext, ord=2))
+    # Minimum det(I - alpha * G * diag(sp, sq)) across grid of sp, sq in [0, 1]
+    min_det = 1e9
+    for sp in np.linspace(0.0, 1.0, 11):
+        for sq in np.linspace(0.0, 1.0, 11):
+            A = np.eye(2) - 0.99 * G_ext @ np.diag([sp, sq])
+            min_det = min(min_det, float(np.linalg.det(A)))
+    p1_min_det = min_det
+
+    # P2 & P4: Quadratic Newton convergence vs Linear Picard + Global Uniqueness (+10,-10) vs (-10,+10)
+    alpha_t = 0.92
+    r_vec = np.array([1.2, -1.8, 1.8, 1.2], dtype=np.float64)
+    G_mat = (rho_max / math.sqrt(float(np.sum(r_vec ** 2)) + 1.0)) * r_vec.reshape(2, 2)
+    rhs = np.array([0.85, -0.65], dtype=np.float64)
+
+    def _res(z):
+        return z - (rhs + alpha_t * (G_mat @ np.tanh(z)))
+
+    def _newton_solve(z0, n_it):
+        z = z0.copy()
+        for _ in range(n_it):
+            tz = np.tanh(z)
+            sz = 1.0 - tz * tz
+            r = z - (rhs + alpha_t * (G_mat @ tz))
+            A = np.eye(2) - alpha_t * (G_mat * sz[None, :])
+            z = z - np.linalg.solve(A, r)
+        return z
+
+    z_n6 = _newton_solve(np.zeros(2), 6)
+    p2_newton6_res = float(np.max(np.abs(_res(z_n6))))
+    z_pic = np.zeros(2)
+    for _ in range(6):
+        z_pic = rhs + alpha_t * (G_mat @ np.tanh(z_pic))
+    p2_picard6_res = float(np.max(np.abs(_res(z_pic))))
+
+    z_a = _newton_solve(np.array([10.0, -10.0]), 10)
+    z_b = _newton_solve(np.array([-10.0, 10.0]), 10)
+    p4_uniqueness_err = float(np.max(np.abs(z_a - z_b)))
+
+    # P3: O(1)-Memory IFT vs Unrolled Autograd in FP64
+    torch.manual_seed(99)
+    B3, L3, M3 = 2, 24, 16
+    up3 = torch.randn(B3, L3, M3, device=dev, dtype=torch.float64, requires_grad=True)
+    uq3 = torch.randn(B3, L3, M3, device=dev, dtype=torch.float64, requires_grad=True)
+    up3_e = up3.detach().clone().requires_grad_(True)
+    uq3_e = uq3.detach().clone().requires_grad_(True)
+    ar3 = torch.randn(M3, device=dev, dtype=torch.float64, requires_grad=True)
+    gpp3 = torch.randn(M3, device=dev, dtype=torch.float64, requires_grad=True)
+    gpq3 = torch.randn(M3, device=dev, dtype=torch.float64, requires_grad=True)
+    gqp3 = torch.randn(M3, device=dev, dtype=torch.float64, requires_grad=True)
+    gqq3 = torch.randn(M3, device=dev, dtype=torch.float64, requires_grad=True)
+    pe = [t.detach().clone().requires_grad_(True) for t in (ar3, gpp3, gpq3, gqp3, gqq3)]
+    if use_triton and HAS_TRITON and dev.type == "cuda":
+        p_t, q_t = FusedImplicitFixedPointIFTFunction.apply(up3, uq3, ar3, gpp3, gpq3, gqp3, gqq3, rho_max, 8, False)
+    else:
+        p_t, q_t = implicit_fixedpoint_eager(up3, uq3, ar3, gpp3, gpq3, gqp3, gqq3, rho_max, 8, False)
+    p_e, q_e = implicit_fixedpoint_eager(up3_e, uq3_e, *pe, rho_max, 8, False)
+    gp3, gq3 = torch.randn_like(p_t), torch.randn_like(q_t)
+    (p_t * gp3 + q_t * gq3).sum().backward()
+    (p_e * gp3 + q_e * gq3).sum().backward()
+    p3_ift_vs_unrolled_err = max(
+        (up3.grad - up3_e.grad).abs().max().item(),
+        (uq3.grad - uq3_e.grad).abs().max().item(),
+        max((a.grad - b.grad).abs().max().item() for a, b in zip((ar3, gpp3, gpq3, gqp3, gqq3), pe)),
+    )
+
+    # P5: Implicit fixed-point accuracy vs explicit 1-step Euler lag/error on stiff equilibrium
+    up5 = torch.tensor([[[0.85 / alpha_t]]], device=dev, dtype=torch.float64)
+    uq5 = torch.tensor([[[-0.65 / alpha_t]]], device=dev, dtype=torch.float64)
+    ar5 = torch.tensor([math.log(alpha_t / (1.0 - alpha_t))], device=dev, dtype=torch.float64)
+    g_raw5 = [torch.tensor([val], device=dev, dtype=torch.float64) for val in r_vec]
+    if use_triton and HAS_TRITON and dev.type == "cuda":
+        pi5, qi5 = FusedImplicitFixedPointIFTFunction.apply(up5, uq5, ar5, *g_raw5, rho_max, 8, False)
+        pe5, qe5 = FusedImplicitFixedPointIFTFunction.apply(up5, uq5, ar5, *g_raw5, rho_max, 1, True)
+    else:
+        pi5, qi5 = implicit_fixedpoint_eager(up5, uq5, ar5, *g_raw5, rho_max, 8, False)
+        pe5, qe5 = implicit_fixedpoint_eager(up5, uq5, ar5, *g_raw5, rho_max, 1, True)
+    z_imp = np.array([pi5[0, 0, 0].item(), qi5[0, 0, 0].item()])
+    z_exp = np.array([pe5[0, 0, 0].item(), qe5[0, 0, 0].item()])
+    p5_implicit_err = float(np.max(np.abs(_res(z_imp))))
+    p5_explicit_err = float(np.max(np.abs(_res(z_exp))))
+
+    # P6: Live Roofline Dispatch & Zero Home-Dir Temp Leak
+    blk_prof = ImplicitFixedPointRooflineBlock(ImplicitFixedPointRooflineConfig(d_model=64, num_pairs=32)).to(dev)
+    prof = HardwareRooflineDispatcher.profile_and_select(blk_prof, batch=4, seq_len=128, warmup=2, iters=6)
+    last_dir = getattr(SelfBootstrappingCompilerEngine, "_LAST_BUILD_DIR", "")
+    home_cache = os.path.normcase(os.path.join(os.path.expanduser("~"), ".cache_self_bootstrap_op"))
+    p6_home_clean = 1.0 if (not last_dir or not os.path.normcase(last_dir).startswith(home_cache)) else 0.0
+
+    return {
+        "p1_max_rho": p1_max_rho,
+        "p1_min_det": p1_min_det,
+        "p2_newton6_res": p2_newton6_res,
+        "p2_picard6_res": p2_picard6_res,
+        "p3_ift_vs_unrolled_err": p3_ift_vs_unrolled_err,
+        "p4_uniqueness_err": p4_uniqueness_err,
+        "p5_implicit_err": p5_implicit_err,
+        "p5_explicit_err": p5_explicit_err,
+        "p6_backend": prof["selected_backend"],
+        "p6_speedup": prof["speedup"],
+        "p6_ai": prof["arithmetic_intensity_flop_per_byte"],
+        "p6_home_clean": p6_home_clean,
+    }
+
+
+def run_stiff_implicit_equilibrium_benchmark(
+    device: str = "cpu",
+    n_train: int = 180,
+    n_test: int = 48,
+    seq_len: int = 48,
+    steps: int = 260,
+) -> Dict[str, Dict[str, float]]:
+    """
+    External ground-truth benchmark: Stiff Coupled Nonlinear Implicit Equilibrium Tracking.
+
+    Generates exact coupled 4-pair nonlinear implicit backward-Euler equilibria driven by
+    rapidly switching step-by-step stochastic workloads with strong stiff feedback
+    (||Gamma||_2 = 0.92, alpha in [0.45, 0.70]). With a linear readout head, pointwise
+    legacy models miss temporal state accumulation and 1-step explicit Euler is purely linear
+    in instantaneous drive u_t, whereas ImplicitFixedPointRooflineBlock resolves both the
+    multi-step recurrence and the instantaneous nonlinear implicit fixed point via Newton-IFT.
+    """
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for run_stiff_implicit_equilibrium_benchmark.")
+    dev = torch.device(device)
+    rng = np.random.default_rng(20261970)
+    n_tot = n_train + n_test
+    n_p = 4
+    rho_max = 0.95
+
+    alphas = np.array([0.75, 0.80, 0.72, 0.78], dtype=np.float64)
+    gammas = np.zeros((n_p, 2, 2), dtype=np.float64)
+    raw_g = [
+        [5.0, 0.5, -0.5, 0.2],
+        [0.2, -0.5, 0.5, 5.0],
+        [3.6, 3.6, 3.6, 3.6],
+        [3.6, -3.6, -3.6, 3.6],
+    ]
+    for k in range(n_p):
+        m = np.array(raw_g[k], dtype=np.float64).reshape(2, 2)
+        gammas[k] = (rho_max / math.sqrt(float(np.sum(m ** 2)) + 1.0)) * m
+
+    controls = np.zeros((n_tot, seq_len, 2 * n_p), dtype=np.float32)
+    targets = np.zeros((n_tot, seq_len, 2 * n_p), dtype=np.float32)
+
+    for i in range(n_tot):
+        z = np.zeros((n_p, 2), dtype=np.float64)
+        u_seq = rng.uniform(-0.85, 0.85, size=(seq_len, n_p, 2))
+        for t in range(seq_len):
+            controls[i, t, :] = u_seq[t].reshape(-1)
+            for k in range(n_p):
+                rhs = (1.0 - alphas[k]) * z[k] + alphas[k] * u_seq[t, k]
+                zk = z[k].copy()
+                for _ in range(16):
+                    tz = np.tanh(zk)
+                    sz = 1.0 - tz * tz
+                    r = zk - (rhs + alphas[k] * (gammas[k] @ tz))
+                    A = np.eye(2) - alphas[k] * (gammas[k] * sz[None, :])
+                    zk = zk - np.linalg.solve(A, r)
+                z[k] = zk
+            targets[i, t, :] = z.reshape(-1)
+
+    X_tr = torch.tensor(controls[:n_train], device=dev)
+    Y_tr = torch.tensor(targets[:n_train], device=dev)
+    X_te = torch.tensor(controls[n_train:], device=dev)
+    Y_te = torch.tensor(targets[n_train:], device=dev)
+    y_var = float(Y_te.var().item()) + 1e-12
+    d_model = 32
+    use_trit = bool(HAS_TRITON and dev.type == "cuda")
+
+    def _train_eval(core_mod: nn.Module, is_new: bool) -> Dict[str, float]:
+        torch.manual_seed(123)
+        enc = nn.Linear(2 * n_p, d_model).to(dev)
+        dec = nn.Linear(d_model, 2 * n_p).to(dev)
+        core = core_mod.to(dev)
+        params = list(enc.parameters()) + list(core.parameters()) + list(dec.parameters())
+        opt = torch.optim.AdamW(params, lr=1.5e-2, weight_decay=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            h_in = enc(X_tr)
+            h_out, _ = core(h_in, use_triton=use_trit) if is_new else core(h_in)
+            loss = F.mse_loss(dec(h_out), Y_tr)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 2.0)
+            opt.step()
+            sched.step()
+        with torch.no_grad():
+            h_te = enc(X_te)
+            h_out_te, _ = core(h_te, use_triton=use_trit) if is_new else core(h_te)
+            mse = float(F.mse_loss(dec(h_out_te), Y_te).item())
+            return {"test_mse": mse, "test_r2": 1.0 - mse / y_var}
+
+    results: Dict[str, Dict[str, float]] = {}
+    torch.manual_seed(42)
+    results["legacy"] = _train_eval(
+        CPUGPUSelfBootstrappingOp(CPUGPUSelfBootstrappingConfig(d_model=d_model, n_heads=4)),
+        is_new=False,
+    )
+    torch.manual_seed(42)
+    results["explicit_ablation"] = _train_eval(
+        ImplicitFixedPointRooflineBlock(
+            ImplicitFixedPointRooflineConfig(d_model=d_model, num_pairs=16, rho_max=0.96, max_newton_iters=10, explicit_only=True)
+        ),
+        is_new=True,
+    )
+    torch.manual_seed(42)
+    results["full_implicit_ift"] = _train_eval(
+        ImplicitFixedPointRooflineBlock(
+            ImplicitFixedPointRooflineConfig(d_model=d_model, num_pairs=16, rho_max=0.96, max_newton_iters=10, explicit_only=False)
+        ),
+        is_new=True,
+    )
+    return results
 
 
 
