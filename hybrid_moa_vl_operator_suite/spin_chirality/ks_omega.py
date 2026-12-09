@@ -479,10 +479,14 @@ def check_omega() -> dict:
     #    它的 Ritz 值是上界，N=8 上低 10%，N 增大时两者收敛）
     try:
         from . import ks_lanczos as _lan
+    except ModuleNotFoundError as exc:
+        # 仅允许可选的 P35 交叉检查模块整体缺失；其内部依赖缺失必须失败。
+        if exc.name != f"{__package__}.ks_lanczos":
+            raise
+        out["skipped_no_ks_lanczos"] = 0.0
+    else:
         gap35 = float(_lan.gap_lanczos(8, 1.0)["gap"])
         out["ω(0) vs P35 的 gap 之差（N=8, x=1）_magnitude"] = abs(w8[0] - gap35) / gap35
-    except Exception:
-        pass
 
     # ⑦ 表内两行现场复现（N = 16）
     rep = 0.0
