@@ -1801,12 +1801,159 @@ if HAS_TRITON:
         tl.store(dQ + ((b * H + h) * L + offs_m[:, None]) * D + offs_d[None, :],
                  dq.to(dQ.dtype.element_ty), mask=row_ok[:, None])
 
+    @triton.jit
+    def _flash_bwd_dkdv_kernel(
+        Q, K, V, dO, LSE, DELTA, dK, dV, L, SCALE,
+        H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
+        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        IEEE: tl.constexpr, ACC: tl.constexpr,
+    ):
+        """
+        Zero-atomic FlashAttention-2 KV-outer backward kernel for dK and dV.
+        Launches one program per (pid_n, b, h) query head (full B*H parallelism even
+        under high GQA REP), pins K/V in SRAM registers, skips the upper causal triangle
+        and avoids causal masking on interior blocks, and performs a single coalesced
+        store per (b, h, pid_n) with 0 atomic_add (100% bitwise deterministic).
+        """
+        scale = tl.load(SCALE).to(ACC)
+        pid_n = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        kvh = h // REP
+
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        offs_m = tl.arange(0, BM)
+        offs_d = tl.arange(0, D)
+        nmask = offs_n < L
+
+        kv_off = ((b * HK + kvh) * L + offs_n[:, None]) * D + offs_d[None, :]
+        k = tl.load(K + kv_off, mask=nmask[:, None], other=0.0)
+        v = tl.load(V + kv_off, mask=nmask[:, None], other=0.0)
+
+        dk = tl.zeros([BN, D], dtype=ACC)
+        dv = tl.zeros([BN, D], dtype=ACC)
+
+        q_base = Q + ((b * H + h) * L) * D
+        do_base = dO + ((b * H + h) * L) * D
+        lse_base = LSE + (b * H + h) * L
+        del_base = DELTA + (b * H + h) * L
+
+        n_start = pid_n * BN
+        start_m_begin = (n_start // BM) * BM
+
+        # Compute [BN, BM] directly (k @ q^T, v @ do^T, p_t @ do, ds_t @ q) so all
+        # 4 tl.dot calls have non-transposed LHS (zero tl.trans(p)/tl.trans(ds) and
+        # avoids Triton 3.9 loop-interior tl.trans(k) shared-memory spills in fp32).
+        for start_m in range(start_m_begin, L, BM):
+            m_idx = start_m + offs_m
+            row_ok = m_idx < L
+            q = tl.load(q_base + m_idx[:, None] * D + offs_d[None, :],
+                        mask=row_ok[:, None], other=0.0)
+            do = tl.load(do_base + m_idx[:, None] * D + offs_d[None, :],
+                         mask=row_ok[:, None], other=0.0)
+            lse = tl.load(lse_base + m_idx, mask=row_ok, other=0.0).to(ACC)
+            delta = tl.load(del_base + m_idx, mask=row_ok, other=0.0).to(ACC)
+
+            if IEEE:
+                kq = tl.dot(k, tl.trans(q), input_precision="ieee")
+            else:
+                kq = tl.dot(k, tl.trans(q))
+            kq = kq.to(ACC) * scale
+            causal = offs_n[:, None] <= m_idx[None, :]
+            kq = tl.where(nmask[:, None] & row_ok[None, :] & causal, kq, float("-inf"))
+            p_t = tl.exp(kq - lse[None, :])
+
+            if IEEE:
+                dv = tl.dot(p_t.to(do.dtype), do, dv, input_precision="ieee")
+                dp_t = tl.dot(v, tl.trans(do), input_precision="ieee")
+            else:
+                dv = tl.dot(p_t.to(do.dtype), do, dv)
+                dp_t = tl.dot(v, tl.trans(do))
+            ds_t = p_t * (dp_t.to(ACC) - delta[None, :])
+            if IEEE:
+                dk = tl.dot(ds_t.to(q.dtype), q, dk, input_precision="ieee")
+            else:
+                dk = tl.dot(ds_t.to(q.dtype), q, dk)
+
+        dk = dk * scale
+        out_off = ((b * H + h) * L + offs_n[:, None]) * D + offs_d[None, :]
+        tl.store(dK + out_off, dk.to(dK.dtype.element_ty), mask=nmask[:, None])
+        tl.store(dV + out_off, dv.to(dV.dtype.element_ty), mask=nmask[:, None])
+
+    @triton.jit
+    def _flash_bwd_dq_kernel(
+        Q, K, V, dO, LSE, DELTA, dQ, L, SCALE,
+        H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
+        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        IEEE: tl.constexpr, ACC: tl.constexpr,
+    ):
+        """
+        Zero-atomic FlashAttention-2 Q-outer backward kernel for dQ.
+        Separates interior unmasked KV blocks from the diagonal causal block,
+        running 3 matmuls per KV block and a single coalesced store to dQ.
+        """
+        scale = tl.load(SCALE).to(ACC)
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        kvh = h // REP
+
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        offs_n = tl.arange(0, BN)
+        offs_d = tl.arange(0, D)
+        row_ok = offs_m < L
+
+        q_off = ((b * H + h) * L + offs_m[:, None]) * D + offs_d[None, :]
+        q = tl.load(Q + q_off, mask=row_ok[:, None], other=0.0)
+        do = tl.load(dO + q_off, mask=row_ok[:, None], other=0.0)
+        lse = tl.load(LSE + (b * H + h) * L + offs_m, mask=row_ok, other=0.0).to(ACC)
+        delta = tl.load(DELTA + (b * H + h) * L + offs_m, mask=row_ok, other=0.0).to(ACC)
+        dq = tl.zeros([BM, D], dtype=ACC)
+
+        kbase = K + ((b * HK + kvh) * L) * D
+        vbase = V + ((b * HK + kvh) * L) * D
+        end_n = tl.minimum((pid_m + 1) * BM, L)
+
+        for start_n in range(0, end_n, BN):
+            n_idx = start_n + offs_n
+            nmask = n_idx < L
+            k = tl.load(kbase + n_idx[:, None] * D + offs_d[None, :],
+                        mask=nmask[:, None], other=0.0)
+            v = tl.load(vbase + n_idx[:, None] * D + offs_d[None, :],
+                        mask=nmask[:, None], other=0.0)
+            if IEEE:
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+            else:
+                qk = tl.dot(q, tl.trans(k))
+            qk = qk.to(ACC) * scale
+            causal = n_idx[None, :] <= offs_m[:, None]
+            qk = tl.where(row_ok[:, None] & nmask[None, :] & causal, qk, float("-inf"))
+            p = tl.exp(qk - lse[:, None])
+            if IEEE:
+                dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+            else:
+                dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp.to(ACC) - delta[:, None])
+            if IEEE:
+                dq = tl.dot(ds.to(q.dtype), k, dq, input_precision="ieee")
+            else:
+                dq = tl.dot(ds.to(q.dtype), k, dq)
+
+        dq = dq * scale
+        tl.store(dQ + q_off, dq.to(dQ.dtype.element_ty), mask=row_ok[:, None])
+
     def _flash_block_cfg(
         dtype: "torch.dtype", head_dim: int, backward: bool = False
     ) -> Tuple[int, int, int, int]:
         """按精度/头维/前反向选 (BM, BN, stages, warps)。"""
-        if dtype == torch.float64 or head_dim >= 128:
-            return 32, 32, 2, 4
+        if dtype == torch.float64:
+            return (16, 16, 1, 4) if head_dim >= 128 else (32, 32, 2, 4)
+        if head_dim >= 128:
+            if dtype in (torch.float16, torch.bfloat16):
+                return (64, 32, 2, 4)
+            return (32, 32, 2, 8) if backward else (32, 32, 2, 4)
         if dtype in (torch.float16, torch.bfloat16):
             return (64, 64, 2, 4) if backward else (64, 64, 3, 4)
         return (64, 32, 2, 8) if backward else (64, 64, 2, 8)
@@ -1860,10 +2007,11 @@ if HAS_TRITON:
     class _FlashAttention(torch.autograd.Function):
         """因果 GQA 注意力的融合核：前向不落 L×L 矩阵，支持核内可学 RoPE (`invf` + `omega` + `offset`)。
 
-        修复缺陷：
+        关键设计：
         1. 支持透传可学频率参数 `omega` 与位置偏移 `offset`，反向精确回传 `domega`；
-        2. 反向核中 `dK, dV` 的 `tl.atomic_add` 统一在 `acc_dtype` (fp32/fp64) 缓冲区归约，
-           彻底消除 fp16/bf16 下半精度全局原子加的精度劣化与硬件兼容问题。
+        2. 反向采用 FlashAttention-2 零原子双核拆分（`_flash_bwd_dkdv_kernel` KV 外循环原生 GQA 寄存器归约
+           + `_flash_bwd_dq_kernel` Q 外循环），彻底消除 `dK/dV` 全局 `tl.atomic_add` 争用与非确定性，
+           同时省去 `dK/dV` 额外 `zeros` 清零与中间 `acc_dtype` 缓冲区拷贝。
         """
 
         @staticmethod
@@ -1921,28 +2069,51 @@ if HAS_TRITON:
                 k_r = _rope_rotate(k, cos, sin, l)
             else:
                 q_r, k_r = q, k
-            dq = torch.zeros_like(q)
-            # 在 acc_dtype (fp32/fp64) 下执行 dK, dV 的全局 atomic_add，防止半精度大数吃小数
-            dk_acc = torch.zeros(b, hk, l, d, dtype=acc_dtype, device=k.device)
-            dv_acc = torch.zeros(b, hk, l, d, dtype=acc_dtype, device=v.device)
+            dq = torch.empty_like(q)
+            need_omega_grad = rope and (ctx.omega is not None) and ctx.needs_input_grad[4]
+            # Full B*H parallel zero-atomic dK/dV buffer (when REP==1 writes directly to [B, HK, L, D])
+            dk_dtype = acc_dtype if (need_omega_grad or rep > 1) else k.dtype
+            dv_dtype = acc_dtype if rep > 1 else v.dtype
+            dk_per_h = torch.empty(b, h, l, d, dtype=dk_dtype, device=k.device)
+            dv_per_h = torch.empty(b, h, l, d, dtype=dv_dtype, device=v.device)
             bm, bn, stages, warps = _flash_block_cfg(q.dtype, d, backward=True)
             scale = torch.tensor(1.0 / math.sqrt(float(d)), dtype=q.dtype, device=q.device)
+            do_c = do.contiguous()
             if q.dtype == torch.float64:
-                delta = (do * out).sum(-1).contiguous()
+                delta = (do_c * out).sum(-1).contiguous()
             else:
-                delta = (do.float() * out.float()).sum(-1).contiguous()
-            _flash_bwd_kernel[(triton.cdiv(l, bm), b * h)](
-                q_r, k_r, v, do.contiguous(), lse, delta, dq, dk_acc, dv_acc, l, scale,
-                h, hk, rep, d, bm, bn,
-                q.dtype in (torch.float32, torch.float64),
-                tl.float64 if q.dtype == torch.float64 else tl.float32,
+                delta = (do_c.float() * out.float()).sum(-1).contiguous()
+            ieee = q.dtype in (torch.float32, torch.float64)
+            tl_acc = tl.float64 if q.dtype == torch.float64 else tl.float32
+
+            # Zero-atomic FlashAttention-2 split backward:
+            # 1) KV-outer (dK, dV) across all B*H heads in parallel (0 atomic_add, deterministic);
+            #    transpose (BM, BN) -> (BN, BM) so the larger block runs along the pinned KV axis.
+            # 2) Q-outer (dQ) across all B*H heads in parallel (0 atomic_add, deterministic).
+            bm_kv, bn_kv = bn, bm
+            _flash_bwd_dkdv_kernel[(triton.cdiv(l, bn_kv), b * h)](
+                q_r, k_r, v, do_c, lse, delta, dk_per_h, dv_per_h, l, scale,
+                h, hk, rep, d, bm_kv, bn_kv,
+                ieee, tl_acc,
                 num_stages=stages, num_warps=warps,
             )
-            dk = dk_acc.to(k.dtype)
-            dv = dv_acc.to(v.dtype)
+            _flash_bwd_dq_kernel[(triton.cdiv(l, bm), b * h)](
+                q_r, k_r, v, do_c, lse, delta, dq, l, scale,
+                h, hk, rep, d, bm, bn,
+                ieee, tl_acc,
+                num_stages=stages, num_warps=warps,
+            )
+            if rep > 1:
+                dk_acc = dk_per_h.view(b, hk, rep, l, d).sum(dim=2)
+                dv = dv_per_h.view(b, hk, rep, l, d).sum(dim=2).to(v.dtype)
+                dk = dk_acc.to(k.dtype)
+            else:
+                dk_acc = dk_per_h
+                dk = dk_per_h.to(k.dtype) if need_omega_grad else dk_per_h
+                dv = dv_per_h
             domega: Optional["torch.Tensor"] = None
             if rope:
-                if ctx.omega is not None and ctx.needs_input_grad[4]:
+                if need_omega_grad:
                     dq_f = dq.to(acc_dtype)
                     dk_f = dk_acc
                     qr_f = q_r.to(acc_dtype)

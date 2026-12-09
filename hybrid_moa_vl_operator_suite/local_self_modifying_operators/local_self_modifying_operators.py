@@ -1664,28 +1664,45 @@ if HAS_TORCH:
             x_loc = x.view(B, L, self.G, self.D_g)
 
             # Path A: Instantaneous Local Self-Modifying Weight Operator
-            # Token-invariant group contractions avoid cuBLAS strided-batched GEMM M=B*L tile switching
-            y_base = (x_loc.unsqueeze(-1) * self.w_base).sum(dim=-2).contiguous()
-            u_basis = (x_loc.unsqueeze(-1) * self.u_gen_weight).sum(dim=-2).contiguous().view(
-                B, L, self.G, self.D_g, self.R
+            # Batched group GEMM (O(B*L*D) memory) instead of broadcasting 4D/5D outer products.
+            x_g = x_loc.permute(2, 0, 1, 3).reshape(self.G, B * L, self.D_g)
+            y_base = (
+                torch.bmm(x_g, self.w_base)
+                .view(self.G, B, L, self.D_g)
+                .permute(1, 2, 0, 3)
+                .contiguous()
             )
-            v_basis = (x_loc.unsqueeze(-1) * self.v_gen_weight).sum(dim=-2).contiguous().view(
-                B, L, self.G, self.D_g, self.R
+            u_basis = (
+                torch.bmm(x_g, self.u_gen_weight)
+                .view(self.G, B, L, self.D_g, self.R)
+                .permute(1, 2, 0, 3, 4)
+                .contiguous()
             )
-            z_proj = ((v_basis * x_loc.unsqueeze(-1)).sum(dim=-2) * (self.D_g ** -0.5)).contiguous()
+            v_basis = (
+                torch.bmm(x_g, self.v_gen_weight)
+                .view(self.G, B, L, self.D_g, self.R)
+                .permute(1, 2, 0, 3, 4)
+                .contiguous()
+            )
+            z_proj = (
+                torch.matmul(x_loc.unsqueeze(-2), v_basis).squeeze(-2)
+                * (self.D_g ** -0.5)
+            ).contiguous()
 
             y_inst = FusedLocalSelfModWeightFunction.apply(
                 y_base, u_basis, z_proj, self.eta, self.lambda_oja, self.alpha_mod
             ).reshape(B, L, D)
 
             # Path B: Persistent SRAM Token-Fused Recurrent Delta-Oja Plasticity
-            qkv = (x_loc.unsqueeze(-1) * self.qkv_local).sum(dim=-2).contiguous()
+            qkv = (
+                torch.bmm(x_g, self.qkv_local)
+                .view(self.G, B, L, 3 * self.D_g)
+                .permute(1, 2, 0, 3)
+                .contiguous()
+            )
             q, k, v = qkv.chunk(3, dim=-1)
 
-            gates = torch.sigmoid(
-                (x.unsqueeze(-2) * self.plasticity_gates.weight).sum(dim=-1)
-                + self.plasticity_gates.bias
-            )
+            gates = torch.sigmoid(self.plasticity_gates(x))
             eta_gate, gamma_forget = gates.chunk(2, dim=-1)
 
             w_init = self.w_base if state is None else state
@@ -1694,7 +1711,7 @@ if HAS_TORCH:
             )
             y_rec = y_rec_4d.reshape(B, L, D)
             y_cat = torch.cat([y_inst, y_rec], dim=-1)
-            y_proj = (y_cat.unsqueeze(-2) * self.out_proj.weight).sum(dim=-1)
+            y_proj = self.out_proj(y_cat)
             out = self.out_norm(y_proj)
 
             with torch.no_grad():

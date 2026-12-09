@@ -7,11 +7,21 @@ autograd, and sampled events supply a score term through their log probability.
 
 from itertools import accumulate
 from math import comb, exp, expm1, isclose, isfinite
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
-import torch
-from torch import Tensor, nn
-from torch.nn import functional as F
+try:
+    import torch
+    from torch import Tensor, nn
+    from torch.nn import functional as F
+    HAS_TORCH = True
+    _NBSC_MODULE_BASE = nn.Module
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    Tensor = Any  # type: ignore[assignment,misc]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    HAS_TORCH = False
+    _NBSC_MODULE_BASE = object
 
 
 __all__ = ["NBSCOperator", "NBSCState", "NBSCOutput"]
@@ -115,7 +125,7 @@ def _topology(segments, return_delay_s):
     return neurons, tuple(edges)
 
 
-class NBSCOperator(nn.Module):
+class NBSCOperator(_NBSC_MODULE_BASE):
     """One explicit brain-spinal-muscle transition with trainable parameters.
 
     Drive has shape (B, N) and load (B, K), in N m. Optional uniform inputs
@@ -143,6 +153,11 @@ class NBSCOperator(nn.Module):
     def __init__(self, segments=4, step_s=.001, release_sites=4, return_delay_s=.023,
                  return_weak=.50, return_thresholds=(.000005, .000012), return_memory_s=6.,
                  return_filter_s=1., *, spike_voltage_scale=.07, sensory_spike_voltage_scale=None):
+        if not HAS_TORCH:
+            raise ImportError(
+                "PyTorch is required to instantiate NBSCOperator; "
+                "install torch or inspect the pure-Python circuit topology via _topology()."
+            )
         super().__init__()
         if type(segments) is not int or segments < 4:
             raise ValueError("segments must be an integer of at least four")
