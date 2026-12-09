@@ -30,7 +30,7 @@
 |---|---|---|
 | 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/46 模块独立 import，429 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
 | 五维独立性审计 | `python3 hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | **ALL 5 DIMENSIONS VERIFIED**（46 条 ISOLATED PASS） |
-| 2-rank Gloo ZeRO-3 验收 | 2 进程运行 `tests/plugin_acceptance/worker_zero3_gloo.py` | `SHRINK 60→32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` |
+| 2-rank Gloo ZeRO-3 验收 | `python3 tests/plugin_acceptance/worker_zero3_gloo.py`（FileStore 自启动 2 进程） | **2026-12-09 后台任务 `bg_11d91084-9221-4aa2-8b55-03833a76ab86`：`succeeded` / exit 0**；`SHRINK 60→32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` |
 | NBSC-Ω 验收 | `python3 tests/plugin_acceptance/test_nbsc_omega.py` | **8/8 PASS** + 无 `torch` 导入 PASS |
 | 行数与核数一致性 | AST 全量扫描 `hybrid_moa_vl_operator_suite/` | 74 文件 64,967 行，167 核中 165/167 实装接线，不一致 **0** 处 |
 

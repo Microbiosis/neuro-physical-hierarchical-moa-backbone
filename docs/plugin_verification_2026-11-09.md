@@ -115,14 +115,17 @@ if not out_requires_grad:
 ## 四、复现方式
 
 ```bash
-# ZeRO-3（无 GPU 要求，2 分钟）
-python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29701 \
-        tests/plugin_acceptance/worker_zero3_gloo.py
+# ZeRO-3（无 GPU 要求；FileStore 自启动 2 进程）
+python3 tests/plugin_acceptance/worker_zero3_gloo.py
 
 # 序列并行（需 2 GPU）
 python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29513 \
         tests/plugin_acceptance/worker_sequence_parallel.py
 ```
+
+2026-12-09 复跑成功：后台任务 `bg_11d91084-9221-4aa2-8b55-03833a76ab86`，
+状态 `succeeded`，退出码 `0`；`SHRINK 60 -> 32`、`ngrads=14`、
+`REDUCE_SCATTER worst=0.000e+00`、`ratio=-1.00000000`。
 
 ## 五、一处仍未覆盖
 

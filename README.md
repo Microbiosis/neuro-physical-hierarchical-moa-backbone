@@ -320,7 +320,7 @@ Additional acceptance & GPU benchmarks (RTX 5070 Laptop GPU, `torch 2.14.1+cu132
 
 - **12/12 first-principles domain blocks**: persistent-SRAM zero-atomic Triton kernels (`0.00e+00` bitwise determinism across `fp64/fp32/fp16/bf16`), **397× – 3,689×** speedup vs eager at `B=4, L=512, D=128 bf16`, **0.99M – 2.24M tok/s** at `L=4096 bf16`, and **5.0× – 52.1×** lower MSE vs legacy operators on external physical/neurodynamic ground-truth benchmarks.
 - **11-block stacked end-to-end training** (`896,905` params, `bf16` AMP + AdamW, `B=4, L=128, D=128`): 40 steps loss `0.8489 → 0.2581`, VRAM `82,726,912 B → 82,726,912 B` (**`+0 B` leak**).
-- **2-rank Gloo ZeRO-3 acceptance** (`tests/plugin_acceptance/worker_zero3_gloo.py`): `SHRINK 60 -> 32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` (with real $1/N$ shard memory release).
+- **2-rank Gloo ZeRO-3 acceptance** (`python tests/plugin_acceptance/worker_zero3_gloo.py`, FileStore self-launch): 2026-12-09 background task `bg_11d91084-9221-4aa2-8b55-03833a76ab86` **succeeded (exit 0)**; `SHRINK 60 -> 32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` (with real $1/N$ shard memory release).
 - **NBSC-Ω acceptance** (`tests/plugin_acceptance/test_nbsc_omega.py`): **8/8 PASS** + verified clean import without `torch`.
 
 Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` inside the package):

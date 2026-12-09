@@ -8,9 +8,13 @@ ZeRO-3 参数分片/归约，以及 Megatron 序列并行的前向/反向 P2P。
 ## 1. ZeRO-3：分片 / all-gather / 训练 / reduce-scatter
 
 ```bash
-python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29701 \
-        tests/plugin_acceptance/worker_zero3_gloo.py
+python3 tests/plugin_acceptance/worker_zero3_gloo.py
 ```
+
+脚本自行用 `FileStore` 拉起 2 个进程，不依赖 `torchrun` 的 libuv rendezvous。
+旧的 `torchrun` / `USE_LIBUV` 启动方式已停用：当前部分 PyTorch 构建的
+`TCPStore` 默认 `use_libuv=True`，而 `torchrun` 的静态 rendezvous 未显式关闭它，
+设置环境变量也无法改变该调用路径。
 
 期望输出（rank 0）：
 
@@ -20,6 +24,13 @@ python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29701 \
 [r0] 3.REDUCE_SCATTER 14 shards worst=0.000e+00 OK
   4.SUM shards=-2.67072926 grads=-2.67072926 ratio=-1.00000000
 ```
+
+### 本次成功记录（2026-12-09）
+
+- 命令：`python tests/plugin_acceptance/worker_zero3_gloo.py`
+- 后台任务：`bg_11d91084-9221-4aa2-8b55-03833a76ab86`
+- 状态：`succeeded`，退出码 `0`
+- 结果：`SHRINK 60 -> 32 (53.3%)`；`TRAIN OK ngrads=14`；`REDUCE_SCATTER worst=0.000e+00`；`ratio=-1.00000000`
 
 四项含义：
 
