@@ -587,6 +587,80 @@ def test_domain_ops():
     return "quantum_tidal + neuro forward ok, both return (out, diagnostics)"
 
 
+def test_first_principles_domain_blocks():
+    """全部 12 个第一性原理重构领域算子块（连续动力学 / 量子通道 / 隐式不动点 / 主动推理）前反向与诊断检查。"""
+    import torch
+
+    pkg = importlib.import_module(PKG)
+    torch.manual_seed(12)
+    B, L, D = 2, 12, 32
+
+    # 1) Wake-Sleep CLS 持续学习算子（2D 特征输入）
+    ws = pkg.WakeSleepConsolidationOp(
+        pkg.WakeSleepCLSConfig(
+            d_in=D, d_out=D, d_neo=64, d_dg=64, n_dream_anchors=8, n_ca3_slots=8
+        )
+    )
+    x2 = torch.randn(4, D, requires_grad=True)
+    w2 = torch.randn(4, D)
+    y2 = ws(x2)
+    assert y2.shape == (4, D) and torch.isfinite(y2).all(), "WakeSleepConsolidationOp 输出异常"
+    (y2.float() * w2).mean().backward()
+    assert float(x2.grad.norm()) > 0.0 and torch.isfinite(x2.grad).all(), "WakeSleepConsolidationOp 梯度异常"
+
+    # 2..12) 11 个序列 [B, L, D] -> ([B, L, D], diag) 第一性原理算子块
+    x = torch.randn(B, L, D)
+    w = torch.randn(B, L, D)
+    specs = [
+        ("DelayedCorticospinalODE", pkg.DelayedCorticospinalODEConfig(d_model=D), pkg.DelayedCorticospinalChaoticODEBlock),
+        ("ChiralBoltzmann", pkg.ChiralBoltzmannConfig(d_model=D), pkg.ChiralBoltzmannBaryogenesisBlock),
+        ("SplitStepSchrodinger", pkg.SplitStepSchrodingerConfig(d_model=D), pkg.SplitStepSchrodingerTidalBlock),
+        ("SymplecticBrane", pkg.SymplecticRelativisticBraneConfig(d_model=D), pkg.SymplecticRelativisticBraneBlock),
+        ("GaussianZPE", pkg.GaussianQuantumOpticsConfig(d_model=D), pkg.GaussianQuantumOpticsZPEBlock),
+        ("LindbladBloch", pkg.LindbladBlochResourceConfig(d_model=D), pkg.LindbladBlochResourceBlock),
+        ("SpinalCPG_ODE", pkg.SpinalCPGReflexODEConfig(d_model=D), pkg.SpinalCPGReflexODEBlock),
+        ("CorticoBistable", pkg.CorticolimbicBistableMemoryConfig(d_model=D), pkg.CorticolimbicBistableMemoryBlock),
+        ("ImplicitIFT", pkg.ImplicitFixedPointRooflineConfig(d_model=D), pkg.ImplicitFixedPointRooflineBlock),
+        ("DendriticFHN", pkg.TwoCompartmentDendriticFHNConfig(d_model=D), pkg.TwoCompartmentDendriticFHNBlock),
+        ("ActiveInfStar", pkg.ActiveInferenceMultiAgentConfig(d_model=D), pkg.ActiveInferenceMultiAgentBlock),
+    ]
+    for name, cfg, cls in specs:
+        op = cls(cfg)
+        xin = x.clone().requires_grad_(True)
+        out, diag = op(xin)
+        assert out.shape == (B, L, D) and torch.isfinite(out).all(), f"{name} 输出异常"
+        assert isinstance(diag, dict) and diag, f"{name} 无诊断输出"
+        (out.float() * w).mean().backward()
+        assert float(xin.grad.norm()) > 0.0 and torch.isfinite(xin.grad).all(), f"{name} 梯度异常"
+    return "12/12 第一性原理领域算子块前向/反向/诊断 ok"
+
+
+def test_upgraded_infrastructure_modules():
+    """5 个升级后的基础设施可训练 nn.Module（物理波 / 高阶 PDE / 检查点伴随 / 序列并行 / 物理插件）前反向检查。"""
+    import torch
+
+    pkg = importlib.import_module(PKG)
+    torch.manual_seed(16)
+    B, L, D = 2, 12, 32
+    x = torch.randn(B, L, D)
+    w = torch.randn(B, L, D)
+    modules = [
+        ("UnifiedPhysicalWave", pkg.UnifiedPhysicalWaveDynamicsModule(pkg.PhysicalWaveDynamicsConfig(d_model=D))),
+        ("UnifiedHighOrderPDE", pkg.UnifiedHighOrderPhysicsMegakernelModule(d_model=D)),
+        ("CheckpointedVerlet", pkg.CheckpointedAdaptiveStormerVerletModule(d_model=D)),
+        ("DistSeqParallel", pkg.DistributedSequenceParallelModule(d_model=D, num_ranks=2, num_groups=2)),
+        ("HybridPhysicalMoABlock", pkg.HybridPhysicalMoABlock(d_model=D)),
+    ]
+    for name, op in modules:
+        xin = x.clone().requires_grad_(True)
+        res = op(xin)
+        out = res[0] if isinstance(res, tuple) else res
+        assert out.shape == (B, L, D) and torch.isfinite(out).all(), f"{name} 输出异常"
+        (out.float() * w).mean().backward()
+        assert float(xin.grad.norm()) > 0.0 and torch.isfinite(xin.grad).all(), f"{name} 梯度异常"
+    return "5/5 升级基础设施 nn.Module 前向/反向 ok"
+
+
 # --------------------------------------------------------------------------- #
 # 4. triton tile simulators
 # --------------------------------------------------------------------------- #
@@ -660,6 +734,8 @@ def main() -> int:
         check("torch MoA stack (proposer + attention + 2 aggregators)", test_torch_moa_stack)
         check("torch new domain operators (sleep, vacuum ZPE, CPU-GPU, quantum resource)", test_new_domain_ops)
         check("torch domain operators (quantum tidal, neuro)", test_domain_ops)
+        check("torch first-principles domain blocks (all 12 reshaped operators)", test_first_principles_domain_blocks)
+        check("torch upgraded infrastructure nn.Module layers (5/5)", test_upgraded_infrastructure_modules)
         check("upstream dissociative verification suite", test_upstream_dissociative_suite)
         check("triton tile simulators vs references", test_triton_simulators)
     elif not quick:
