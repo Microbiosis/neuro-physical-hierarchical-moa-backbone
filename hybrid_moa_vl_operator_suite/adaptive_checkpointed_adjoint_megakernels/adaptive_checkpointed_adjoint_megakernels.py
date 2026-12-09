@@ -47,14 +47,21 @@ except ImportError:
 try:
     import triton
     import triton.language as tl
+    import triton.language.extra.libdevice as tld
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
 
     class _TritonDummy:
         @staticmethod
-        def jit(fn: Callable) -> Callable:
-            return fn
+        def jit(fn: Optional[Callable] = None, **kwargs) -> Callable:
+            if fn is not None:
+                return fn
+
+            def _decorator(f: Callable) -> Callable:
+                return f
+
+            return _decorator
 
         @staticmethod
         def cdiv(x: int, y: int) -> int:
@@ -69,9 +76,12 @@ except ImportError:
     class _TritonLangDummy:
         constexpr = int
         static_range = range
+        float32 = float
+        float64 = float
 
     triton = _TritonDummy()  # type: ignore
     tl = _TritonLangDummy()  # type: ignore
+    tld = None  # type: ignore
 
 
 # ==============================================================================
@@ -80,12 +90,19 @@ except ImportError:
 EPS_ZPE: float = 1e-4
 
 
-
 __all__ = [
     "CheckpointedAdaptiveStormerVerletOp",
     "AdaptiveCrankNicolsonIMEX2DOp",
     "AdaptiveEmbeddedRK21ZPEWaveOp",
     "AdaptiveDBIGaugeMembraneOp",
+    "CheckpointedAdaptiveStormerVerletAutogradFn",
+    "AdaptiveCrankNicolsonIMEX2DAutogradFn",
+    "AdaptiveEmbeddedRK21ZPEWaveAutogradFn",
+    "AdaptiveDBIGaugeMembraneAutogradFn",
+    "CheckpointedAdaptiveStormerVerletModule",
+    "AdaptiveCrankNicolsonIMEX2DModule",
+    "AdaptiveEmbeddedRK21ZPEWaveModule",
+    "AdaptiveDBIGaugeMembraneModule",
 ]
 
 def softplus_pos_np(x: np.ndarray, eps: float = EPS_ZPE) -> np.ndarray:
@@ -116,9 +133,44 @@ def d_sigmoid_np(x: np.ndarray) -> np.ndarray:
 
 
 # ==============================================================================
-# 1. @triton.jit Checkpointed & Adaptive Megakernels (O(sqrt(L)*D) HBM Memory)
+# 1. @triton.jit Checkpointed & Adaptive Megakernels (All 8 Fwd/Bwd Kernels)
+#    O(sqrt(L)*D) HBM checkpointing with strict O(L) compute, dynamic shapes
+#    (do_not_specialize), multi-precision (fp64/fp32/bf16/fp16), zero atomics.
 # ==============================================================================
 @triton.jit
+def _ac_exp(x, FP64: tl.constexpr):
+    if FP64:
+        return tld.exp(x)
+    return tl.exp(x)
+
+
+@triton.jit
+def _ac_log(x, FP64: tl.constexpr):
+    if FP64:
+        return tld.log(x)
+    return tl.log(x)
+
+
+@triton.jit
+def _ac_sigmoid(x, FP64: tl.constexpr):
+    pos = x >= 0.0
+    z_pos = _ac_exp(-tl.where(pos, x, 0.0), FP64)
+    z_neg = _ac_exp(tl.where(pos, 0.0, x), FP64)
+    return tl.where(pos, 1.0 / (1.0 + z_pos), z_neg / (1.0 + z_neg))
+
+
+@triton.jit
+def _ac_softplus_pos(x, eps, FP64: tl.constexpr):
+    return _ac_log(1.0 + _ac_exp(-tl.abs(x), FP64), FP64) + tl.maximum(x, 0.0) + eps
+
+
+@triton.jit(
+    do_not_specialize=[
+        "L", "SEG_LEN", "Dh",
+        "stride_xb", "stride_xl", "stride_xd",
+        "stride_cb", "stride_cs", "stride_cd",
+    ]
+)
 def checkpointed_adaptive_verlet_fwd_kernel(
     U_ptr,
     V_ptr,
@@ -132,20 +184,24 @@ def checkpointed_adaptive_verlet_fwd_kernel(
     P_ckpt_ptr,
     YQ_ptr,
     YP_ptr,
-    stride_b,
-    stride_l,
-    stride_d,
-    stride_ckpt_b,
-    stride_ckpt_s,
-    L: tl.constexpr,
-    SEG_LEN: tl.constexpr,
-    Dh: tl.constexpr,
-    BLOCK_DH: tl.constexpr,
+    stride_xb,
+    stride_xl,
+    stride_xd,
+    stride_cb,
+    stride_cs,
+    stride_cd,
+    L,
+    SEG_LEN,
+    Dh,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DH: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
 ):
     """
     O(sqrt(L) * D) Checkpointed Adaptive Störmer-Verlet Forward Megakernel.
-    Streams through L sequence steps in SRAM registers, storing ONLY segment boundary
-    checkpoints (q_ckpt[s], p_ckpt[s]) every SEG_LEN = ceil(sqrt(L)) steps to HBM.
+    Streams through dynamic runtime L steps in SRAM registers, storing ONLY
+    segment boundary checkpoints (q_ckpt[s], p_ckpt[s]) every SEG_LEN steps.
     Grid: (B, triton.cdiv(Dh, BLOCK_DH))
     """
     pid_b = tl.program_id(0)
@@ -153,36 +209,32 @@ def checkpointed_adaptive_verlet_fwd_kernel(
     offs_d = pid_d * BLOCK_DH + tl.arange(0, BLOCK_DH)
     mask_d = offs_d < Dh
 
-    omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    gamma_raw = tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    dt_raw = tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    eta_raw = tl.load(Eta_err_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    lam_raw = tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    kappa_raw = tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-
-    omega_eff = tl.log(1.0 + tl.exp(-tl.abs(omega_raw))) + tl.maximum(omega_raw, 0.0) + 1e-4
-    gamma_eff = 1.0 / (1.0 + tl.exp(-gamma_raw))
-    dt_base = 1.0 / (1.0 + tl.exp(-dt_raw))
-    eta_eff = tl.log(1.0 + tl.exp(-tl.abs(eta_raw))) + tl.maximum(eta_raw, 0.0) + 1e-4
-    lam_eff = tl.log(1.0 + tl.exp(-tl.abs(lam_raw))) + tl.maximum(lam_raw, 0.0) + 1e-4
-    kappa_eff = tl.log(1.0 + tl.exp(-tl.abs(kappa_raw))) + tl.maximum(kappa_raw, 0.0) + 1e-4
+    omega_eff = _ac_softplus_pos(tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    gamma_eff = _ac_sigmoid(tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    dt_base = _ac_sigmoid(tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    eta_eff = _ac_softplus_pos(tl.load(Eta_err_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    lam_eff = _ac_softplus_pos(tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    kappa_eff = _ac_softplus_pos(tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
 
     omega_sq = omega_eff * omega_eff
     damp_half = 1.0 - 0.5 * gamma_eff
 
-    q_reg = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    p_reg = tl.zeros([BLOCK_DH], dtype=tl.float64)
+    q_reg = tl.zeros([BLOCK_DH], dtype=ACC)
+    p_reg = tl.zeros([BLOCK_DH], dtype=ACC)
 
-    for t in tl.static_range(0, L):
+    x_b_base = pid_b * stride_xb + offs_d * stride_xd
+    c_b_base = pid_b * stride_cb + offs_d * stride_cd
+
+    for t in range(0, L):
         if (t % SEG_LEN) == 0:
             seg_idx = t // SEG_LEN
-            ckpt_off = pid_b * stride_ckpt_b + seg_idx * stride_ckpt_s + offs_d * stride_d
-            tl.store(Q_ckpt_ptr + ckpt_off, q_reg, mask=mask_d)
-            tl.store(P_ckpt_ptr + ckpt_off, p_reg, mask=mask_d)
+            ckpt_off = c_b_base + seg_idx * stride_cs
+            tl.store(Q_ckpt_ptr + ckpt_off, q_reg.to(Q_ckpt_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(P_ckpt_ptr + ckpt_off, p_reg.to(P_ckpt_ptr.dtype.element_ty), mask=mask_d)
 
-        base_off = pid_b * stride_b + t * stride_l + offs_d * stride_d
-        u_t = tl.load(U_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
-        v_t = tl.load(V_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
+        base_off = x_b_base + t * stride_xl
+        u_t = tl.load(U_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
+        v_t = tl.load(V_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
 
         e_loc = u_t * u_t + v_t * v_t + omega_sq * (q_reg * q_reg) + p_reg * p_reg
         dt_t = dt_base / tl.sqrt(1.0 + eta_eff * e_loc)
@@ -202,19 +254,28 @@ def checkpointed_adaptive_verlet_fwd_kernel(
         e_ham = 0.5 * (p_next * p_next + omega_sq * q_next_sq) + 0.25 * lam_eff * (q_next_sq * q_next_sq) * s_next
         env = 1.0 / tl.sqrt(1.0 + kappa_eff * e_ham)
 
-        tl.store(YQ_ptr + base_off, env * p_next, mask=mask_d)
-        tl.store(YP_ptr + base_off, -env * omega_eff * q_next, mask=mask_d)
+        tl.store(YQ_ptr + base_off, (env * p_next).to(YQ_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(YP_ptr + base_off, (-env * omega_eff * q_next).to(YP_ptr.dtype.element_ty), mask=mask_d)
 
         q_reg = q_next
         p_reg = p_next
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "L", "SEG_LEN", "NUM_SEGS", "Dh",
+        "stride_xb", "stride_xl", "stride_xd",
+        "stride_cb", "stride_cs", "stride_cd",
+        "stride_wb", "stride_ws", "stride_wd",
+    ]
+)
 def checkpointed_adaptive_verlet_adjoint_bwd_kernel(
     U_ptr,
     V_ptr,
     Q_ckpt_ptr,
     P_ckpt_ptr,
+    Q_work_ptr,
+    P_work_ptr,
     DYQ_ptr,
     DYP_ptr,
     Omega_raw_ptr,
@@ -225,25 +286,34 @@ def checkpointed_adaptive_verlet_adjoint_bwd_kernel(
     Kappa_raw_ptr,
     DU_ptr,
     DV_ptr,
-    DOmega_raw_ptr,
-    DGamma_raw_ptr,
-    DDt_raw_ptr,
-    DEta_err_raw_ptr,
-    DLambda_raw_ptr,
-    DKappa_raw_ptr,
-    stride_b,
-    stride_l,
-    stride_d,
-    stride_ckpt_b,
-    stride_ckpt_s,
-    L: tl.constexpr,
-    SEG_LEN: tl.constexpr,
-    NUM_SEGS: tl.constexpr,
-    Dh: tl.constexpr,
-    BLOCK_DH: tl.constexpr,
+    DOmega_part_ptr,
+    DGamma_part_ptr,
+    DDt_part_ptr,
+    DEta_part_ptr,
+    DLambda_part_ptr,
+    DKappa_part_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xd,
+    stride_cb,
+    stride_cs,
+    stride_cd,
+    stride_wb,
+    stride_ws,
+    stride_wd,
+    L,
+    SEG_LEN,
+    NUM_SEGS,
+    Dh,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DH: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
 ):
     """
-    O(sqrt(L) * D) Segment-Recomputed Discrete Adjoint Backward Megakernel.
+    True O(sqrt(L) * D) HBM + Strict O(L) Compute Segment-Recomputed Discrete Adjoint
+    Backward Megakernel. Replays each segment once into a reused O(sqrt(L)*D) scratch
+    buffer (Q_work, P_work) and sweeps backward with zero tl.atomic_add.
     Grid: (B, triton.cdiv(Dh, BLOCK_DH))
     """
     pid_b = tl.program_id(0)
@@ -251,78 +321,95 @@ def checkpointed_adaptive_verlet_adjoint_bwd_kernel(
     offs_d = pid_d * BLOCK_DH + tl.arange(0, BLOCK_DH)
     mask_d = offs_d < Dh
 
-    omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    gamma_raw = tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    dt_raw = tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    eta_raw = tl.load(Eta_err_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    lam_raw = tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
-    kappa_raw = tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float64)
+    omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    gamma_raw = tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    dt_raw = tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    eta_raw = tl.load(Eta_err_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    lam_raw = tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    kappa_raw = tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
 
-    sig_omega = 1.0 / (1.0 + tl.exp(-omega_raw))
-    gamma_eff = 1.0 / (1.0 + tl.exp(-gamma_raw))
+    sig_omega = _ac_sigmoid(omega_raw, FP64)
+    gamma_eff = _ac_sigmoid(gamma_raw, FP64)
     d_gamma = gamma_eff * (1.0 - gamma_eff)
-    dt_base = 1.0 / (1.0 + tl.exp(-dt_raw))
+    dt_base = _ac_sigmoid(dt_raw, FP64)
     d_dt = dt_base * (1.0 - dt_base)
-    sig_eta = 1.0 / (1.0 + tl.exp(-eta_raw))
-    sig_lam = 1.0 / (1.0 + tl.exp(-lam_raw))
-    sig_kappa = 1.0 / (1.0 + tl.exp(-kappa_raw))
+    sig_eta = _ac_sigmoid(eta_raw, FP64)
+    sig_lam = _ac_sigmoid(lam_raw, FP64)
+    sig_kappa = _ac_sigmoid(kappa_raw, FP64)
 
-    omega_eff = tl.log(1.0 + tl.exp(-tl.abs(omega_raw))) + tl.maximum(omega_raw, 0.0) + 1e-4
-    eta_eff = tl.log(1.0 + tl.exp(-tl.abs(eta_raw))) + tl.maximum(eta_raw, 0.0) + 1e-4
-    lam_eff = tl.log(1.0 + tl.exp(-tl.abs(lam_raw))) + tl.maximum(lam_raw, 0.0) + 1e-4
-    kappa_eff = tl.log(1.0 + tl.exp(-tl.abs(kappa_raw))) + tl.maximum(kappa_raw, 0.0) + 1e-4
+    omega_eff = _ac_softplus_pos(omega_raw, EPS_VAL, FP64)
+    eta_eff = _ac_softplus_pos(eta_raw, EPS_VAL, FP64)
+    lam_eff = _ac_softplus_pos(lam_raw, EPS_VAL, FP64)
+    kappa_eff = _ac_softplus_pos(kappa_raw, EPS_VAL, FP64)
 
     omega_sq = omega_eff * omega_eff
     damp_half = 1.0 - 0.5 * gamma_eff
 
-    lam_q_next = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    lam_p_next = tl.zeros([BLOCK_DH], dtype=tl.float64)
+    lam_q_next = tl.zeros([BLOCK_DH], dtype=ACC)
+    lam_p_next = tl.zeros([BLOCK_DH], dtype=ACC)
 
-    acc_d_omega = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    acc_d_gamma = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    acc_d_dt = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    acc_d_eta = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    acc_d_lam = tl.zeros([BLOCK_DH], dtype=tl.float64)
-    acc_d_kappa = tl.zeros([BLOCK_DH], dtype=tl.float64)
+    acc_d_omega = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_gamma = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_dt = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_eta = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_lam = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_kappa = tl.zeros([BLOCK_DH], dtype=ACC)
 
-    for seg_rev in tl.static_range(0, NUM_SEGS):
+    x_b_base = pid_b * stride_xb + offs_d * stride_xd
+    c_b_base = pid_b * stride_cb + offs_d * stride_cd
+    w_b_base = pid_b * stride_wb + offs_d * stride_wd
+
+    for seg_rev in range(0, NUM_SEGS):
         s = NUM_SEGS - 1 - seg_rev
         t_start = s * SEG_LEN
         t_end = tl.minimum(t_start + SEG_LEN, L)
         seg_steps = t_end - t_start
 
-        for local_rev in tl.static_range(0, seg_steps):
-            t = t_end - 1 - local_rev
-            ckpt_off = pid_b * stride_ckpt_b + s * stride_ckpt_s + offs_d * stride_d
-            q_prev = tl.load(Q_ckpt_ptr + ckpt_off, mask=mask_d, other=0.0).to(tl.float64)
-            p_prev = tl.load(P_ckpt_ptr + ckpt_off, mask=mask_d, other=0.0).to(tl.float64)
+        # Pass 1 (O(seg_steps)): Forward replay from checkpoint s into reused O(sqrt(L)*D) scratch
+        ckpt_off = c_b_base + s * stride_cs
+        q_cur = tl.load(Q_ckpt_ptr + ckpt_off, mask=mask_d, other=0.0).to(ACC)
+        p_cur = tl.load(P_ckpt_ptr + ckpt_off, mask=mask_d, other=0.0).to(ACC)
 
-            for tau in tl.static_range(t_start, t):
-                tau_off = pid_b * stride_b + tau * stride_l + offs_d * stride_d
-                u_tau = tl.load(U_ptr + tau_off, mask=mask_d, other=0.0).to(tl.float64)
-                v_tau = tl.load(V_ptr + tau_off, mask=mask_d, other=0.0).to(tl.float64)
-                e_loc_tau = u_tau * u_tau + v_tau * v_tau + omega_sq * (q_prev * q_prev) + p_prev * p_prev
-                dt_tau = dt_base / tl.sqrt(1.0 + eta_eff * e_loc_tau)
+        for local_idx in range(0, seg_steps):
+            w_off = w_b_base + local_idx * stride_ws
+            tl.store(Q_work_ptr + w_off, q_cur.to(Q_work_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(P_work_ptr + w_off, p_cur.to(P_work_ptr.dtype.element_ty), mask=mask_d)
 
-                q_sq_tau = q_prev * q_prev
-                s_tau = 1.0 / (1.0 + kappa_eff * q_sq_tau)
-                f_tau = -omega_sq * q_prev - lam_eff * q_prev * q_sq_tau * (s_tau * s_tau) * (1.0 + 0.5 * kappa_eff * q_sq_tau)
-                p_half_tau = damp_half * p_prev + 0.5 * dt_tau * f_tau + 0.5 * v_tau
-                q_next_tau = q_prev + dt_tau * p_half_tau + u_tau
+            t = t_start + local_idx
+            tau_off = x_b_base + t * stride_xl
+            u_tau = tl.load(U_ptr + tau_off, mask=mask_d, other=0.0).to(ACC)
+            v_tau = tl.load(V_ptr + tau_off, mask=mask_d, other=0.0).to(ACC)
 
-                qn_sq_tau = q_next_tau * q_next_tau
-                sn_tau = 1.0 / (1.0 + kappa_eff * qn_sq_tau)
-                fn_tau = -omega_sq * q_next_tau - lam_eff * q_next_tau * qn_sq_tau * (sn_tau * sn_tau) * (1.0 + 0.5 * kappa_eff * qn_sq_tau)
-                p_next_tau = damp_half * p_half_tau + 0.5 * dt_tau * fn_tau + 0.5 * v_tau
+            e_loc_tau = u_tau * u_tau + v_tau * v_tau + omega_sq * (q_cur * q_cur) + p_cur * p_cur
+            dt_tau = dt_base / tl.sqrt(1.0 + eta_eff * e_loc_tau)
 
-                q_prev = q_next_tau
-                p_prev = p_next_tau
+            q_sq_tau = q_cur * q_cur
+            s_tau = 1.0 / (1.0 + kappa_eff * q_sq_tau)
+            f_tau = -omega_sq * q_cur - lam_eff * q_cur * q_sq_tau * (s_tau * s_tau) * (1.0 + 0.5 * kappa_eff * q_sq_tau)
+            p_half_tau = damp_half * p_cur + 0.5 * dt_tau * f_tau + 0.5 * v_tau
+            q_next_tau = q_cur + dt_tau * p_half_tau + u_tau
 
-            base_off = pid_b * stride_b + t * stride_l + offs_d * stride_d
-            u_t = tl.load(U_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
-            v_t = tl.load(V_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
-            dyq_t = tl.load(DYQ_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
-            dyp_t = tl.load(DYP_ptr + base_off, mask=mask_d, other=0.0).to(tl.float64)
+            qn_sq_tau = q_next_tau * q_next_tau
+            sn_tau = 1.0 / (1.0 + kappa_eff * qn_sq_tau)
+            fn_tau = -omega_sq * q_next_tau - lam_eff * q_next_tau * qn_sq_tau * (sn_tau * sn_tau) * (1.0 + 0.5 * kappa_eff * qn_sq_tau)
+            p_next_tau = damp_half * p_half_tau + 0.5 * dt_tau * fn_tau + 0.5 * v_tau
+
+            q_cur = q_next_tau
+            p_cur = p_next_tau
+
+        # Pass 2 (O(seg_steps)): Exact reverse discrete adjoint sweep across segment s
+        for local_rev in range(0, seg_steps):
+            local_idx = seg_steps - 1 - local_rev
+            t = t_start + local_idx
+            w_off = w_b_base + local_idx * stride_ws
+            q_prev = tl.load(Q_work_ptr + w_off, mask=mask_d, other=0.0).to(ACC)
+            p_prev = tl.load(P_work_ptr + w_off, mask=mask_d, other=0.0).to(ACC)
+
+            base_off = x_b_base + t * stride_xl
+            u_t = tl.load(U_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
+            v_t = tl.load(V_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
+            dyq_t = tl.load(DYQ_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
+            dyp_t = tl.load(DYP_ptr + base_off, mask=mask_d, other=0.0).to(ACC)
 
             e_loc = u_t * u_t + v_t * v_t + omega_sq * (q_prev * q_prev) + p_prev * p_prev
             r_dt = 1.0 / tl.sqrt(1.0 + eta_eff * e_loc)
@@ -387,18 +474,603 @@ def checkpointed_adaptive_verlet_adjoint_bwd_kernel(
 
             du_t = mu_qt + 2.0 * u_t * g_eloc
             dv_t = 0.5 * (mu_pt + mu_p_half) + 2.0 * v_t * g_eloc
-            tl.store(DU_ptr + base_off, du_t, mask=mask_d)
-            tl.store(DV_ptr + base_off, dv_t, mask=mask_d)
+            tl.store(DU_ptr + base_off, du_t.to(DU_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(DV_ptr + base_off, dv_t.to(DV_ptr.dtype.element_ty), mask=mask_d)
 
             lam_q_next = mu_qt + g_fprev * df_dq_prev + 2.0 * omega_sq * q_prev * g_eloc
             lam_p_next = damp_half * mu_p_half + 2.0 * p_prev * g_eloc
 
-    tl.atomic_add(DOmega_raw_ptr + offs_d, sig_omega * acc_d_omega, mask=mask_d)
-    tl.atomic_add(DGamma_raw_ptr + offs_d, d_gamma * acc_d_gamma, mask=mask_d)
-    tl.atomic_add(DDt_raw_ptr + offs_d, d_dt * acc_d_dt, mask=mask_d)
-    tl.atomic_add(DEta_err_raw_ptr + offs_d, sig_eta * acc_d_eta, mask=mask_d)
-    tl.atomic_add(DLambda_raw_ptr + offs_d, sig_lam * acc_d_lam, mask=mask_d)
-    tl.atomic_add(DKappa_raw_ptr + offs_d, sig_kappa * acc_d_kappa, mask=mask_d)
+    part_off = pid_b * Dh + offs_d
+    tl.store(DOmega_part_ptr + part_off, (sig_omega * acc_d_omega).to(DOmega_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DGamma_part_ptr + part_off, (d_gamma * acc_d_gamma).to(DGamma_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DDt_part_ptr + part_off, (d_dt * acc_d_dt).to(DDt_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DEta_part_ptr + part_off, (sig_eta * acc_d_eta).to(DEta_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DLambda_part_ptr + part_off, (sig_lam * acc_d_lam).to(DLambda_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DKappa_part_ptr + part_off, (sig_kappa * acc_d_kappa).to(DKappa_part_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(do_not_specialize=["N_PIX", "Hs", "Ws", "Dr", "NUM_CTAS", "stride_b", "stride_h", "stride_w", "stride_d"])
+def adaptive_crank_nicolson_2d_fwd_kernel(
+    U_ptr,
+    V_ptr,
+    Du_raw_ptr,
+    Dv_raw_ptr,
+    Dt_raw_ptr,
+    Mu_imp_raw_ptr,
+    Eta_stiff_raw_ptr,
+    Eps_raw_ptr,
+    B_raw_ptr,
+    Kappa_raw_ptr,
+    YU_ptr,
+    YV_ptr,
+    stride_b,
+    stride_h,
+    stride_w,
+    stride_d,
+    N_PIX,
+    Hs,
+    Ws,
+    Dr,
+    NUM_CTAS,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DR: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Stiffness-Adaptive Crank-Nicolson IMEX 2D Forward Kernel."""
+    pid_c = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_DR + tl.arange(0, BLOCK_DR)
+    mask_d = offs_d < Dr
+
+    du_eff = 0.25 * _ac_sigmoid(tl.load(Du_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    dv_eff = 0.25 * _ac_sigmoid(tl.load(Dv_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    dt_eff = _ac_sigmoid(tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    mu_eff = _ac_softplus_pos(tl.load(Mu_imp_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    eta_stiff = _ac_softplus_pos(tl.load(Eta_stiff_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    eps_eff = _ac_sigmoid(tl.load(Eps_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    b_eff = _ac_softplus_pos(tl.load(B_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    kappa_eff = _ac_softplus_pos(tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+
+    d_off = offs_d * stride_d
+    for pid_bhw in range(pid_c, N_PIX, NUM_CTAS):
+        w_idx = pid_bhw % Ws
+        hw_rem = pid_bhw // Ws
+        h_idx = hw_rem % Hs
+        b_idx = hw_rem // Hs
+
+        center_off = b_idx * stride_b + h_idx * stride_h + w_idx * stride_w + d_off
+        u_c = tl.load(U_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+        v_c = tl.load(V_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+
+        m_up = mask_d & (h_idx > 0)
+        m_dn = mask_d & (h_idx + 1 < Hs)
+        m_lf = mask_d & (w_idx > 0)
+        m_rt = mask_d & (w_idx + 1 < Ws)
+
+        nb_u = (
+            tl.load(U_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+            + tl.load(U_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+            + tl.load(U_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+            + tl.load(U_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+        )
+        nb_v = (
+            tl.load(V_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+            + tl.load(V_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+            + tl.load(V_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+            + tl.load(V_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+        )
+
+        e_uv = u_c * u_c + v_c * v_c
+        r_cn = 1.0 / (1.0 + 0.5 * dt_eff * mu_eff * (1.0 + eta_stiff * e_uv))
+        eff_step = dt_eff * r_cn
+        s_react = 1.0 / (1.0 + kappa_eff * e_uv)
+        ru = -v_c - (u_c * u_c * u_c) / 3.0
+        rv = u_c - b_eff * (v_c * v_c * v_c) / 3.0
+
+        tl.store(YU_ptr + center_off, (eff_step * (du_eff * nb_u + s_react * ru)).to(YU_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(YV_ptr + center_off, (eff_step * (dv_eff * nb_v + eps_eff * s_react * rv)).to(YV_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(do_not_specialize=["N_PIX", "Hs", "Ws", "Dr", "NUM_CTAS", "stride_b", "stride_h", "stride_w", "stride_d"])
+def adaptive_crank_nicolson_2d_bwd_kernel(
+    U_ptr,
+    V_ptr,
+    DYU_ptr,
+    DYV_ptr,
+    Du_raw_ptr,
+    Dv_raw_ptr,
+    Dt_raw_ptr,
+    Mu_imp_raw_ptr,
+    Eta_stiff_raw_ptr,
+    Eps_raw_ptr,
+    B_raw_ptr,
+    Kappa_raw_ptr,
+    DU_in_ptr,
+    DV_in_ptr,
+    DDu_part_ptr,
+    DDv_part_ptr,
+    DDt_part_ptr,
+    DMu_part_ptr,
+    DEta_part_ptr,
+    DEps_part_ptr,
+    DB_part_ptr,
+    DKappa_part_ptr,
+    stride_b,
+    stride_h,
+    stride_w,
+    stride_d,
+    N_PIX,
+    Hs,
+    Ws,
+    Dr,
+    NUM_CTAS,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DR: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Zero-Atomic Backward Kernel for Stiffness-Adaptive Crank-Nicolson 2D PDE."""
+    pid_c = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_DR + tl.arange(0, BLOCK_DR)
+    mask_d = offs_d < Dr
+
+    du_raw = tl.load(Du_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    dv_raw = tl.load(Dv_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    dt_raw = tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    mu_raw = tl.load(Mu_imp_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    eta_raw = tl.load(Eta_stiff_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    eps_raw = tl.load(Eps_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    b_raw = tl.load(B_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    kappa_raw = tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+
+    sig_du = _ac_sigmoid(du_raw, FP64)
+    sig_dv = _ac_sigmoid(dv_raw, FP64)
+    dt_eff = _ac_sigmoid(dt_raw, FP64)
+    sig_mu = _ac_sigmoid(mu_raw, FP64)
+    sig_eta = _ac_sigmoid(eta_raw, FP64)
+    eps_eff = _ac_sigmoid(eps_raw, FP64)
+    sig_b = _ac_sigmoid(b_raw, FP64)
+    sig_kap = _ac_sigmoid(kappa_raw, FP64)
+
+    du_eff = 0.25 * sig_du
+    dv_eff = 0.25 * sig_dv
+    mu_eff = _ac_softplus_pos(mu_raw, EPS_VAL, FP64)
+    eta_stiff = _ac_softplus_pos(eta_raw, EPS_VAL, FP64)
+    b_eff = _ac_softplus_pos(b_raw, EPS_VAL, FP64)
+    kappa_eff = _ac_softplus_pos(kappa_raw, EPS_VAL, FP64)
+    half_dt_mu = 0.5 * dt_eff * mu_eff
+
+    acc_d_du = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_dv = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_dt = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_mu = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_eta = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_eps = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_b = tl.zeros([BLOCK_DR], dtype=ACC)
+    acc_d_kap = tl.zeros([BLOCK_DR], dtype=ACC)
+
+    d_off = offs_d * stride_d
+    for pid_bhw in range(pid_c, N_PIX, NUM_CTAS):
+        w_idx = pid_bhw % Ws
+        hw_rem = pid_bhw // Ws
+        h_idx = hw_rem % Hs
+        b_idx = hw_rem // Hs
+
+        center_off = b_idx * stride_b + h_idx * stride_h + w_idx * stride_w + d_off
+        u_c = tl.load(U_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+        v_c = tl.load(V_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+        dyu_c = tl.load(DYU_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+        dyv_c = tl.load(DYV_ptr + center_off, mask=mask_d, other=0.0).to(ACC)
+
+        m_up = mask_d & (h_idx > 0)
+        m_dn = mask_d & (h_idx + 1 < Hs)
+        m_lf = mask_d & (w_idx > 0)
+        m_rt = mask_d & (w_idx + 1 < Ws)
+
+        u_up = tl.load(U_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+        u_dn = tl.load(U_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+        u_lf = tl.load(U_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+        u_rt = tl.load(U_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+        nb_u = u_up + u_dn + u_lf + u_rt
+
+        v_up = tl.load(V_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+        v_dn = tl.load(V_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+        v_lf = tl.load(V_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+        v_rt = tl.load(V_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+        nb_v = v_up + v_dn + v_lf + v_rt
+
+        dyu_up = tl.load(DYU_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+        dyu_dn = tl.load(DYU_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+        dyu_lf = tl.load(DYU_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+        dyu_rt = tl.load(DYU_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+
+        dyv_up = tl.load(DYV_ptr + center_off - stride_h, mask=m_up, other=0.0).to(ACC)
+        dyv_dn = tl.load(DYV_ptr + center_off + stride_h, mask=m_dn, other=0.0).to(ACC)
+        dyv_lf = tl.load(DYV_ptr + center_off - stride_w, mask=m_lf, other=0.0).to(ACC)
+        dyv_rt = tl.load(DYV_ptr + center_off + stride_w, mask=m_rt, other=0.0).to(ACC)
+
+        # Neighbor spatially-varying eff_step for exact adjoint of N_2D
+        eff_up = dt_eff / (1.0 + half_dt_mu * (1.0 + eta_stiff * (u_up * u_up + v_up * v_up)))
+        eff_dn = dt_eff / (1.0 + half_dt_mu * (1.0 + eta_stiff * (u_dn * u_dn + v_dn * v_dn)))
+        eff_lf = dt_eff / (1.0 + half_dt_mu * (1.0 + eta_stiff * (u_lf * u_lf + v_lf * v_lf)))
+        eff_rt = dt_eff / (1.0 + half_dt_mu * (1.0 + eta_stiff * (u_rt * u_rt + v_rt * v_rt)))
+
+        g_nb_u = du_eff * (dyu_up * eff_up + dyu_dn * eff_dn + dyu_lf * eff_lf + dyu_rt * eff_rt)
+        g_nb_v = dv_eff * (dyv_up * eff_up + dyv_dn * eff_dn + dyv_lf * eff_lf + dyv_rt * eff_rt)
+
+        e_uv = u_c * u_c + v_c * v_c
+        stiff_factor = 1.0 + eta_stiff * e_uv
+        r_cn = 1.0 / (1.0 + half_dt_mu * stiff_factor)
+        r_cn_sq = r_cn * r_cn
+        eff_step = dt_eff * r_cn
+
+        s_react = 1.0 / (1.0 + kappa_eff * e_uv)
+        s_sq = s_react * s_react
+        ru = -v_c - (u_c * u_c * u_c) / 3.0
+        rv = u_c - b_eff * (v_c * v_c * v_c) / 3.0
+        rate_u = du_eff * nb_u + s_react * ru
+        rate_v = dv_eff * nb_v + eps_eff * s_react * rv
+
+        g_eff_step = dyu_c * rate_u + dyv_c * rate_v
+        g_denom = -g_eff_step * dt_eff * r_cn_sq
+        g_energy_stiff = g_denom * half_dt_mu * eta_stiff
+
+        g_rate_u = dyu_c * eff_step
+        g_rate_v = dyv_c * eff_step
+        g_s = g_rate_u * ru + g_rate_v * eps_eff * rv
+        g_euv = -g_s * kappa_eff * s_sq + g_energy_stiff
+        g_ru = g_rate_u * s_react
+        g_rv = g_rate_v * eps_eff * s_react
+
+        du_in = g_nb_u + g_ru * (-u_c * u_c) + g_rv + 2.0 * u_c * g_euv
+        dv_in = g_nb_v - g_ru - g_rv * b_eff * (v_c * v_c) + 2.0 * v_c * g_euv
+        tl.store(DU_in_ptr + center_off, du_in.to(DU_in_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(DV_in_ptr + center_off, dv_in.to(DV_in_ptr.dtype.element_ty), mask=mask_d)
+
+        acc_d_dt += g_eff_step * r_cn_sq
+        acc_d_mu += g_denom * 0.5 * dt_eff * stiff_factor
+        acc_d_eta += g_denom * half_dt_mu * e_uv
+        acc_d_du += g_rate_u * nb_u
+        acc_d_dv += g_rate_v * nb_v
+        acc_d_eps += g_rate_v * s_react * rv
+        acc_d_b += g_rate_v * eps_eff * s_react * (-(v_c * v_c * v_c) / 3.0)
+        acc_d_kap += -g_s * e_uv * s_sq
+
+    part_off = pid_c * Dr + offs_d
+    tl.store(DDu_part_ptr + part_off, (acc_d_du * 0.25 * sig_du * (1.0 - sig_du)).to(DDu_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DDv_part_ptr + part_off, (acc_d_dv * 0.25 * sig_dv * (1.0 - sig_dv)).to(DDv_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DDt_part_ptr + part_off, (acc_d_dt * dt_eff * (1.0 - dt_eff)).to(DDt_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DMu_part_ptr + part_off, (acc_d_mu * sig_mu).to(DMu_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DEta_part_ptr + part_off, (acc_d_eta * sig_eta).to(DEta_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DEps_part_ptr + part_off, (acc_d_eps * eps_eff * (1.0 - eps_eff)).to(DEps_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DB_part_ptr + part_off, (acc_d_b * sig_b).to(DB_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DKappa_part_ptr + part_off, (acc_d_kap * sig_kap).to(DKappa_part_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(do_not_specialize=["N_TOKENS", "D", "stride_bl", "stride_d"])
+def adaptive_rk21_zpe_wave_fwd_kernel(
+    X_ptr,
+    Omega_raw_ptr,
+    M_gap_raw_ptr,
+    Alpha_raw_ptr,
+    H_rk_raw_ptr,
+    Beta_tol_raw_ptr,
+    Y_ptr,
+    N_TOKENS,
+    D,
+    stride_bl,
+    stride_d,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_M: tl.constexpr = 32,
+    BLOCK_D: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """2D-Tiled Embedded RK2(1) Adaptive Quantum ZPE Wave-Packet Forward Kernel."""
+    pid_m = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_m = offs_m < N_TOKENS
+    mask_d = offs_d < D
+    mask_2d = mask_m[:, None] & mask_d[None, :]
+
+    omega_d = _ac_softplus_pos(tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)[None, :]
+    m_gap = _ac_softplus_pos(tl.load(M_gap_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)[None, :]
+    alpha_eff = _ac_sigmoid(tl.load(Alpha_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)[None, :]
+    h_rk = _ac_sigmoid(tl.load(H_rk_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)[None, :]
+    beta_tol = _ac_softplus_pos(tl.load(Beta_tol_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)[None, :]
+
+    base = offs_m[:, None] * stride_bl + offs_d[None, :] * stride_d
+    x = tl.load(X_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+
+    ev1 = x * x + omega_d * omega_d + EPS_VAL
+    k1 = _ac_exp(-(m_gap * m_gap) / ev1, FP64) * x * (1.0 + alpha_eff * omega_d / tl.sqrt(ev1))
+
+    x_mid = x + 0.5 * h_rk * k1
+    ev2 = x_mid * x_mid + omega_d * omega_d + EPS_VAL
+    k2 = _ac_exp(-(m_gap * m_gap) / ev2, FP64) * x_mid * (1.0 + alpha_eff * omega_d / tl.sqrt(ev2))
+
+    delta = k2 - k1
+    w_adapt = 1.0 / tl.sqrt(1.0 + beta_tol * (delta * delta))
+    y = h_rk * (k1 + w_adapt * delta)
+    tl.store(Y_ptr + base, y.to(Y_ptr.dtype.element_ty), mask=mask_2d)
+
+
+@triton.jit(do_not_specialize=["N_TOKENS", "D", "NUM_CTAS", "stride_bl", "stride_d"])
+def adaptive_rk21_zpe_wave_bwd_kernel(
+    X_ptr,
+    DY_ptr,
+    Omega_raw_ptr,
+    M_gap_raw_ptr,
+    Alpha_raw_ptr,
+    H_rk_raw_ptr,
+    Beta_tol_raw_ptr,
+    DX_ptr,
+    DOmega_part_ptr,
+    DM_gap_part_ptr,
+    DAlpha_part_ptr,
+    DH_rk_part_ptr,
+    DBeta_tol_part_ptr,
+    N_TOKENS,
+    D,
+    NUM_CTAS,
+    stride_bl,
+    stride_d,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_M: tl.constexpr = 32,
+    BLOCK_D: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Zero-Atomic 2D-Tiled Backward Kernel for Embedded RK2(1) Adaptive ZPE Wave-Packet."""
+    pid_c = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+
+    omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    m_raw = tl.load(M_gap_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    alpha_raw = tl.load(Alpha_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    h_raw = tl.load(H_rk_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    beta_raw = tl.load(Beta_tol_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+
+    sig_om = _ac_sigmoid(omega_raw, FP64)
+    sig_mg = _ac_sigmoid(m_raw, FP64)
+    alpha_1d = _ac_sigmoid(alpha_raw, FP64)
+    h_1d = _ac_sigmoid(h_raw, FP64)
+    sig_bt = _ac_sigmoid(beta_raw, FP64)
+
+    omega_d = _ac_softplus_pos(omega_raw, EPS_VAL, FP64)[None, :]
+    m_gap = _ac_softplus_pos(m_raw, EPS_VAL, FP64)[None, :]
+    alpha_eff = alpha_1d[None, :]
+    h_rk = h_1d[None, :]
+    beta_tol = _ac_softplus_pos(beta_raw, EPS_VAL, FP64)[None, :]
+
+    acc_d_om = tl.zeros([BLOCK_D], dtype=ACC)
+    acc_d_mg = tl.zeros([BLOCK_D], dtype=ACC)
+    acc_d_al = tl.zeros([BLOCK_D], dtype=ACC)
+    acc_d_hrk = tl.zeros([BLOCK_D], dtype=ACC)
+    acc_d_bt = tl.zeros([BLOCK_D], dtype=ACC)
+
+    n_tiles = tl.cdiv(N_TOKENS, BLOCK_M)
+    offs_m_base = tl.arange(0, BLOCK_M)
+    for tile_idx in range(pid_c, n_tiles, NUM_CTAS):
+        offs_m = tile_idx * BLOCK_M + offs_m_base
+        mask_m = offs_m < N_TOKENS
+        mask_2d = mask_m[:, None] & mask_d[None, :]
+        base = offs_m[:, None] * stride_bl + offs_d[None, :] * stride_d
+
+        x = tl.load(X_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+        dy = tl.load(DY_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+
+        ev1 = x * x + omega_d * omega_d + EPS_VAL
+        inv_ev1 = 1.0 / ev1
+        inv_sq1 = tl.sqrt(inv_ev1)
+        g1 = _ac_exp(-(m_gap * m_gap) * inv_ev1, FP64)
+        amp1 = x * (1.0 + alpha_eff * omega_d * inv_sq1)
+        k1 = g1 * amp1
+        df1_dev = g1 * (amp1 * (m_gap * m_gap) * (inv_ev1 * inv_ev1) - 0.5 * alpha_eff * omega_d * x * inv_sq1 * inv_ev1)
+        dk1_dx = g1 * (1.0 + alpha_eff * omega_d * inv_sq1) + 2.0 * x * df1_dev
+        dk1_dom = g1 * alpha_eff * x * inv_sq1 + 2.0 * omega_d * df1_dev
+        dk1_dmg = amp1 * (-g1 * 2.0 * m_gap * inv_ev1)
+        dk1_dal = g1 * omega_d * x * inv_sq1
+
+        x_mid = x + 0.5 * h_rk * k1
+        ev2 = x_mid * x_mid + omega_d * omega_d + EPS_VAL
+        inv_ev2 = 1.0 / ev2
+        inv_sq2 = tl.sqrt(inv_ev2)
+        g2 = _ac_exp(-(m_gap * m_gap) * inv_ev2, FP64)
+        amp2 = x_mid * (1.0 + alpha_eff * omega_d * inv_sq2)
+        k2 = g2 * amp2
+        df2_dev = g2 * (amp2 * (m_gap * m_gap) * (inv_ev2 * inv_ev2) - 0.5 * alpha_eff * omega_d * x_mid * inv_sq2 * inv_ev2)
+        dk2_dxm = g2 * (1.0 + alpha_eff * omega_d * inv_sq2) + 2.0 * x_mid * df2_dev
+        dk2_dom = g2 * alpha_eff * x_mid * inv_sq2 + 2.0 * omega_d * df2_dev
+        dk2_dmg = amp2 * (-g2 * 2.0 * m_gap * inv_ev2)
+        dk2_dal = g2 * omega_d * x_mid * inv_sq2
+
+        delta = k2 - k1
+        w = 1.0 / tl.sqrt(1.0 + beta_tol * (delta * delta))
+        w_cu = w * w * w
+
+        g_k2 = dy * h_rk * w_cu
+        g_k1_dir = dy * h_rk * (1.0 - w_cu)
+        g_xmid = g_k2 * dk2_dxm
+        g_k1 = g_k1_dir + g_xmid * 0.5 * h_rk
+        dx = g_xmid + g_k1 * dk1_dx
+        tl.store(DX_ptr + base, dx.to(DX_ptr.dtype.element_ty), mask=mask_2d)
+
+        acc_d_hrk += tl.sum(tl.where(mask_2d, dy * (k1 + w * delta) + g_xmid * 0.5 * k1, 0.0), axis=0)
+        acc_d_bt += tl.sum(tl.where(mask_2d, dy * h_rk * (-0.5 * (delta * delta * delta) * w_cu), 0.0), axis=0)
+        acc_d_om += tl.sum(tl.where(mask_2d, g_k2 * dk2_dom + g_k1 * dk1_dom, 0.0), axis=0)
+        acc_d_mg += tl.sum(tl.where(mask_2d, g_k2 * dk2_dmg + g_k1 * dk1_dmg, 0.0), axis=0)
+        acc_d_al += tl.sum(tl.where(mask_2d, g_k2 * dk2_dal + g_k1 * dk1_dal, 0.0), axis=0)
+
+    part_off = pid_c * D + offs_d
+    tl.store(DOmega_part_ptr + part_off, (acc_d_om * sig_om).to(DOmega_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DM_gap_part_ptr + part_off, (acc_d_mg * sig_mg).to(DM_gap_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DAlpha_part_ptr + part_off, (acc_d_al * alpha_1d * (1.0 - alpha_1d)).to(DAlpha_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DH_rk_part_ptr + part_off, (acc_d_hrk * h_1d * (1.0 - h_1d)).to(DH_rk_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DBeta_tol_part_ptr + part_off, (acc_d_bt * sig_bt).to(DBeta_tol_part_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(do_not_specialize=["N_TOKENS", "Dg", "stride_bl", "stride_d"])
+def adaptive_dbi_gauge_membrane_fwd_kernel(
+    X1_ptr,
+    X2_ptr,
+    Tau_raw_ptr,
+    Beta_raw_ptr,
+    Chi_raw_ptr,
+    Mu_mem_ptr,
+    A_gauge_ptr,
+    Y1_ptr,
+    Y2_ptr,
+    N_TOKENS,
+    Dg,
+    stride_bl,
+    stride_d,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_M: tl.constexpr = 32,
+    BLOCK_DG: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """2D-Tiled Adaptive DBI Relativistic Membrane Stress & Gauge Flux Forward Kernel."""
+    pid_m = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = pid_d * BLOCK_DG + tl.arange(0, BLOCK_DG)
+    mask_m = offs_m < N_TOKENS
+    mask_d = offs_d < Dg
+    mask_2d = mask_m[:, None] & mask_d[None, :]
+
+    tau_eff = _ac_softplus_pos(tl.load(Tau_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)[None, :]
+    beta_eff = _ac_softplus_pos(tl.load(Beta_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)[None, :]
+    chi_eff = _ac_sigmoid(tl.load(Chi_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)[None, :]
+    mu_mem = tl.load(Mu_mem_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)[None, :]
+    a_gauge = tl.load(A_gauge_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)[None, :]
+
+    base = offs_m[:, None] * stride_bl + offs_d[None, :] * stride_d
+    x1 = tl.load(X1_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+    x2 = tl.load(X2_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+
+    d1 = x1 - mu_mem
+    d2 = x2 + mu_mem
+    e_stretch = d1 * d1 + d2 * d2
+    f_flux = x1 * x2 + a_gauge * (x1 - x2)
+    rad = 1.0 + (tau_eff * tau_eff) * e_stretch + (beta_eff * beta_eff) * (f_flux * f_flux)
+    d_dbi = 1.0 / tl.sqrt(rad)
+
+    tl.store(Y1_ptr + base, (d_dbi * (-tau_eff * d1 + chi_eff * f_flux * x2)).to(Y1_ptr.dtype.element_ty), mask=mask_2d)
+    tl.store(Y2_ptr + base, (d_dbi * (tau_eff * d2 - chi_eff * f_flux * x1)).to(Y2_ptr.dtype.element_ty), mask=mask_2d)
+
+
+@triton.jit(do_not_specialize=["N_TOKENS", "Dg", "NUM_CTAS", "stride_bl", "stride_d"])
+def adaptive_dbi_gauge_membrane_bwd_kernel(
+    X1_ptr,
+    X2_ptr,
+    DY1_ptr,
+    DY2_ptr,
+    Tau_raw_ptr,
+    Beta_raw_ptr,
+    Chi_raw_ptr,
+    Mu_mem_ptr,
+    A_gauge_ptr,
+    DX1_ptr,
+    DX2_ptr,
+    DTau_part_ptr,
+    DBeta_part_ptr,
+    DChi_part_ptr,
+    DMu_part_ptr,
+    DA_part_ptr,
+    N_TOKENS,
+    Dg,
+    NUM_CTAS,
+    stride_bl,
+    stride_d,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_M: tl.constexpr = 32,
+    BLOCK_DG: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Zero-Atomic 2D-Tiled Adaptive DBI Membrane Stress & Gauge Flux Backward Kernel."""
+    pid_c = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_DG + tl.arange(0, BLOCK_DG)
+    mask_d = offs_d < Dg
+
+    tau_raw = tl.load(Tau_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    beta_raw = tl.load(Beta_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    chi_raw = tl.load(Chi_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    mu_mem = tl.load(Mu_mem_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)[None, :]
+    a_gauge = tl.load(A_gauge_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)[None, :]
+
+    sig_tau = _ac_sigmoid(tau_raw, FP64)
+    sig_beta = _ac_sigmoid(beta_raw, FP64)
+    chi_1d = _ac_sigmoid(chi_raw, FP64)
+    d_chi = chi_1d * (1.0 - chi_1d)
+
+    tau_eff = _ac_softplus_pos(tau_raw, EPS_VAL, FP64)[None, :]
+    beta_eff = _ac_softplus_pos(beta_raw, EPS_VAL, FP64)[None, :]
+    chi_eff = chi_1d[None, :]
+
+    acc_d_tau = tl.zeros([BLOCK_DG], dtype=ACC)
+    acc_d_beta = tl.zeros([BLOCK_DG], dtype=ACC)
+    acc_d_chi = tl.zeros([BLOCK_DG], dtype=ACC)
+    acc_d_mu = tl.zeros([BLOCK_DG], dtype=ACC)
+    acc_d_ag = tl.zeros([BLOCK_DG], dtype=ACC)
+
+    n_tiles = tl.cdiv(N_TOKENS, BLOCK_M)
+    offs_m_base = tl.arange(0, BLOCK_M)
+    for tile_idx in range(pid_c, n_tiles, NUM_CTAS):
+        offs_m = tile_idx * BLOCK_M + offs_m_base
+        mask_m = offs_m < N_TOKENS
+        mask_2d = mask_m[:, None] & mask_d[None, :]
+        base = offs_m[:, None] * stride_bl + offs_d[None, :] * stride_d
+
+        x1 = tl.load(X1_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+        x2 = tl.load(X2_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+        dy1 = tl.load(DY1_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+        dy2 = tl.load(DY2_ptr + base, mask=mask_2d, other=0.0).to(ACC)
+
+        d1 = x1 - mu_mem
+        d2 = x2 + mu_mem
+        e_stretch = d1 * d1 + d2 * d2
+        f_flux = x1 * x2 + a_gauge * (x1 - x2)
+        rad = 1.0 + (tau_eff * tau_eff) * e_stretch + (beta_eff * beta_eff) * (f_flux * f_flux)
+        d_dbi = 1.0 / tl.sqrt(rad)
+
+        m1 = -tau_eff * d1 + chi_eff * f_flux * x2
+        m2 = tau_eff * d2 - chi_eff * f_flux * x1
+        g_dbi = dy1 * m1 + dy2 * m2
+        g_m1 = dy1 * d_dbi
+        g_m2 = dy2 * d_dbi
+        g_rad = -0.5 * (d_dbi / rad) * g_dbi
+        g_estretch = g_rad * (tau_eff * tau_eff)
+        g_fflux = g_rad * 2.0 * (beta_eff * beta_eff) * f_flux + g_m1 * chi_eff * x2 - g_m2 * chi_eff * x1
+        g_d1 = -g_m1 * tau_eff + g_estretch * 2.0 * d1
+        g_d2 = g_m2 * tau_eff + g_estretch * 2.0 * d2
+
+        dx1 = g_d1 - g_m2 * chi_eff * f_flux + g_fflux * (x2 + a_gauge)
+        dx2 = g_d2 + g_m1 * chi_eff * f_flux + g_fflux * (x1 - a_gauge)
+        tl.store(DX1_ptr + base, dx1.to(DX1_ptr.dtype.element_ty), mask=mask_2d)
+        tl.store(DX2_ptr + base, dx2.to(DX2_ptr.dtype.element_ty), mask=mask_2d)
+
+        acc_d_tau += tl.sum(tl.where(mask_2d, g_rad * 2.0 * tau_eff * e_stretch - g_m1 * d1 + g_m2 * d2, 0.0), axis=0)
+        acc_d_beta += tl.sum(tl.where(mask_2d, g_rad * 2.0 * beta_eff * (f_flux * f_flux), 0.0), axis=0)
+        acc_d_chi += tl.sum(tl.where(mask_2d, g_m1 * f_flux * x2 - g_m2 * f_flux * x1, 0.0), axis=0)
+        acc_d_mu += tl.sum(tl.where(mask_2d, -g_d1 + g_d2, 0.0), axis=0)
+        acc_d_ag += tl.sum(tl.where(mask_2d, g_fflux * (x1 - x2), 0.0), axis=0)
+
+    part_off = pid_c * Dg + offs_d
+    tl.store(DTau_part_ptr + part_off, (acc_d_tau * sig_tau).to(DTau_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DBeta_part_ptr + part_off, (acc_d_beta * sig_beta).to(DBeta_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DChi_part_ptr + part_off, (acc_d_chi * d_chi).to(DChi_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DMu_part_ptr + part_off, acc_d_mu.to(DMu_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DA_part_ptr + part_off, acc_d_ag.to(DA_part_ptr.dtype.element_ty), mask=mask_d)
 
 
 # ==============================================================================
@@ -1164,6 +1836,647 @@ def dbi_gauge_membrane_backward_numpy(
 
 
 # ==============================================================================
+# 5B. PyTorch Custom Autograd Functions (All 8 Triton Kernels Wired) & nn.Modules
+# ==============================================================================
+if HAS_TORCH:
+
+    def _ac_acc_cfg(dtype: "torch.dtype"):
+        is_fp64 = bool(dtype == torch.float64)
+        acc_dtype = torch.float64 if is_fp64 else torch.float32
+        tl_acc = tl.float64 if is_fp64 else tl.float32
+        return is_fp64, acc_dtype, tl_acc
+
+    class CheckpointedAdaptiveStormerVerletAutogradFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            omega_raw: torch.Tensor,
+            gamma_raw: torch.Tensor,
+            dt_raw: torch.Tensor,
+            eta_err_raw: torch.Tensor,
+            lam_raw: torch.Tensor,
+            kappa_raw: torch.Tensor,
+            seg_len: Optional[int] = None,
+            eps_zpe: float = EPS_ZPE,
+        ) -> torch.Tensor:
+            B, L, D = x.shape
+            if D % 2 != 0:
+                raise ValueError(f"Channel dimension D={D} must be even.")
+            Dh = D // 2
+            eff_seg = max(1, int(math.ceil(math.sqrt(L)))) if seg_len is None else max(1, int(seg_len))
+            num_segs = triton.cdiv(L, eff_seg) if L > 0 else 0
+            ctx.seg_len = eff_seg
+            ctx.num_segs = num_segs
+            ctx.eps_zpe = float(eps_zpe)
+
+            if x.is_cuda and HAS_TRITON and B > 0 and L > 0:
+                x_c = x.contiguous()
+                om_c = omega_raw.contiguous()
+                ga_c = gamma_raw.contiguous()
+                dt_c = dt_raw.contiguous()
+                et_c = eta_err_raw.contiguous()
+                la_c = lam_raw.contiguous()
+                ka_c = kappa_raw.contiguous()
+                is_fp64, acc_dtype, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                y = torch.empty_like(x_c)
+                q_ckpt = torch.empty((B, num_segs, Dh), device=x_c.device, dtype=acc_dtype)
+                p_ckpt = torch.empty((B, num_segs, Dh), device=x_c.device, dtype=acc_dtype)
+                block_dh = min(128, max(16, triton.next_power_of_2(Dh)))
+                grid = (B, triton.cdiv(Dh, block_dh))
+                checkpointed_adaptive_verlet_fwd_kernel[grid](
+                    x_c, x_c[:, :, Dh:],
+                    om_c, ga_c, dt_c, et_c, la_c, ka_c,
+                    q_ckpt, p_ckpt,
+                    y, y[:, :, Dh:],
+                    x_c.stride(0), x_c.stride(1), x_c.stride(2),
+                    q_ckpt.stride(0), q_ckpt.stride(1), q_ckpt.stride(2),
+                    L, eff_seg, Dh,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_DH=block_dh,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                ctx.save_for_backward(x_c, q_ckpt, p_ckpt, om_c, ga_c, dt_c, et_c, la_c, ka_c)
+                ctx.used_triton = True
+                return y
+
+            y_np, cache = checkpointed_adaptive_verlet_forward_numpy(
+                x.detach().cpu().numpy(),
+                omega_raw.detach().cpu().numpy(),
+                gamma_raw.detach().cpu().numpy(),
+                dt_raw.detach().cpu().numpy(),
+                eta_err_raw.detach().cpu().numpy(),
+                lam_raw.detach().cpu().numpy(),
+                kappa_raw.detach().cpu().numpy(),
+                seg_len=eff_seg,
+            )
+            ctx.cache = cache
+            ctx.used_triton = False
+            ctx.device = x.device
+            ctx.dtype = x.dtype
+            ctx.param_dtypes = (omega_raw.dtype, gamma_raw.dtype, dt_raw.dtype, eta_err_raw.dtype, lam_raw.dtype, kappa_raw.dtype)
+            return torch.from_numpy(y_np).to(device=x.device, dtype=x.dtype)
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            if getattr(ctx, "used_triton", False):
+                x_c, q_ckpt, p_ckpt, om_c, ga_c, dt_c, et_c, la_c, ka_c = ctx.saved_tensors
+                B, L, D = x_c.shape
+                Dh = D // 2
+                dy_c = dy.to(x_c.dtype).contiguous()
+                is_fp64, acc_dtype, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                dx = torch.empty_like(x_c)
+                q_work = torch.empty((B, ctx.seg_len, Dh), device=x_c.device, dtype=acc_dtype)
+                p_work = torch.empty((B, ctx.seg_len, Dh), device=x_c.device, dtype=acc_dtype)
+                d_om_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+                d_ga_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+                d_dt_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+                d_et_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+                d_la_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+                d_ka_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+
+                block_dh = min(128, max(16, triton.next_power_of_2(Dh)))
+                grid = (B, triton.cdiv(Dh, block_dh))
+                checkpointed_adaptive_verlet_adjoint_bwd_kernel[grid](
+                    x_c, x_c[:, :, Dh:],
+                    q_ckpt, p_ckpt,
+                    q_work, p_work,
+                    dy_c, dy_c[:, :, Dh:],
+                    om_c, ga_c, dt_c, et_c, la_c, ka_c,
+                    dx, dx[:, :, Dh:],
+                    d_om_p, d_ga_p, d_dt_p, d_et_p, d_la_p, d_ka_p,
+                    x_c.stride(0), x_c.stride(1), x_c.stride(2),
+                    q_ckpt.stride(0), q_ckpt.stride(1), q_ckpt.stride(2),
+                    q_work.stride(0), q_work.stride(1), q_work.stride(2),
+                    L, ctx.seg_len, ctx.num_segs, Dh,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_DH=block_dh,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                return (
+                    dx.to(dy.dtype),
+                    d_om_p.sum(dim=0).to(om_c.dtype),
+                    d_ga_p.sum(dim=0).to(ga_c.dtype),
+                    d_dt_p.sum(dim=0).to(dt_c.dtype),
+                    d_et_p.sum(dim=0).to(et_c.dtype),
+                    d_la_p.sum(dim=0).to(la_c.dtype),
+                    d_ka_p.sum(dim=0).to(ka_c.dtype),
+                    None,
+                    None,
+                )
+
+            dx_np, d_om, d_ga, d_dt, d_et, d_la, d_ka = checkpointed_adaptive_verlet_backward_numpy(
+                dy.detach().cpu().numpy(), ctx.cache
+            )
+            dev, dt = ctx.device, ctx.dtype
+            pd = ctx.param_dtypes
+            return (
+                torch.from_numpy(dx_np).to(device=dev, dtype=dt),
+                torch.from_numpy(d_om).to(device=dev, dtype=pd[0]),
+                torch.from_numpy(d_ga).to(device=dev, dtype=pd[1]),
+                torch.from_numpy(d_dt).to(device=dev, dtype=pd[2]),
+                torch.from_numpy(d_et).to(device=dev, dtype=pd[3]),
+                torch.from_numpy(d_la).to(device=dev, dtype=pd[4]),
+                torch.from_numpy(d_ka).to(device=dev, dtype=pd[5]),
+                None,
+                None,
+            )
+
+
+    class AdaptiveCrankNicolsonIMEX2DAutogradFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            du_raw: torch.Tensor,
+            dv_raw: torch.Tensor,
+            dt_raw: torch.Tensor,
+            mu_imp_raw: torch.Tensor,
+            eta_stiff_raw: torch.Tensor,
+            eps_raw: torch.Tensor,
+            b_raw: torch.Tensor,
+            kappa_raw: torch.Tensor,
+            eps_zpe: float = EPS_ZPE,
+        ) -> torch.Tensor:
+            B, L, D = x.shape
+            if D % 2 != 0:
+                raise ValueError(f"Channel dimension D={D} must be even.")
+            Dr = D // 2
+            Hs, Ws = _infer_2d_grid_shape(L)
+            ctx.eps_zpe = float(eps_zpe)
+            ctx.Hs = Hs
+            ctx.Ws = Ws
+
+            if x.is_cuda and HAS_TRITON and B > 0 and L > 0:
+                x_c = x.contiguous()
+                x4 = x_c.view(B, Hs, Ws, D)
+                y = torch.empty_like(x_c)
+                y4 = y.view(B, Hs, Ws, D)
+                du_c = du_raw.contiguous()
+                dv_c = dv_raw.contiguous()
+                dt_c = dt_raw.contiguous()
+                mu_c = mu_imp_raw.contiguous()
+                et_c = eta_stiff_raw.contiguous()
+                ep_c = eps_raw.contiguous()
+                b_c = b_raw.contiguous()
+                ka_c = kappa_raw.contiguous()
+                is_fp64, _, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                n_pix = B * Hs * Ws
+                num_ctas = min(128, n_pix)
+                block_dr = min(128, max(16, triton.next_power_of_2(Dr)))
+                grid = (num_ctas, triton.cdiv(Dr, block_dr))
+                adaptive_crank_nicolson_2d_fwd_kernel[grid](
+                    x4, x4[:, :, :, Dr:],
+                    du_c, dv_c, dt_c, mu_c, et_c, ep_c, b_c, ka_c,
+                    y4, y4[:, :, :, Dr:],
+                    x4.stride(0), x4.stride(1), x4.stride(2), x4.stride(3),
+                    n_pix, Hs, Ws, Dr, num_ctas,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_DR=block_dr,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                ctx.save_for_backward(x_c, du_c, dv_c, dt_c, mu_c, et_c, ep_c, b_c, ka_c)
+                ctx.used_triton = True
+                return y
+
+            y_np, cache = adaptive_crank_nicolson_2d_forward_numpy(
+                x.detach().cpu().numpy(),
+                du_raw.detach().cpu().numpy(),
+                dv_raw.detach().cpu().numpy(),
+                dt_raw.detach().cpu().numpy(),
+                mu_imp_raw.detach().cpu().numpy(),
+                eta_stiff_raw.detach().cpu().numpy(),
+                eps_raw.detach().cpu().numpy(),
+                b_raw.detach().cpu().numpy(),
+                kappa_raw.detach().cpu().numpy(),
+            )
+            ctx.cache = cache
+            ctx.used_triton = False
+            ctx.device = x.device
+            ctx.dtype = x.dtype
+            ctx.param_dtypes = (du_raw.dtype, dv_raw.dtype, dt_raw.dtype, mu_imp_raw.dtype, eta_stiff_raw.dtype, eps_raw.dtype, b_raw.dtype, kappa_raw.dtype)
+            return torch.from_numpy(y_np).to(device=x.device, dtype=x.dtype)
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            if getattr(ctx, "used_triton", False):
+                x_c, du_c, dv_c, dt_c, mu_c, et_c, ep_c, b_c, ka_c = ctx.saved_tensors
+                B, L, D = x_c.shape
+                Dr = D // 2
+                Hs, Ws = ctx.Hs, ctx.Ws
+                x4 = x_c.view(B, Hs, Ws, D)
+                dy_c = dy.to(x_c.dtype).contiguous()
+                dy4 = dy_c.view(B, Hs, Ws, D)
+                dx = torch.empty_like(x_c)
+                dx4 = dx.view(B, Hs, Ws, D)
+                is_fp64, acc_dtype, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                n_pix = B * Hs * Ws
+                num_ctas = min(64, n_pix)
+                block_dr = min(128, max(16, triton.next_power_of_2(Dr)))
+                d_du_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_dv_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_dt_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_mu_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_et_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_ep_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_b_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+                d_ka_p = torch.empty((num_ctas, Dr), device=x_c.device, dtype=acc_dtype)
+
+                grid = (num_ctas, triton.cdiv(Dr, block_dr))
+                adaptive_crank_nicolson_2d_bwd_kernel[grid](
+                    x4, x4[:, :, :, Dr:],
+                    dy4, dy4[:, :, :, Dr:],
+                    du_c, dv_c, dt_c, mu_c, et_c, ep_c, b_c, ka_c,
+                    dx4, dx4[:, :, :, Dr:],
+                    d_du_p, d_dv_p, d_dt_p, d_mu_p, d_et_p, d_ep_p, d_b_p, d_ka_p,
+                    x4.stride(0), x4.stride(1), x4.stride(2), x4.stride(3),
+                    n_pix, Hs, Ws, Dr, num_ctas,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_DR=block_dr,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                return (
+                    dx.to(dy.dtype),
+                    d_du_p.sum(dim=0).to(du_c.dtype),
+                    d_dv_p.sum(dim=0).to(dv_c.dtype),
+                    d_dt_p.sum(dim=0).to(dt_c.dtype),
+                    d_mu_p.sum(dim=0).to(mu_c.dtype),
+                    d_et_p.sum(dim=0).to(et_c.dtype),
+                    d_ep_p.sum(dim=0).to(ep_c.dtype),
+                    d_b_p.sum(dim=0).to(b_c.dtype),
+                    d_ka_p.sum(dim=0).to(ka_c.dtype),
+                    None,
+                )
+
+            dx_np, d_du, d_dv, d_dt, d_mu, d_et, d_ep, d_b, d_ka = adaptive_crank_nicolson_2d_backward_numpy(
+                dy.detach().cpu().numpy(), ctx.cache
+            )
+            dev, dt = ctx.device, ctx.dtype
+            pd = ctx.param_dtypes
+            return (
+                torch.from_numpy(dx_np).to(device=dev, dtype=dt),
+                torch.from_numpy(d_du).to(device=dev, dtype=pd[0]),
+                torch.from_numpy(d_dv).to(device=dev, dtype=pd[1]),
+                torch.from_numpy(d_dt).to(device=dev, dtype=pd[2]),
+                torch.from_numpy(d_mu).to(device=dev, dtype=pd[3]),
+                torch.from_numpy(d_et).to(device=dev, dtype=pd[4]),
+                torch.from_numpy(d_ep).to(device=dev, dtype=pd[5]),
+                torch.from_numpy(d_b).to(device=dev, dtype=pd[6]),
+                torch.from_numpy(d_ka).to(device=dev, dtype=pd[7]),
+                None,
+            )
+
+
+    class AdaptiveEmbeddedRK21ZPEWaveAutogradFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            omega_raw: torch.Tensor,
+            m_gap_raw: torch.Tensor,
+            alpha_raw: torch.Tensor,
+            h_rk_raw: torch.Tensor,
+            beta_tol_raw: torch.Tensor,
+            eps_zpe: float = EPS_ZPE,
+        ) -> torch.Tensor:
+            ctx.eps_zpe = float(eps_zpe)
+            D = x.shape[-1]
+            n_tokens = x.numel() // D if D > 0 else 0
+            if x.is_cuda and HAS_TRITON and n_tokens > 0:
+                x_c = x.contiguous()
+                om_c = omega_raw.contiguous()
+                mg_c = m_gap_raw.contiguous()
+                al_c = alpha_raw.contiguous()
+                hr_c = h_rk_raw.contiguous()
+                bt_c = beta_tol_raw.contiguous()
+                y = torch.empty_like(x_c)
+                is_fp64, _, tl_acc = _ac_acc_cfg(x_c.dtype)
+                block_d = min(128, max(16, triton.next_power_of_2(D)))
+                block_m = 16 if is_fp64 else 32
+                grid = (triton.cdiv(n_tokens, block_m), triton.cdiv(D, block_d))
+                adaptive_rk21_zpe_wave_fwd_kernel[grid](
+                    x_c, om_c, mg_c, al_c, hr_c, bt_c, y,
+                    n_tokens, D, D, 1,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_M=block_m,
+                    BLOCK_D=block_d,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                ctx.save_for_backward(x_c, om_c, mg_c, al_c, hr_c, bt_c)
+                ctx.used_triton = True
+                return y
+
+            y_np, cache = adaptive_rk21_zpe_wave_forward_numpy(
+                x.detach().cpu().numpy(),
+                omega_raw.detach().cpu().numpy(),
+                m_gap_raw.detach().cpu().numpy(),
+                alpha_raw.detach().cpu().numpy(),
+                h_rk_raw.detach().cpu().numpy(),
+                beta_tol_raw.detach().cpu().numpy(),
+            )
+            ctx.cache = cache
+            ctx.used_triton = False
+            ctx.device = x.device
+            ctx.dtype = x.dtype
+            ctx.param_dtypes = (omega_raw.dtype, m_gap_raw.dtype, alpha_raw.dtype, h_rk_raw.dtype, beta_tol_raw.dtype)
+            return torch.from_numpy(y_np).to(device=x.device, dtype=x.dtype)
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            if getattr(ctx, "used_triton", False):
+                x_c, om_c, mg_c, al_c, hr_c, bt_c = ctx.saved_tensors
+                D = x_c.shape[-1]
+                n_tokens = x_c.numel() // D
+                dy_c = dy.to(x_c.dtype).contiguous()
+                is_fp64, acc_dtype, tl_acc = _ac_acc_cfg(x_c.dtype)
+                block_d = min(128, max(16, triton.next_power_of_2(D)))
+                block_m = 16 if is_fp64 else 32
+                num_ctas = min(64, triton.cdiv(n_tokens, block_m))
+
+                dx = torch.empty_like(x_c)
+                d_om_p = torch.empty((num_ctas, D), device=x_c.device, dtype=acc_dtype)
+                d_mg_p = torch.empty((num_ctas, D), device=x_c.device, dtype=acc_dtype)
+                d_al_p = torch.empty((num_ctas, D), device=x_c.device, dtype=acc_dtype)
+                d_hr_p = torch.empty((num_ctas, D), device=x_c.device, dtype=acc_dtype)
+                d_bt_p = torch.empty((num_ctas, D), device=x_c.device, dtype=acc_dtype)
+                grid = (num_ctas, triton.cdiv(D, block_d))
+                adaptive_rk21_zpe_wave_bwd_kernel[grid](
+                    x_c, dy_c, om_c, mg_c, al_c, hr_c, bt_c,
+                    dx, d_om_p, d_mg_p, d_al_p, d_hr_p, d_bt_p,
+                    n_tokens, D, num_ctas, D, 1,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_M=block_m,
+                    BLOCK_D=block_d,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                return (
+                    dx.to(dy.dtype),
+                    d_om_p.sum(dim=0).to(om_c.dtype),
+                    d_mg_p.sum(dim=0).to(mg_c.dtype),
+                    d_al_p.sum(dim=0).to(al_c.dtype),
+                    d_hr_p.sum(dim=0).to(hr_c.dtype),
+                    d_bt_p.sum(dim=0).to(bt_c.dtype),
+                    None,
+                )
+
+            dx_np, d_om, d_mg, d_al, d_hr, d_bt = adaptive_rk21_zpe_wave_backward_numpy(
+                dy.detach().cpu().numpy(), ctx.cache
+            )
+            dev, dt = ctx.device, ctx.dtype
+            pd = ctx.param_dtypes
+            return (
+                torch.from_numpy(dx_np).to(device=dev, dtype=dt),
+                torch.from_numpy(d_om).to(device=dev, dtype=pd[0]),
+                torch.from_numpy(d_mg).to(device=dev, dtype=pd[1]),
+                torch.from_numpy(d_al).to(device=dev, dtype=pd[2]),
+                torch.from_numpy(d_hr).to(device=dev, dtype=pd[3]),
+                torch.from_numpy(d_bt).to(device=dev, dtype=pd[4]),
+                None,
+            )
+
+
+    class AdaptiveDBIGaugeMembraneAutogradFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            tau_raw: torch.Tensor,
+            beta_raw: torch.Tensor,
+            chi_raw: torch.Tensor,
+            mu_mem: torch.Tensor,
+            a_gauge: torch.Tensor,
+            eps_zpe: float = EPS_ZPE,
+        ) -> torch.Tensor:
+            D = x.shape[-1]
+            if D % 2 != 0:
+                raise ValueError(f"Channel dimension D={D} must be even.")
+            Dg = D // 2
+            n_tokens = x.numel() // D if D > 0 else 0
+            ctx.eps_zpe = float(eps_zpe)
+
+            if x.is_cuda and HAS_TRITON and n_tokens > 0:
+                x_c = x.contiguous()
+                x2d = x_c.view(n_tokens, D)
+                y = torch.empty_like(x_c)
+                y2d = y.view(n_tokens, D)
+                tau_c = tau_raw.contiguous()
+                bet_c = beta_raw.contiguous()
+                chi_c = chi_raw.contiguous()
+                mu_c = mu_mem.contiguous()
+                ag_c = a_gauge.contiguous()
+                is_fp64, _, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                block_dg = min(128, max(16, triton.next_power_of_2(Dg)))
+                block_m = 16 if is_fp64 else 32
+                grid = (triton.cdiv(n_tokens, block_m), triton.cdiv(Dg, block_dg))
+                adaptive_dbi_gauge_membrane_fwd_kernel[grid](
+                    x2d, x2d[:, Dg:],
+                    tau_c, bet_c, chi_c, mu_c, ag_c,
+                    y2d, y2d[:, Dg:],
+                    n_tokens, Dg, D, 1,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_M=block_m,
+                    BLOCK_DG=block_dg,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                ctx.save_for_backward(x_c, tau_c, bet_c, chi_c, mu_c, ag_c)
+                ctx.used_triton = True
+                return y
+
+            y_np, cache = dbi_gauge_membrane_forward_numpy(
+                x.detach().cpu().numpy(),
+                tau_raw.detach().cpu().numpy(),
+                beta_raw.detach().cpu().numpy(),
+                chi_raw.detach().cpu().numpy(),
+                mu_mem.detach().cpu().numpy(),
+                a_gauge.detach().cpu().numpy(),
+            )
+            ctx.cache = cache
+            ctx.used_triton = False
+            ctx.device = x.device
+            ctx.dtype = x.dtype
+            ctx.param_dtypes = (tau_raw.dtype, beta_raw.dtype, chi_raw.dtype, mu_mem.dtype, a_gauge.dtype)
+            return torch.from_numpy(y_np).to(device=x.device, dtype=x.dtype)
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            if getattr(ctx, "used_triton", False):
+                x_c, tau_c, bet_c, chi_c, mu_c, ag_c = ctx.saved_tensors
+                D = x_c.shape[-1]
+                Dg = D // 2
+                n_tokens = x_c.numel() // D
+                x2d = x_c.view(n_tokens, D)
+                dy_c = dy.to(x_c.dtype).contiguous()
+                dy2d = dy_c.view(n_tokens, D)
+                dx = torch.empty_like(x_c)
+                dx2d = dx.view(n_tokens, D)
+                is_fp64, acc_dtype, tl_acc = _ac_acc_cfg(x_c.dtype)
+
+                block_dg = min(128, max(16, triton.next_power_of_2(Dg)))
+                block_m = 16 if is_fp64 else 32
+                num_ctas = min(64, triton.cdiv(n_tokens, block_m))
+
+                d_tau_p = torch.empty((num_ctas, Dg), device=x_c.device, dtype=acc_dtype)
+                d_bet_p = torch.empty((num_ctas, Dg), device=x_c.device, dtype=acc_dtype)
+                d_chi_p = torch.empty((num_ctas, Dg), device=x_c.device, dtype=acc_dtype)
+                d_mu_p = torch.empty((num_ctas, Dg), device=x_c.device, dtype=acc_dtype)
+                d_ag_p = torch.empty((num_ctas, Dg), device=x_c.device, dtype=acc_dtype)
+
+                grid = (num_ctas, triton.cdiv(Dg, block_dg))
+                adaptive_dbi_gauge_membrane_bwd_kernel[grid](
+                    x2d, x2d[:, Dg:],
+                    dy2d, dy2d[:, Dg:],
+                    tau_c, bet_c, chi_c, mu_c, ag_c,
+                    dx2d, dx2d[:, Dg:],
+                    d_tau_p, d_bet_p, d_chi_p, d_mu_p, d_ag_p,
+                    n_tokens, Dg, num_ctas, D, 1,
+                    EPS_VAL=ctx.eps_zpe,
+                    BLOCK_M=block_m,
+                    BLOCK_DG=block_dg,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                return (
+                    dx.to(dy.dtype),
+                    d_tau_p.sum(dim=0).to(tau_c.dtype),
+                    d_bet_p.sum(dim=0).to(bet_c.dtype),
+                    d_chi_p.sum(dim=0).to(chi_c.dtype),
+                    d_mu_p.sum(dim=0).to(mu_c.dtype),
+                    d_ag_p.sum(dim=0).to(ag_c.dtype),
+                    None,
+                )
+
+            dx_np, d_tau, d_bet, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(
+                dy.detach().cpu().numpy(), ctx.cache
+            )
+            dev, dt = ctx.device, ctx.dtype
+            pd = ctx.param_dtypes
+            return (
+                torch.from_numpy(dx_np).to(device=dev, dtype=dt),
+                torch.from_numpy(d_tau).to(device=dev, dtype=pd[0]),
+                torch.from_numpy(d_bet).to(device=dev, dtype=pd[1]),
+                torch.from_numpy(d_chi).to(device=dev, dtype=pd[2]),
+                torch.from_numpy(d_mu).to(device=dev, dtype=pd[3]),
+                torch.from_numpy(d_ag).to(device=dev, dtype=pd[4]),
+                None,
+            )
+
+
+    class CheckpointedAdaptiveStormerVerletModule(nn.Module):
+        def __init__(self, d_model: int, seed: int = 101):
+            super().__init__()
+            self.d_model = d_model
+            self.dh = d_model // 2
+            rng = np.random.default_rng(seed)
+            self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.gamma_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.3, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.dt_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.1, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.eta_err_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.2, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.lam_raw = nn.Parameter(torch.from_numpy(rng.normal(0.15, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.kappa_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.1, 0.25, size=(self.dh,)).astype(np.float32)))
+
+        def forward(self, x: torch.Tensor, seg_len: Optional[int] = None) -> torch.Tensor:
+            return CheckpointedAdaptiveStormerVerletAutogradFn.apply(
+                x, self.omega_raw, self.gamma_raw, self.dt_raw, self.eta_err_raw, self.lam_raw, self.kappa_raw, seg_len, EPS_ZPE
+            )
+
+
+    class AdaptiveCrankNicolsonIMEX2DModule(nn.Module):
+        def __init__(self, d_model: int, seed: int = 202):
+            super().__init__()
+            self.d_model = d_model
+            self.dr = d_model // 2
+            rng = np.random.default_rng(seed)
+            self.du_raw = nn.Parameter(torch.from_numpy(rng.normal(0.45, 0.25, size=(self.dr,)).astype(np.float32)))
+            self.dv_raw = nn.Parameter(torch.from_numpy(rng.normal(0.65, 0.25, size=(self.dr,)).astype(np.float32)))
+            self.dt_raw = nn.Parameter(torch.from_numpy(rng.normal(0.95, 0.2, size=(self.dr,)).astype(np.float32)))
+            self.mu_imp_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.30, 0.25, size=(self.dr,)).astype(np.float32)))
+            self.eta_stiff_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.40, 0.25, size=(self.dr,)).astype(np.float32)))
+            self.eps_raw = nn.Parameter(torch.from_numpy(rng.normal(0.65, 0.2, size=(self.dr,)).astype(np.float32)))
+            self.b_raw = nn.Parameter(torch.from_numpy(rng.normal(0.40, 0.2, size=(self.dr,)).astype(np.float32)))
+            self.kappa_raw = nn.Parameter(torch.from_numpy(rng.normal(0.05, 0.25, size=(self.dr,)).astype(np.float32)))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return AdaptiveCrankNicolsonIMEX2DAutogradFn.apply(
+                x, self.du_raw, self.dv_raw, self.dt_raw, self.mu_imp_raw, self.eta_stiff_raw, self.eps_raw, self.b_raw, self.kappa_raw, EPS_ZPE
+            )
+
+
+    class AdaptiveEmbeddedRK21ZPEWaveModule(nn.Module):
+        def __init__(self, d_model: int, seed: int = 303):
+            super().__init__()
+            self.d_model = d_model
+            rng = np.random.default_rng(seed)
+            self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.25, 0.3, size=(d_model,)).astype(np.float32)))
+            self.m_gap_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.1, 0.3, size=(d_model,)).astype(np.float32)))
+            self.alpha_raw = nn.Parameter(torch.from_numpy(rng.normal(0.2, 0.3, size=(d_model,)).astype(np.float32)))
+            self.h_rk_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(d_model,)).astype(np.float32)))
+            self.beta_tol_raw = nn.Parameter(torch.from_numpy(rng.normal(0.2, 0.25, size=(d_model,)).astype(np.float32)))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return AdaptiveEmbeddedRK21ZPEWaveAutogradFn.apply(
+                x, self.omega_raw, self.m_gap_raw, self.alpha_raw, self.h_rk_raw, self.beta_tol_raw, EPS_ZPE
+            )
+
+
+    class AdaptiveDBIGaugeMembraneModule(nn.Module):
+        def __init__(self, d_model: int, seed: int = 404):
+            super().__init__()
+            self.d_model = d_model
+            self.dg = d_model // 2
+            rng = np.random.default_rng(seed)
+            self.tau_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dg,)).astype(np.float32)))
+            self.beta_raw = nn.Parameter(torch.from_numpy(rng.normal(0.25, 0.25, size=(self.dg,)).astype(np.float32)))
+            self.chi_raw = nn.Parameter(torch.from_numpy(rng.normal(0.1, 0.25, size=(self.dg,)).astype(np.float32)))
+            self.mu_mem = nn.Parameter(torch.from_numpy(rng.normal(0.2, 0.25, size=(self.dg,)).astype(np.float32)))
+            self.a_gauge = nn.Parameter(torch.from_numpy(rng.normal(-0.25, 0.25, size=(self.dg,)).astype(np.float32)))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return AdaptiveDBIGaugeMembraneAutogradFn.apply(
+                x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, EPS_ZPE
+            )
+else:
+    class CheckpointedAdaptiveStormerVerletAutogradFn:
+        pass
+
+    class AdaptiveCrankNicolsonIMEX2DAutogradFn:
+        pass
+
+    class AdaptiveEmbeddedRK21ZPEWaveAutogradFn:
+        pass
+
+    class AdaptiveDBIGaugeMembraneAutogradFn:
+        pass
+
+    class CheckpointedAdaptiveStormerVerletModule:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate CheckpointedAdaptiveStormerVerletModule.")
+
+    class AdaptiveCrankNicolsonIMEX2DModule:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveCrankNicolsonIMEX2DModule.")
+
+    class AdaptiveEmbeddedRK21ZPEWaveModule:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveEmbeddedRK21ZPEWaveModule.")
+
+    class AdaptiveDBIGaugeMembraneModule:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveDBIGaugeMembraneModule.")
+
+
+# ==============================================================================
 # 6. Modular Operator Wrappers & Unified Layer
 # ==============================================================================
 class CheckpointedAdaptiveStormerVerletOp:
@@ -1191,7 +2504,33 @@ class CheckpointedAdaptiveStormerVerletOp:
             "kappa_raw": self.kappa_raw,
         }
 
-    def forward(self, x: np.ndarray, seg_len: Optional[int] = None) -> np.ndarray:
+    def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "CheckpointedAdaptiveStormerVerletModule":
+        if not HAS_TORCH:
+            raise ImportError("PyTorch is required for to_torch().")
+        dt = dtype if dtype is not None else torch.float64
+        mod = CheckpointedAdaptiveStormerVerletModule(self.d_model).to(dtype=dt)
+        with torch.no_grad():
+            mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
+            mod.gamma_raw.copy_(torch.from_numpy(self.gamma_raw).to(dtype=dt))
+            mod.dt_raw.copy_(torch.from_numpy(self.dt_raw).to(dtype=dt))
+            mod.eta_err_raw.copy_(torch.from_numpy(self.eta_err_raw).to(dtype=dt))
+            mod.lam_raw.copy_(torch.from_numpy(self.lam_raw).to(dtype=dt))
+            mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
+        return mod.to(device=device, dtype=dt)
+
+    def forward(self, x: Any, seg_len: Optional[int] = None) -> Any:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            return CheckpointedAdaptiveStormerVerletAutogradFn.apply(
+                x,
+                torch.as_tensor(self.omega_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.gamma_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.dt_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.eta_err_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.lam_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype),
+                seg_len,
+                EPS_ZPE,
+            )
         y, self._last_cache = checkpointed_adaptive_verlet_forward_numpy(
             x,
             self.omega_raw,
@@ -1246,7 +2585,36 @@ class AdaptiveCrankNicolsonIMEX2DOp:
             "kappa_raw": self.kappa_raw,
         }
 
-    def forward(self, x: np.ndarray) -> np.ndarray:
+    def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "AdaptiveCrankNicolsonIMEX2DModule":
+        if not HAS_TORCH:
+            raise ImportError("PyTorch is required for to_torch().")
+        dt = dtype if dtype is not None else torch.float64
+        mod = AdaptiveCrankNicolsonIMEX2DModule(self.d_model).to(dtype=dt)
+        with torch.no_grad():
+            mod.du_raw.copy_(torch.from_numpy(self.du_raw).to(dtype=dt))
+            mod.dv_raw.copy_(torch.from_numpy(self.dv_raw).to(dtype=dt))
+            mod.dt_raw.copy_(torch.from_numpy(self.dt_raw).to(dtype=dt))
+            mod.mu_imp_raw.copy_(torch.from_numpy(self.mu_imp_raw).to(dtype=dt))
+            mod.eta_stiff_raw.copy_(torch.from_numpy(self.eta_stiff_raw).to(dtype=dt))
+            mod.eps_raw.copy_(torch.from_numpy(self.eps_raw).to(dtype=dt))
+            mod.b_raw.copy_(torch.from_numpy(self.b_raw).to(dtype=dt))
+            mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
+        return mod.to(device=device, dtype=dt)
+
+    def forward(self, x: Any) -> Any:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            return AdaptiveCrankNicolsonIMEX2DAutogradFn.apply(
+                x,
+                torch.as_tensor(self.du_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.dv_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.dt_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.mu_imp_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.eta_stiff_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.eps_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.b_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype),
+                EPS_ZPE,
+            )
         y, self._last_cache = adaptive_crank_nicolson_2d_forward_numpy(
             x,
             self.du_raw,
@@ -1299,7 +2667,30 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
             "beta_tol_raw": self.beta_tol_raw,
         }
 
-    def forward(self, x: np.ndarray) -> np.ndarray:
+    def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "AdaptiveEmbeddedRK21ZPEWaveModule":
+        if not HAS_TORCH:
+            raise ImportError("PyTorch is required for to_torch().")
+        dt = dtype if dtype is not None else torch.float64
+        mod = AdaptiveEmbeddedRK21ZPEWaveModule(self.d_model).to(dtype=dt)
+        with torch.no_grad():
+            mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
+            mod.m_gap_raw.copy_(torch.from_numpy(self.m_gap_raw).to(dtype=dt))
+            mod.alpha_raw.copy_(torch.from_numpy(self.alpha_raw).to(dtype=dt))
+            mod.h_rk_raw.copy_(torch.from_numpy(self.h_rk_raw).to(dtype=dt))
+            mod.beta_tol_raw.copy_(torch.from_numpy(self.beta_tol_raw).to(dtype=dt))
+        return mod.to(device=device, dtype=dt)
+
+    def forward(self, x: Any) -> Any:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            return AdaptiveEmbeddedRK21ZPEWaveAutogradFn.apply(
+                x,
+                torch.as_tensor(self.omega_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.m_gap_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.alpha_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.h_rk_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.beta_tol_raw, device=x.device, dtype=x.dtype),
+                EPS_ZPE,
+            )
         y, self._last_cache = adaptive_rk21_zpe_wave_forward_numpy(
             x, self.omega_raw, self.m_gap_raw, self.alpha_raw, self.h_rk_raw, self.beta_tol_raw
         )
@@ -1340,7 +2731,30 @@ class AdaptiveDBIGaugeMembraneOp:
             "a_gauge": self.a_gauge,
         }
 
-    def forward(self, x: np.ndarray) -> np.ndarray:
+    def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "AdaptiveDBIGaugeMembraneModule":
+        if not HAS_TORCH:
+            raise ImportError("PyTorch is required for to_torch().")
+        dt = dtype if dtype is not None else torch.float64
+        mod = AdaptiveDBIGaugeMembraneModule(self.d_model).to(dtype=dt)
+        with torch.no_grad():
+            mod.tau_raw.copy_(torch.from_numpy(self.tau_raw).to(dtype=dt))
+            mod.beta_raw.copy_(torch.from_numpy(self.beta_raw).to(dtype=dt))
+            mod.chi_raw.copy_(torch.from_numpy(self.chi_raw).to(dtype=dt))
+            mod.mu_mem.copy_(torch.from_numpy(self.mu_mem).to(dtype=dt))
+            mod.a_gauge.copy_(torch.from_numpy(self.a_gauge).to(dtype=dt))
+        return mod.to(device=device, dtype=dt)
+
+    def forward(self, x: Any) -> Any:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            return AdaptiveDBIGaugeMembraneAutogradFn.apply(
+                x,
+                torch.as_tensor(self.tau_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.beta_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.chi_raw, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.mu_mem, device=x.device, dtype=x.dtype),
+                torch.as_tensor(self.a_gauge, device=x.device, dtype=x.dtype),
+                EPS_ZPE,
+            )
         y, self._last_cache = dbi_gauge_membrane_forward_numpy(
             x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
         )
@@ -1573,6 +2987,46 @@ def run_verification_suite() -> Dict[str, Any]:
             f"sqrt(L)-Ckpt Adjoint={r['ckpt_adj_mb']:5.2f} MB (-{r['saved_pct_vs_bptt']:.2f}%, {r['compression_vs_bptt']:6.1f}x) | "
             f"SRAM Tile={r['sram_tile_kb']:5.1f} KB"
         )
+
+    # --------------------------------------------------------------------------
+    # Test 5: Live CUDA Triton 8-Kernel Parity (incl. O(sqrt(L)*D) L=64 Ckpt!)
+    # --------------------------------------------------------------------------
+    if HAS_TORCH and HAS_TRITON and torch.cuda.is_available():
+        print("\n[5] Live CUDA Triton 8-Kernel Parity vs Analytical NumPy (fp64 < 1e-13):")
+        # (a) L=64 seg=8 O(sqrt(L)*D) GPU Checkpointed Adjoint vs Full Uncheckpointed Reference
+        v_gpu_long = op_verlet.to_torch(device="cuda", dtype=torch.float64)
+        xl_gpu = torch.tensor(x_long, device="cuda", dtype=torch.float64, requires_grad=True)
+        yl_gpu = v_gpu_long(xl_gpu, seg_len=8)
+        yl_gpu.backward(torch.tensor(dy_long, device="cuda", dtype=torch.float64))
+        yl_np = op_verlet.forward(x_long, seg_len=8)
+        fe_l = float(np.max(np.abs(yl_np - yl_gpu.detach().cpu().numpy())))
+        xe_l = float(np.max(np.abs(dx_full - xl_gpu.grad.detach().cpu().numpy())))
+        pe_l = max(
+            float(np.max(np.abs(d_om_f - v_gpu_long.omega_raw.grad.detach().cpu().numpy()))),
+            float(np.max(np.abs(d_gam_f - v_gpu_long.gamma_raw.grad.detach().cpu().numpy()))),
+            float(np.max(np.abs(d_dt_f - v_gpu_long.dt_raw.grad.detach().cpu().numpy()))),
+            float(np.max(np.abs(d_eta_f - v_gpu_long.eta_err_raw.grad.detach().cpu().numpy()))),
+            float(np.max(np.abs(d_lam_f - v_gpu_long.lam_raw.grad.detach().cpu().numpy()))),
+            float(np.max(np.abs(d_kap_f - v_gpu_long.kappa_raw.grad.detach().cpu().numpy()))),
+        )
+        print(f"    - {'CheckpointedVerlet (L=64, seg=8)':36s} | Fwd={fe_l:.2e} | dX={xe_l:.2e} | dParam={pe_l:.2e}  [PASS]")
+        assert max(fe_l, xe_l, pe_l) < 1e-13
+
+        for name, op in ops_list:
+            y_np = op.forward(x_input)
+            dx_np, pg_np = op.backward(dy_upstream)
+            mod_gpu = op.to_torch(device="cuda", dtype=torch.float64)
+            x_gpu = torch.tensor(x_input, device="cuda", dtype=torch.float64, requires_grad=True)
+            y_gpu = mod_gpu(x_gpu)
+            y_gpu.backward(torch.tensor(dy_upstream, device="cuda", dtype=torch.float64))
+            fe = float(np.max(np.abs(y_np - y_gpu.detach().cpu().numpy())))
+            xe = float(np.max(np.abs(dx_np - x_gpu.grad.detach().cpu().numpy())))
+            pe = max(
+                float(np.max(np.abs(pg_np[k] - getattr(mod_gpu, k).grad.detach().cpu().numpy())))
+                for k in pg_np
+            )
+            print(f"    - {name:36s} | Fwd={fe:.2e} | dX={xe:.2e} | dParam={pe:.2e}  [PASS]")
+            assert max(fe, xe, pe) < 1e-13
 
     print("=" * 92)
     print("  ALL ADAPTIVE STEP-SIZE & O(sqrt(L)*D) CHECKPOINTED ADJOINT AUDITS PASSED.")

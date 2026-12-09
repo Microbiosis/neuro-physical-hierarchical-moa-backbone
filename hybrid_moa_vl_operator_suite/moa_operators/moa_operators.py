@@ -207,207 +207,500 @@ if HAS_TRITON:
             mask=mask,
         )
 
-    @triton.jit
+    def _moa_attn_block_cfg(
+        dtype: "torch.dtype",
+        block_dh: int,
+        l_q: int,
+        backward: bool = False,
+    ) -> Tuple[int, int, int, int]:
+        """Select (BM, BN, num_stages, num_warps) respecting SM shared-memory limits."""
+        if dtype == torch.float64:
+            if block_dh >= 128:
+                return (16, 16, 1, 4)
+            if (not backward) and l_q <= 16:
+                return (16, 32, 2, 4)
+            return (32, 32, 2, 4)
+        if block_dh >= 256:
+            if dtype in (torch.float16, torch.bfloat16):
+                return (32, 32, 1, 4)
+            return (32, 16, 1, 4)
+        if block_dh >= 128:
+            if dtype in (torch.float16, torch.bfloat16):
+                if (not backward) and l_q <= 16:
+                    return (16, 64, 2, 4)
+                return (64, 32, 2, 4)
+            if (not backward) and l_q <= 16:
+                return (16, 32, 2, 4)
+            return (32, 32, 2, 8) if backward else (32, 32, 2, 4)
+        if dtype in (torch.float16, torch.bfloat16):
+            if (not backward) and l_q <= 16:
+                return (16, 64, 2, 4)
+            return (64, 64, 2, 4) if backward else (64, 64, 3, 4)
+        if (not backward) and l_q <= 16:
+            return (16, 64, 2, 4)
+        return (64, 32, 2, 8) if backward else (64, 64, 2, 8)
+
+    @triton.jit(
+        do_not_specialize=[
+            "POS_OFFSET", "N_HEADS", "L_Q", "L_K", "WINDOW_SIZE", "NUM_SINKS"
+        ]
+    )
     def _moa_heterogeneous_attn_fwd_kernel(
-        Q_ptr, K_ptr, V_ptr, Scale_ptr, Out_ptr, LseM_ptr, LseL_ptr,
+        Q_ptr, K_ptr, V_ptr, Scale_ptr, Out_ptr, Lse_ptr,
         POS_OFFSET,
-        N_HEADS: tl.constexpr,
-        L_Q: tl.constexpr,
-        L_K: tl.constexpr,
+        N_HEADS,
+        L_Q,
+        L_K,
+        WINDOW_SIZE,
+        NUM_SINKS,
         D_HEAD: tl.constexpr,
-        WINDOW_SIZE: tl.constexpr,
-        NUM_SINKS: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        IEEE: tl.constexpr = False,
         ACC: tl.constexpr = tl.float32,
         FP64: tl.constexpr = False,
     ):
-        pid = tl.program_id(0)
-        q_idx = pid % L_Q
-        bh_idx = pid // L_Q
+        """
+        Tiled FlashAttention-2 forward kernel with online softmax and true
+        block-sparse interval skipping for all 4 MoA head patterns:
+          0: Local Sliding Window      ([max(0, q_lo - W + 1), k_hi))
+          1: Sink + Sliding Window     ([0, sink_hi) U [win_lo, k_hi), skipping middle gap)
+          2: Dilated Sliding Window    ([max(0, q_lo - W*D + 1), k_hi))
+          3: Full Causal               ([0, k_hi))
+        """
+        pid_m = tl.program_id(0)
+        bh_idx = tl.program_id(1)
         h_idx = bh_idx % N_HEADS
-        q_pos = POS_OFFSET + q_idx
         pattern = h_idx % 4
 
-        cols = tl.arange(0, BLOCK_DH)
-        mask_d = cols < D_HEAD
-        scale = tl.load(Scale_ptr).to(ACC)
+        m_start = pid_m * BM
+        offs_m = m_start + tl.arange(0, BM)
+        offs_n_base = tl.arange(0, BN)
+        offs_d = tl.arange(0, BLOCK_DH)
+        row_ok = offs_m < L_Q
+        d_ok = offs_d < D_HEAD
+        q_pos = POS_OFFSET + offs_m
 
-        q_off = (bh_idx * L_Q + q_idx) * D_HEAD + cols
-        q_vec = tl.load(Q_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
+        scale = tl.load(Scale_ptr).to(ACC)
+        q_off = (bh_idx * L_Q + offs_m[:, None]) * D_HEAD + offs_d[None, :]
+        q = tl.load(Q_ptr + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0)
 
         neg_inf = tl.full((), -1.0e30, dtype=ACC)
-        m_q = neg_inf
-        for k_pos in range(0, L_K):
-            diff = q_pos - k_pos
-            c0 = (pattern == 0) & (diff < WINDOW_SIZE)
-            c1 = (pattern == 1) & ((k_pos < NUM_SINKS) | (diff < WINDOW_SIZE))
-            c2 = (pattern == 2) & (((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION))
-            c3 = pattern == 3
-            active = (k_pos <= q_pos) & (c0 | c1 | c2 | c3)
-            k_off = (bh_idx * L_K + k_pos) * D_HEAD + cols
-            k_vec = tl.load(K_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-            s_qk = tl.sum(q_vec * k_vec, axis=0) * scale
-            m_q = tl.where(active, tl.maximum(m_q, s_qk), m_q)
+        m_i = tl.full([BM], -1.0e30, dtype=ACC)
+        l_i = tl.zeros([BM], dtype=ACC)
+        acc = tl.zeros([BM, BLOCK_DH], dtype=ACC)
 
-        l_q = tl.zeros((), dtype=ACC)
-        acc_o = tl.zeros((BLOCK_DH,), dtype=ACC)
-        for k_pos in range(0, L_K):
-            diff = q_pos - k_pos
-            c0 = (pattern == 0) & (diff < WINDOW_SIZE)
-            c1 = (pattern == 1) & ((k_pos < NUM_SINKS) | (diff < WINDOW_SIZE))
-            c2 = (pattern == 2) & (((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION))
-            c3 = pattern == 3
-            active = (k_pos <= q_pos) & (c0 | c1 | c2 | c3)
-            k_off = (bh_idx * L_K + k_pos) * D_HEAD + cols
-            k_vec = tl.load(K_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-            v_vec = tl.load(V_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-            s_qk = tl.sum(q_vec * k_vec, axis=0) * scale
-            s_shift = tl.where(active, s_qk - m_q, neg_inf)
-            if FP64:
-                w_qk = tl.where(active, tld.exp(s_shift), 0.0)
+        k_base = K_ptr + (bh_idx * L_K) * D_HEAD
+        v_base = V_ptr + (bh_idx * L_K) * D_HEAD
+
+        q_lo = POS_OFFSET + m_start
+        q_hi = POS_OFFSET + tl.minimum(m_start + BM - 1, L_Q - 1)
+        seg2_hi = tl.maximum(0, tl.minimum(L_K, q_hi + 1))
+
+        win_lo = tl.maximum(0, q_lo - WINDOW_SIZE + 1)
+        dil_lo = tl.maximum(0, q_lo - WINDOW_SIZE * DILATION + 1)
+        sink_hi = tl.maximum(0, tl.minimum(seg2_hi, NUM_SINKS))
+        sink_aligned = ((sink_hi + BN - 1) // BN) * BN
+        use_split = (pattern == 1) & (sink_hi > 0) & (win_lo > sink_aligned)
+
+        seg1_hi = tl.where(use_split, sink_hi, 0)
+        p1_seg2_lo = tl.where(use_split, win_lo, tl.where(sink_hi > 0, 0, win_lo))
+        seg2_lo = tl.where(
+            pattern == 0,
+            win_lo,
+            tl.where(
+                pattern == 1,
+                p1_seg2_lo,
+                tl.where(pattern == 2, dil_lo, 0),
+            ),
+        )
+
+        # Segment 1: Disjoint Attention Sink prefix [0, seg1_hi) for Pattern 1
+        for start_n in range(0, seg1_hi, BN):
+            n_idx = start_n + offs_n_base
+            n_ok = n_idx < seg1_hi
+            kv_off = n_idx[:, None] * D_HEAD + offs_d[None, :]
+            k = tl.load(k_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee")
             else:
-                w_qk = tl.where(active, tl.exp(s_shift), 0.0)
-            l_q += w_qk
-            acc_o += w_qk * v_vec
+                qk = tl.dot(q, tl.trans(k))
+            qk = qk.to(ACC) * scale
+            active = row_ok[:, None] & n_ok[None, :] & (n_idx[None, :] <= q_pos[:, None])
+            qk_m = tl.where(active, qk, neg_inf)
+            m_ij = tl.max(qk_m, 1)
+            m_new = tl.maximum(m_i, m_ij)
+            if FP64:
+                alpha = tld.exp(m_i - m_new)
+                p = tl.where(active, tld.exp(tl.where(active, qk - m_new[:, None], neg_inf)), 0.0)
+            else:
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(active, tl.exp(tl.where(active, qk - m_new[:, None], neg_inf)), 0.0)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+            v = tl.load(v_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                acc = tl.dot(p.to(v.dtype), v, acc, input_precision="ieee")
+            else:
+                acc = tl.dot(p.to(v.dtype), v, acc)
+            m_i = m_new
 
-        out_vec = acc_o / l_q
-        tl.store(Out_ptr + q_off, out_vec.to(Out_ptr.dtype.element_ty), mask=mask_d)
-        tl.store(LseM_ptr + pid, m_q.to(LseM_ptr.dtype.element_ty))
-        tl.store(LseL_ptr + pid, l_q.to(LseL_ptr.dtype.element_ty))
+        # Segment 2: Active window / dilated / causal interval [seg2_lo, seg2_hi)
+        for start_n in range(seg2_lo, seg2_hi, BN):
+            n_idx = start_n + offs_n_base
+            n_ok = n_idx < seg2_hi
+            kv_off = n_idx[:, None] * D_HEAD + offs_d[None, :]
+            k = tl.load(k_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+            else:
+                qk = tl.dot(q, tl.trans(k))
+            qk = qk.to(ACC) * scale
+            diff = q_pos[:, None] - n_idx[None, :]
+            if pattern == 0:
+                pat_ok = diff < WINDOW_SIZE
+            elif pattern == 1:
+                pat_ok = (n_idx[None, :] < NUM_SINKS) | (diff < WINDOW_SIZE)
+            elif pattern == 2:
+                pat_ok = ((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION)
+            else:
+                pat_ok = diff >= 0
+            active = row_ok[:, None] & n_ok[None, :] & (diff >= 0) & pat_ok
+            qk_m = tl.where(active, qk, neg_inf)
+            m_ij = tl.max(qk_m, 1)
+            m_new = tl.maximum(m_i, m_ij)
+            if FP64:
+                alpha = tld.exp(m_i - m_new)
+                p = tl.where(active, tld.exp(tl.where(active, qk - m_new[:, None], neg_inf)), 0.0)
+            else:
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(active, tl.exp(tl.where(active, qk - m_new[:, None], neg_inf)), 0.0)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+            v = tl.load(v_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                acc = tl.dot(p.to(v.dtype), v, acc, input_precision="ieee")
+            else:
+                acc = tl.dot(p.to(v.dtype), v, acc)
+            m_i = m_new
 
-    @triton.jit
+        has_l = l_i > 0.0
+        safe_l = tl.where(has_l, l_i, 1.0)
+        out = tl.where(has_l[:, None], acc / safe_l[:, None], 0.0)
+        if FP64:
+            log_l = tld.log(safe_l)
+        else:
+            log_l = tl.log(safe_l)
+        lse = tl.where(has_l, m_i + log_l, neg_inf)
+
+        tl.store(Out_ptr + q_off, out.to(Out_ptr.dtype.element_ty), mask=row_ok[:, None] & d_ok[None, :])
+        tl.store(Lse_ptr + bh_idx * L_Q + offs_m, lse.to(Lse_ptr.dtype.element_ty), mask=row_ok)
+
+    @triton.jit(
+        do_not_specialize=[
+            "POS_OFFSET", "N_HEADS", "L_Q", "L_K", "WINDOW_SIZE", "NUM_SINKS"
+        ]
+    )
     def _moa_heterogeneous_attn_bwd_dq_kernel(
-        GradOut_ptr, Out_ptr, Q_ptr, K_ptr, V_ptr, Scale_ptr, LseM_ptr, LseL_ptr,
+        GradOut_ptr, Out_ptr, Q_ptr, K_ptr, V_ptr, Scale_ptr, Lse_ptr,
         Delta_ptr, GradQ_ptr,
         POS_OFFSET,
-        N_HEADS: tl.constexpr,
-        L_Q: tl.constexpr,
-        L_K: tl.constexpr,
+        N_HEADS,
+        L_Q,
+        L_K,
+        WINDOW_SIZE,
+        NUM_SINKS,
         D_HEAD: tl.constexpr,
-        WINDOW_SIZE: tl.constexpr,
-        NUM_SINKS: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        IEEE: tl.constexpr = False,
         ACC: tl.constexpr = tl.float32,
         FP64: tl.constexpr = False,
     ):
-        pid = tl.program_id(0)
-        q_idx = pid % L_Q
-        bh_idx = pid // L_Q
+        """
+        Zero-atomic FlashAttention-2 Q-outer backward kernel for dQ (and Delta)
+        with true block-sparse KV interval skipping across all 4 MoA patterns.
+        """
+        pid_m = tl.program_id(0)
+        bh_idx = tl.program_id(1)
         h_idx = bh_idx % N_HEADS
-        q_pos = POS_OFFSET + q_idx
         pattern = h_idx % 4
 
-        cols = tl.arange(0, BLOCK_DH)
-        mask_d = cols < D_HEAD
+        m_start = pid_m * BM
+        offs_m = m_start + tl.arange(0, BM)
+        offs_n_base = tl.arange(0, BN)
+        offs_d = tl.arange(0, BLOCK_DH)
+        row_ok = offs_m < L_Q
+        d_ok = offs_d < D_HEAD
+        q_pos = POS_OFFSET + offs_m
+
         scale = tl.load(Scale_ptr).to(ACC)
+        q_off = (bh_idx * L_Q + offs_m[:, None]) * D_HEAD + offs_d[None, :]
+        q = tl.load(Q_ptr + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0)
+        do = tl.load(GradOut_ptr + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0)
+        out_tile = tl.load(Out_ptr + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0).to(ACC)
+        lse = tl.load(Lse_ptr + bh_idx * L_Q + offs_m, mask=row_ok, other=0.0).to(ACC)
 
-        q_off = (bh_idx * L_Q + q_idx) * D_HEAD + cols
-        q_vec = tl.load(Q_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
-        dout_vec = tl.load(GradOut_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
-        out_vec = tl.load(Out_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
-        m_q = tl.load(LseM_ptr + pid).to(ACC)
-        l_q = tl.load(LseL_ptr + pid).to(ACC)
-
-        d_q_scalar = tl.sum(dout_vec * out_vec, axis=0)
-        tl.store(Delta_ptr + pid, d_q_scalar.to(Delta_ptr.dtype.element_ty))
+        delta = tl.sum(do.to(ACC) * out_tile, axis=1)
+        tl.store(Delta_ptr + bh_idx * L_Q + offs_m, delta.to(Delta_ptr.dtype.element_ty), mask=row_ok)
 
         neg_inf = tl.full((), -1.0e30, dtype=ACC)
-        dq_acc = tl.zeros((BLOCK_DH,), dtype=ACC)
-        for k_pos in range(0, L_K):
-            diff = q_pos - k_pos
-            c0 = (pattern == 0) & (diff < WINDOW_SIZE)
-            c1 = (pattern == 1) & ((k_pos < NUM_SINKS) | (diff < WINDOW_SIZE))
-            c2 = (pattern == 2) & (((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION))
-            c3 = pattern == 3
-            active = (k_pos <= q_pos) & (c0 | c1 | c2 | c3)
-            k_off = (bh_idx * L_K + k_pos) * D_HEAD + cols
-            k_vec = tl.load(K_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-            v_vec = tl.load(V_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-            s_qk = tl.sum(q_vec * k_vec, axis=0) * scale
-            s_shift = tl.where(active, s_qk - m_q, neg_inf)
-            if FP64:
-                w_qk = tl.where(active, tld.exp(s_shift), 0.0)
+        dq = tl.zeros([BM, BLOCK_DH], dtype=ACC)
+
+        k_base = K_ptr + (bh_idx * L_K) * D_HEAD
+        v_base = V_ptr + (bh_idx * L_K) * D_HEAD
+
+        q_lo = POS_OFFSET + m_start
+        q_hi = POS_OFFSET + tl.minimum(m_start + BM - 1, L_Q - 1)
+        seg2_hi = tl.maximum(0, tl.minimum(L_K, q_hi + 1))
+
+        win_lo = tl.maximum(0, q_lo - WINDOW_SIZE + 1)
+        dil_lo = tl.maximum(0, q_lo - WINDOW_SIZE * DILATION + 1)
+        sink_hi = tl.maximum(0, tl.minimum(seg2_hi, NUM_SINKS))
+        sink_aligned = ((sink_hi + BN - 1) // BN) * BN
+        use_split = (pattern == 1) & (sink_hi > 0) & (win_lo > sink_aligned)
+
+        seg1_hi = tl.where(use_split, sink_hi, 0)
+        p1_seg2_lo = tl.where(use_split, win_lo, tl.where(sink_hi > 0, 0, win_lo))
+        seg2_lo = tl.where(
+            pattern == 0,
+            win_lo,
+            tl.where(
+                pattern == 1,
+                p1_seg2_lo,
+                tl.where(pattern == 2, dil_lo, 0),
+            ),
+        )
+
+        # Segment 1: Disjoint Attention Sink prefix [0, seg1_hi)
+        for start_n in range(0, seg1_hi, BN):
+            n_idx = start_n + offs_n_base
+            n_ok = n_idx < seg1_hi
+            kv_off = n_idx[:, None] * D_HEAD + offs_d[None, :]
+            k = tl.load(k_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            v = tl.load(v_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+                dp = tl.dot(do, tl.trans(v), input_precision="ieee")
             else:
-                w_qk = tl.where(active, tl.exp(s_shift), 0.0)
-            p_qk = w_qk / l_q
-            dp_qk = tl.sum(dout_vec * v_vec, axis=0)
-            ds_qk = p_qk * (dp_qk - d_q_scalar) * scale
-            dq_acc += ds_qk * k_vec
+                qk = tl.dot(q, tl.trans(k))
+                dp = tl.dot(do, tl.trans(v))
+            qk = qk.to(ACC) * scale
+            active = row_ok[:, None] & n_ok[None, :] & (n_idx[None, :] <= q_pos[:, None])
+            s_shift = tl.where(active, qk - lse[:, None], neg_inf)
+            if FP64:
+                p = tl.where(active, tld.exp(s_shift), 0.0)
+            else:
+                p = tl.where(active, tl.exp(s_shift), 0.0)
+            ds = p * (dp.to(ACC) - delta[:, None])
+            if IEEE:
+                dq = tl.dot(ds.to(q.dtype), k, dq, input_precision="ieee")
+            else:
+                dq = tl.dot(ds.to(q.dtype), k, dq)
 
-        tl.store(GradQ_ptr + q_off, dq_acc.to(GradQ_ptr.dtype.element_ty), mask=mask_d)
+        # Segment 2: Active window / dilated / causal interval [seg2_lo, seg2_hi)
+        for start_n in range(seg2_lo, seg2_hi, BN):
+            n_idx = start_n + offs_n_base
+            n_ok = n_idx < seg2_hi
+            kv_off = n_idx[:, None] * D_HEAD + offs_d[None, :]
+            k = tl.load(k_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            v = tl.load(v_base + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+            if IEEE:
+                qk = tl.dot(q, tl.trans(k), input_precision="ieee")
+                dp = tl.dot(do, tl.trans(v), input_precision="ieee")
+            else:
+                qk = tl.dot(q, tl.trans(k))
+                dp = tl.dot(do, tl.trans(v))
+            qk = qk.to(ACC) * scale
+            diff = q_pos[:, None] - n_idx[None, :]
+            if pattern == 0:
+                pat_ok = diff < WINDOW_SIZE
+            elif pattern == 1:
+                pat_ok = (n_idx[None, :] < NUM_SINKS) | (diff < WINDOW_SIZE)
+            elif pattern == 2:
+                pat_ok = ((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION)
+            else:
+                pat_ok = diff >= 0
+            active = row_ok[:, None] & n_ok[None, :] & (diff >= 0) & pat_ok
+            s_shift = tl.where(active, qk - lse[:, None], neg_inf)
+            if FP64:
+                p = tl.where(active, tld.exp(s_shift), 0.0)
+            else:
+                p = tl.where(active, tl.exp(s_shift), 0.0)
+            ds = p * (dp.to(ACC) - delta[:, None])
+            if IEEE:
+                dq = tl.dot(ds.to(q.dtype), k, dq, input_precision="ieee")
+            else:
+                dq = tl.dot(ds.to(q.dtype), k, dq)
 
-    @triton.jit
+        dq = dq * scale
+        tl.store(GradQ_ptr + q_off, dq.to(GradQ_ptr.dtype.element_ty), mask=row_ok[:, None] & d_ok[None, :])
+
+    @triton.jit(
+        do_not_specialize=[
+            "POS_OFFSET", "N_HEADS", "L_Q", "L_K", "WINDOW_SIZE", "NUM_SINKS"
+        ]
+    )
     def _moa_heterogeneous_attn_bwd_dkv_kernel(
-        GradOut_ptr, Q_ptr, K_ptr, V_ptr, Scale_ptr, LseM_ptr, LseL_ptr, Delta_ptr,
+        GradOut_ptr, Q_ptr, K_ptr, V_ptr, Scale_ptr, Lse_ptr, Delta_ptr,
         GradK_ptr, GradV_ptr,
         POS_OFFSET,
-        N_HEADS: tl.constexpr,
-        L_Q: tl.constexpr,
-        L_K: tl.constexpr,
+        N_HEADS,
+        L_Q,
+        L_K,
+        WINDOW_SIZE,
+        NUM_SINKS,
         D_HEAD: tl.constexpr,
-        WINDOW_SIZE: tl.constexpr,
-        NUM_SINKS: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        IEEE: tl.constexpr = False,
         ACC: tl.constexpr = tl.float32,
         FP64: tl.constexpr = False,
     ):
-        pid = tl.program_id(0)
-        k_pos = pid % L_K
-        bh_idx = pid // L_K
+        """
+        Zero-atomic FlashAttention-2 KV-outer backward kernel for dK and dV.
+        Uses zero-transpose [BN, BM] orientation (k @ q^T, v @ do^T, p_t @ do,
+        ds_t @ q) so all 4 tl.dot calls have non-transposed LHS, and skips all
+        inactive Q tiles outside each KV tile's heterogeneous sparse receptive field.
+        """
+        pid_n = tl.program_id(0)
+        bh_idx = tl.program_id(1)
         h_idx = bh_idx % N_HEADS
         pattern = h_idx % 4
 
-        cols = tl.arange(0, BLOCK_DH)
-        mask_d = cols < D_HEAD
-        scale = tl.load(Scale_ptr).to(ACC)
+        n_start = pid_n * BN
+        offs_n = n_start + tl.arange(0, BN)
+        offs_m_base = tl.arange(0, BM)
+        offs_d = tl.arange(0, BLOCK_DH)
+        n_ok = offs_n < L_K
+        d_ok = offs_d < D_HEAD
 
-        k_off = (bh_idx * L_K + k_pos) * D_HEAD + cols
-        k_vec = tl.load(K_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
-        v_vec = tl.load(V_ptr + k_off, mask=mask_d, other=0.0).to(ACC)
+        scale = tl.load(Scale_ptr).to(ACC)
+        kv_off = (bh_idx * L_K + offs_n[:, None]) * D_HEAD + offs_d[None, :]
+        k = tl.load(K_ptr + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
+        v = tl.load(V_ptr + kv_off, mask=n_ok[:, None] & d_ok[None, :], other=0.0)
 
         neg_inf = tl.full((), -1.0e30, dtype=ACC)
-        dk_acc = tl.zeros((BLOCK_DH,), dtype=ACC)
-        dv_acc = tl.zeros((BLOCK_DH,), dtype=ACC)
+        dk = tl.zeros([BN, BLOCK_DH], dtype=ACC)
+        dv = tl.zeros([BN, BLOCK_DH], dtype=ACC)
 
-        for q_idx in range(0, L_Q):
-            q_pos = POS_OFFSET + q_idx
-            diff = q_pos - k_pos
-            c0 = (pattern == 0) & (diff < WINDOW_SIZE)
-            c1 = (pattern == 1) & ((k_pos < NUM_SINKS) | (diff < WINDOW_SIZE))
-            c2 = (pattern == 2) & (((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION))
-            c3 = pattern == 3
-            active = (k_pos <= q_pos) & (c0 | c1 | c2 | c3)
+        q_base = Q_ptr + (bh_idx * L_Q) * D_HEAD
+        do_base = GradOut_ptr + (bh_idx * L_Q) * D_HEAD
+        lse_base = Lse_ptr + bh_idx * L_Q
+        del_base = Delta_ptr + bh_idx * L_Q
 
-            q_pid = bh_idx * L_Q + q_idx
-            q_off = q_pid * D_HEAD + cols
-            q_vec = tl.load(Q_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
-            dout_vec = tl.load(GradOut_ptr + q_off, mask=mask_d, other=0.0).to(ACC)
-            m_q = tl.load(LseM_ptr + q_pid).to(ACC)
-            l_q = tl.load(LseL_ptr + q_pid).to(ACC)
-            d_q_scalar = tl.load(Delta_ptr + q_pid).to(ACC)
+        k_lo = n_start
+        k_hi = tl.minimum(n_start + BN - 1, L_K - 1)
+        q_start = tl.maximum(0, k_lo - POS_OFFSET)
 
-            s_qk = tl.sum(q_vec * k_vec, axis=0) * scale
-            s_shift = tl.where(active, s_qk - m_q, neg_inf)
-            if FP64:
-                w_qk = tl.where(active, tld.exp(s_shift), 0.0)
+        win_q_end = tl.minimum(L_Q, tl.maximum(0, k_hi + WINDOW_SIZE - POS_OFFSET))
+        dil_q_end = tl.minimum(L_Q, tl.maximum(0, k_hi + WINDOW_SIZE * DILATION - POS_OFFSET))
+        p1_q_end = tl.where(k_lo < NUM_SINKS, L_Q, win_q_end)
+        q_end = tl.where(
+            pattern == 0,
+            win_q_end,
+            tl.where(
+                pattern == 1,
+                p1_q_end,
+                tl.where(pattern == 2, dil_q_end, L_Q),
+            ),
+        )
+
+        for start_m in range(q_start, q_end, BM):
+            m_idx = start_m + offs_m_base
+            row_ok = m_idx < q_end
+            q_off = m_idx[:, None] * D_HEAD + offs_d[None, :]
+            q = tl.load(q_base + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0)
+            do = tl.load(do_base + q_off, mask=row_ok[:, None] & d_ok[None, :], other=0.0)
+            lse = tl.load(lse_base + m_idx, mask=row_ok, other=0.0).to(ACC)
+            delta = tl.load(del_base + m_idx, mask=row_ok, other=0.0).to(ACC)
+
+            if IEEE:
+                kq = tl.dot(k, tl.trans(q), input_precision="ieee")
             else:
-                w_qk = tl.where(active, tl.exp(s_shift), 0.0)
-            p_qk = w_qk / l_q
-            dp_qk = tl.sum(dout_vec * v_vec, axis=0)
-            ds_qk = p_qk * (dp_qk - d_q_scalar) * scale
-            dk_acc += ds_qk * q_vec
-            dv_acc += p_qk * dout_vec
+                kq = tl.dot(k, tl.trans(q))
+            kq = kq.to(ACC) * scale
 
-        tl.store(GradK_ptr + k_off, dk_acc.to(GradK_ptr.dtype.element_ty), mask=mask_d)
-        tl.store(GradV_ptr + k_off, dv_acc.to(GradV_ptr.dtype.element_ty), mask=mask_d)
+            q_pos = POS_OFFSET + m_idx
+            diff = q_pos[None, :] - offs_n[:, None]
+            if pattern == 0:
+                pat_ok = diff < WINDOW_SIZE
+            elif pattern == 1:
+                pat_ok = (offs_n[:, None] < NUM_SINKS) | (diff < WINDOW_SIZE)
+            elif pattern == 2:
+                pat_ok = ((diff % DILATION) == 0) & (diff < WINDOW_SIZE * DILATION)
+            else:
+                pat_ok = diff >= 0
+            active_t = n_ok[:, None] & row_ok[None, :] & (diff >= 0) & pat_ok
+            s_shift = tl.where(active_t, kq - lse[None, :], neg_inf)
+            if FP64:
+                p_t = tl.where(active_t, tld.exp(s_shift), 0.0)
+            else:
+                p_t = tl.where(active_t, tl.exp(s_shift), 0.0)
+
+            if IEEE:
+                dv = tl.dot(p_t.to(do.dtype), do, dv, input_precision="ieee")
+                dp_t = tl.dot(v, tl.trans(do), input_precision="ieee")
+            else:
+                dv = tl.dot(p_t.to(do.dtype), do, dv)
+                dp_t = tl.dot(v, tl.trans(do))
+            ds_t = p_t * (dp_t.to(ACC) - delta[None, :])
+            if IEEE:
+                dk = tl.dot(ds_t.to(q.dtype), q, dk, input_precision="ieee")
+            else:
+                dk = tl.dot(ds_t.to(q.dtype), q, dk)
+
+        dk = dk * scale
+        tl.store(GradK_ptr + kv_off, dk.to(GradK_ptr.dtype.element_ty), mask=n_ok[:, None] & d_ok[None, :])
+        tl.store(GradV_ptr + kv_off, dv.to(GradV_ptr.dtype.element_ty), mask=n_ok[:, None] & d_ok[None, :])
 
 
 # ==============================================================================
 # 2. Analytical Forward/Backward Kernels — Cross-Modal Vision-Language Fusion
 # ==============================================================================
+
+def _compute_moa_density_fast(
+    seq_len: int,
+    n_heads: int,
+    window_size: int = 8,
+    num_sinks: int = 2,
+    dilation: int = 2,
+) -> float:
+    """
+    Exact O(1) closed-form computation of `overall_moa_density` matching
+    `NumpyMoAOperatorKernels.build_mixture_of_attention_mask(...)` without
+    allocating an O(H * L^2) boolean mask array.
+    """
+    L = int(seq_len)
+    H = int(n_heads)
+    if L <= 0 or H <= 0:
+        return 0.0
+    W = max(int(window_size), 0)
+    S = max(int(num_sinks), 0)
+    D = max(int(dilation), 1)
+
+    cnt3 = L * (L + 1) // 2
+    wc = min(W, L)
+    cnt0 = wc * (wc + 1) // 2 + (L - wc) * wc
+    u = min(min(S, L) + wc, L)
+    cnt1 = u * (u + 1) // 2 + (L - u) * u
+    j_cnt = min(W, (L - 1) // D + 1)
+    cnt2 = j_cnt * L - D * (j_cnt * (j_cnt - 1) // 2)
+
+    n0 = (H + 3) // 4
+    n1 = (H + 2) // 4
+    n2 = (H + 1) // 4
+    n3 = H // 4
+    total_active = n0 * cnt0 + n1 * cnt1 + n2 * cnt2 + n3 * cnt3
+    causal_total = max(cnt3 * H, 1)
+    return float(total_active) / float(causal_total)
+
 
 class NumpyMoAOperatorKernels:
     """
@@ -1069,7 +1362,7 @@ if HAS_TORCH:
                 v_vis, t_txt, c_align,
                 self.alpha_vis, self.alpha_txt, self.beta_bilin, self.lam_norm
             )
-            out_lin = (fused.unsqueeze(-2) * self.out_proj.weight).sum(dim=-1)
+            out_lin = self.out_proj(fused)
             out = self.dropout_layer(out_lin)
             new_state = {
                 "conv_buf": new_conv_buf,
@@ -1146,11 +1439,7 @@ if HAS_TORCH:
             return_state: bool = False,
             causal: Optional[bool] = None,
         ):
-            use_causal = self.causal if causal is None else bool(causal)
-            if use_causal or state is not None or return_state:
-                vt_proj = (x.unsqueeze(-2) * self.in_proj.weight).sum(dim=-1)
-            else:
-                vt_proj = self.in_proj(x)
+            vt_proj = self.in_proj(x)
             v_raw, t_raw = vt_proj.chunk(2, dim=-1)
             return self.forward_from_projected(
                 v_raw,
@@ -1413,13 +1702,38 @@ if HAS_TORCH:
             return synthesized, aux_loss, metrics
 
 
+    def _build_moa_mask_torch(
+        l_q: int,
+        l_k: int,
+        n_heads: int,
+        pos_offset: int,
+        window_size: int,
+        num_sinks: int,
+        dilation: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Build [H, L_q, L_k] boolean MoA attention mask directly on target device."""
+        q_pos = torch.arange(pos_offset, pos_offset + l_q, device=device)[:, None]  # [L_q, 1]
+        k_pos = torch.arange(l_k, device=device)[None, :]  # [1, L_k]
+        diff = q_pos - k_pos
+        causal = diff >= 0
+
+        m0 = causal & (diff < window_size)
+        m1 = causal & ((k_pos < num_sinks) | (diff < window_size))
+        m2 = causal & (((diff % dilation) == 0) & (diff < window_size * dilation))
+        m3 = causal
+        patterns = torch.stack([m0, m1, m2, m3], dim=0)  # [4, L_q, L_k]
+        h_idx = torch.arange(n_heads, device=device) % 4
+        return patterns[h_idx]
+
     class _FusedMixtureOfAttentionFunction(torch.autograd.Function):
         """
         Dispatches Heterogeneous Mixture-of-Attention (4 per-head sparsity patterns:
         sliding window, sink + window, dilated window, full causal) to zero-atomic
-        in-register Triton forward and backward kernels (`_moa_heterogeneous_attn_fwd_kernel`,
-        `_moa_heterogeneous_attn_bwd_dq_kernel`, `_moa_heterogeneous_attn_bwd_dkv_kernel`),
-        with full fp64 / fp32 / fp16 / bf16 support and incremental KV-cache `pos_offset`.
+        tiled block-sparse FlashAttention-2 Triton forward and backward kernels
+        (`_moa_heterogeneous_attn_fwd_kernel`, `_moa_heterogeneous_attn_bwd_dq_kernel`,
+        `_moa_heterogeneous_attn_bwd_dkv_kernel`), with full fp64 / fp32 / fp16 / bf16
+        support and runtime-length incremental KV-cache `pos_offset`.
         """
 
         @staticmethod
@@ -1439,38 +1753,54 @@ if HAS_TORCH:
             ctx.pos_offset = int(pos_offset)
             ctx.window_size = int(window_size)
             ctx.num_sinks = int(num_sinks)
-            ctx.dilation = int(dilation)
+            ctx.dilation = max(int(dilation), 1)
             ctx.scale = scale
 
-            if HAS_TRITON and q.is_cuda:
+            block_dh = max(16, 1 << (D_h - 1).bit_length()) if D_h > 0 else 16
+            can_triton = (
+                HAS_TRITON
+                and q.is_cuda
+                and L_q > 0
+                and L_k > 0
+                and not (q.dtype == torch.float64 and block_dh >= 256)
+            )
+
+            if can_triton:
                 q_c = q.contiguous()
                 k_c = k.contiguous()
                 v_c = v.contiguous()
-                acc_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
-                tl_acc = tl.float64 if q.dtype == torch.float64 else tl.float32
                 is_fp64 = bool(q.dtype == torch.float64)
+                use_ieee = bool(q.dtype in (torch.float32, torch.float64))
+                acc_dtype = torch.float64 if is_fp64 else torch.float32
+                tl_acc = tl.float64 if is_fp64 else tl.float32
                 scale_t = _get_moa_op_const(scale, acc_dtype, q.device)
-                block_dh = triton.next_power_of_2(D_h)
+                bm, bn, stages, warps = _moa_attn_block_cfg(
+                    q.dtype, block_dh, L_q, backward=False
+                )
 
                 out = torch.empty_like(q_c, memory_format=torch.contiguous_format)
-                lse_m = torch.empty((B * H * L_q,), device=q.device, dtype=acc_dtype)
-                lse_l = torch.empty((B * H * L_q,), device=q.device, dtype=acc_dtype)
+                lse = torch.empty((B * H * L_q,), device=q.device, dtype=acc_dtype)
 
-                _moa_heterogeneous_attn_fwd_kernel[(B * H * L_q,)](
-                    q_c, k_c, v_c, scale_t, out, lse_m, lse_l,
-                    int(pos_offset),
-                    N_HEADS=H,
-                    L_Q=L_q,
-                    L_K=L_k,
+                _moa_heterogeneous_attn_fwd_kernel[(triton.cdiv(L_q, bm), B * H)](
+                    q_c, k_c, v_c, scale_t, out, lse,
+                    ctx.pos_offset,
+                    H,
+                    L_q,
+                    L_k,
+                    ctx.window_size,
+                    ctx.num_sinks,
                     D_HEAD=D_h,
-                    WINDOW_SIZE=int(window_size),
-                    NUM_SINKS=int(num_sinks),
-                    DILATION=int(dilation),
+                    DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
+                    BM=bm,
+                    BN=bn,
+                    IEEE=use_ieee,
                     ACC=tl_acc,
                     FP64=is_fp64,
+                    num_stages=stages,
+                    num_warps=warps,
                 )
-                ctx.save_for_backward(q_c, k_c, v_c, out, lse_m, lse_l)
+                ctx.save_for_backward(q_c, k_c, v_c, out, lse)
                 ctx.used_triton = True
                 return out
 
@@ -1479,13 +1809,10 @@ if HAS_TORCH:
             q_a = q.to(acc_dtype)
             k_a = k.to(acc_dtype)
             v_a = v.to(acc_dtype)
-            mask_full_np, _ = NumpyMoAOperatorKernels.build_mixture_of_attention_mask(
-                L_k, H, window_size, num_sinks, dilation
+            mask_slice = _build_moa_mask_torch(
+                L_q, L_k, H, ctx.pos_offset, ctx.window_size, ctx.num_sinks, ctx.dilation, device=q.device
             )
-            mask_slice = torch.from_numpy(
-                mask_full_np[:, pos_offset : pos_offset + L_q, :L_k]
-            ).to(device=q.device)
-            scores = (q_a.unsqueeze(-2) * k_a.unsqueeze(-3)).sum(dim=-1) * scale
+            scores = torch.matmul(q_a, k_a.transpose(-1, -2)) * scale
             scores_m = torch.where(
                 mask_slice.unsqueeze(0), scores, torch.full_like(scores, -1.0e30)
             )
@@ -1494,8 +1821,9 @@ if HAS_TORCH:
                 mask_slice.unsqueeze(0), torch.exp(scores_m - m_q), torch.zeros_like(scores_m)
             )
             l_q = w_qk.sum(dim=-1, keepdim=True)
-            probs = w_qk / l_q
-            out_a = (probs.unsqueeze(-1) * v_a.unsqueeze(-3)).sum(dim=-2)
+            safe_l = torch.where(l_q > 0.0, l_q, torch.ones_like(l_q))
+            probs = torch.where(l_q > 0.0, w_qk / safe_l, torch.zeros_like(w_qk))
+            out_a = torch.matmul(probs, v_a)
             out = out_a.to(q.dtype)
             ctx.save_for_backward(q_a, k_a, v_a, probs, out_a)
             return out
@@ -1503,61 +1831,76 @@ if HAS_TORCH:
         @staticmethod
         def backward(ctx, grad_out: torch.Tensor):
             if getattr(ctx, "used_triton", False) and grad_out.is_cuda:
-                q_c, k_c, v_c, out_c, lse_m, lse_l = ctx.saved_tensors
+                q_c, k_c, v_c, out_c, lse = ctx.saved_tensors
                 B, H, L_q, D_h = q_c.shape
                 L_k = k_c.shape[2]
-                acc_dtype = torch.float64 if q_c.dtype == torch.float64 else torch.float32
-                tl_acc = tl.float64 if q_c.dtype == torch.float64 else tl.float32
                 is_fp64 = bool(q_c.dtype == torch.float64)
+                use_ieee = bool(q_c.dtype in (torch.float32, torch.float64))
+                acc_dtype = torch.float64 if is_fp64 else torch.float32
+                tl_acc = tl.float64 if is_fp64 else tl.float32
                 scale_t = _get_moa_op_const(ctx.scale, acc_dtype, q_c.device)
-                block_dh = triton.next_power_of_2(D_h)
+                block_dh = max(16, triton.next_power_of_2(D_h))
+                bm, bn, stages, warps = _moa_attn_block_cfg(
+                    q_c.dtype, block_dh, L_q, backward=True
+                )
+                bm_kv, bn_kv = bn, bm
 
-                dout_c = grad_out.contiguous()
+                dout_c = grad_out.to(q_c.dtype).contiguous()
                 delta = torch.empty((B * H * L_q,), device=q_c.device, dtype=acc_dtype)
                 dq = torch.empty_like(q_c, memory_format=torch.contiguous_format)
                 dk = torch.empty_like(k_c, memory_format=torch.contiguous_format)
                 dv = torch.empty_like(v_c, memory_format=torch.contiguous_format)
 
-                _moa_heterogeneous_attn_bwd_dq_kernel[(B * H * L_q,)](
-                    dout_c, out_c, q_c, k_c, v_c, scale_t, lse_m, lse_l,
+                _moa_heterogeneous_attn_bwd_dq_kernel[(triton.cdiv(L_q, bm), B * H)](
+                    dout_c, out_c, q_c, k_c, v_c, scale_t, lse,
                     delta, dq,
                     ctx.pos_offset,
-                    N_HEADS=H,
-                    L_Q=L_q,
-                    L_K=L_k,
+                    H,
+                    L_q,
+                    L_k,
+                    ctx.window_size,
+                    ctx.num_sinks,
                     D_HEAD=D_h,
-                    WINDOW_SIZE=ctx.window_size,
-                    NUM_SINKS=ctx.num_sinks,
                     DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
+                    BM=bm,
+                    BN=bn,
+                    IEEE=use_ieee,
                     ACC=tl_acc,
                     FP64=is_fp64,
+                    num_stages=stages,
+                    num_warps=warps,
                 )
-                _moa_heterogeneous_attn_bwd_dkv_kernel[(B * H * L_k,)](
-                    dout_c, q_c, k_c, v_c, scale_t, lse_m, lse_l, delta,
+                _moa_heterogeneous_attn_bwd_dkv_kernel[(triton.cdiv(L_k, bn_kv), B * H)](
+                    dout_c, q_c, k_c, v_c, scale_t, lse, delta,
                     dk, dv,
                     ctx.pos_offset,
-                    N_HEADS=H,
-                    L_Q=L_q,
-                    L_K=L_k,
+                    H,
+                    L_q,
+                    L_k,
+                    ctx.window_size,
+                    ctx.num_sinks,
                     D_HEAD=D_h,
-                    WINDOW_SIZE=ctx.window_size,
-                    NUM_SINKS=ctx.num_sinks,
                     DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
+                    BM=bm_kv,
+                    BN=bn_kv,
+                    IEEE=use_ieee,
                     ACC=tl_acc,
                     FP64=is_fp64,
+                    num_stages=stages,
+                    num_warps=warps,
                 )
                 return dq, dk, dv, None, None, None, None
 
             q_a, k_a, v_a, probs, out_a = ctx.saved_tensors
             dout_a = grad_out.to(q_a.dtype)
-            dp = (dout_a.unsqueeze(-2) * v_a.unsqueeze(-3)).sum(dim=-1)
+            dp = torch.matmul(dout_a, v_a.transpose(-1, -2))
             delta = (dout_a * out_a).sum(dim=-1, keepdim=True)
             ds = probs * (dp - delta) * ctx.scale
-            dq = (ds.unsqueeze(-1) * k_a.unsqueeze(-3)).sum(dim=-2).to(grad_out.dtype)
-            dk = (ds.unsqueeze(-1) * q_a.unsqueeze(-2)).sum(dim=-3).to(grad_out.dtype)
-            dv = (probs.unsqueeze(-1) * dout_a.unsqueeze(-2)).sum(dim=-3).to(grad_out.dtype)
+            dq = torch.matmul(ds, k_a).to(grad_out.dtype)
+            dk = torch.matmul(ds.transpose(-1, -2), q_a).to(grad_out.dtype)
+            dv = torch.matmul(probs.transpose(-1, -2), dout_a).to(grad_out.dtype)
             return dq, dk, dv, None, None, None, None
 
 
@@ -1594,8 +1937,7 @@ if HAS_TORCH:
             return_state: bool = False,
         ):
             B, L, D = x.shape
-            qkv_flat = (x.unsqueeze(-2) * self.qkv_proj.weight).sum(dim=-1)
-            qkv = qkv_flat.view(B, L, 3, self.n_heads, self.d_head)
+            qkv = self.qkv_proj(x).view(B, L, 3, self.n_heads, self.d_head)
             q, k_new, v_new = [t.transpose(1, 2).contiguous() for t in qkv.unbind(dim=2)]
 
             if kv_cache is not None and kv_cache.get("k") is not None:
@@ -1607,23 +1949,23 @@ if HAS_TORCH:
                 k, v = k_new, v_new
 
             L_total = k.shape[2]
-            _, stats = NumpyMoAOperatorKernels.build_mixture_of_attention_mask(
+            density = _compute_moa_density_fast(
                 L_total, self.n_heads, self.window_size, self.num_sinks, self.dilation
             )
             out = _FusedMixtureOfAttentionFunction.apply(
                 q, k, v, offset, self.window_size, self.num_sinks, self.dilation
             )
 
-            gate_logits = (x.unsqueeze(-2) * self.head_gate.weight).sum(dim=-1) + self.head_gate.bias
+            gate_logits = self.head_gate(x)
             gate = torch.sigmoid(gate_logits).transpose(1, 2).unsqueeze(-1)
             out = (out * gate).transpose(1, 2).contiguous().view(B, L, D)
-            out_proj = self.out_dropout((out.unsqueeze(-2) * self.out_proj.weight).sum(dim=-1))
+            out_proj = self.out_dropout(self.out_proj(out))
 
             if return_state or kv_cache is not None:
                 new_cache = {"k": k, "v": v, "offset": L_total, "batch_size": B}
                 if return_state:
-                    return out_proj, new_cache, stats["overall_moa_density"]
-            return out_proj, stats["overall_moa_density"]
+                    return out_proj, new_cache, density
+            return out_proj, density
 
         def forward_step(
             self,

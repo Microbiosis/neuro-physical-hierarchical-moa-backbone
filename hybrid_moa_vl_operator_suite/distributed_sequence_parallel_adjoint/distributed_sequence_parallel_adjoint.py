@@ -49,24 +49,33 @@ import numpy as np
 # ==============================================================================
 try:
     import torch
+    import torch.nn as nn
     import torch.distributed as dist
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
     torch = None  # type: ignore
+    nn = None     # type: ignore
     dist = None   # type: ignore
 
 try:
     import triton
     import triton.language as tl
+    import triton.language.extra.libdevice as tld
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
 
     class _TritonDummy:
         @staticmethod
-        def jit(fn: Callable) -> Callable:
-            return fn
+        def jit(fn: Optional[Callable] = None, **kwargs) -> Callable:
+            if fn is not None:
+                return fn
+
+            def _decorator(f: Callable) -> Callable:
+                return f
+
+            return _decorator
 
         @staticmethod
         def cdiv(x: int, y: int) -> int:
@@ -80,9 +89,12 @@ except ImportError:
 
     class _TritonLangDummy:
         constexpr = int
+        float32 = float
+        float64 = float
 
     triton = _TritonDummy()  # type: ignore
     tl = _TritonLangDummy()  # type: ignore
+    tld = None  # type: ignore
 
 
 # ==============================================================================
@@ -91,11 +103,13 @@ except ImportError:
 EPS_ZPE: float = 1e-4
 
 
-
 __all__ = [
     "LocalPhysicalBoundaryState",
     "LocalAdjointCoState",
     "DistributedSequenceParallelEngine",
+    "RingSequenceParallelChunkAutogradFn",
+    "DistributedRingP2PChunkAutogradFn",
+    "DistributedSequenceParallelModule",
 ]
 
 def softplus_pos_np(x: np.ndarray, eps: float = EPS_ZPE) -> np.ndarray:
@@ -126,7 +140,534 @@ def d_sigmoid_np(x: np.ndarray) -> np.ndarray:
 
 
 # ==============================================================================
-# 1. Störmer-Verlet Physical Force Primitives
+# 1. Persistent-SRAM Ring Chunk @triton.jit GPU Kernels (Verlet + Delta-Oja)
+#    Multi-precision (fp64/fp32/bf16/fp16), dynamic chunk lengths (do_not_specialize),
+#    boundary state injection/extraction, zero tl.atomic_add (100% deterministic).
+# ==============================================================================
+@triton.jit
+def _dsp_exp(x, FP64: tl.constexpr):
+    if FP64:
+        return tld.exp(x)
+    return tl.exp(x)
+
+
+@triton.jit
+def _dsp_log(x, FP64: tl.constexpr):
+    if FP64:
+        return tld.log(x)
+    return tl.log(x)
+
+
+@triton.jit
+def _dsp_sigmoid(x, FP64: tl.constexpr):
+    pos = x >= 0.0
+    z_pos = _dsp_exp(-tl.where(pos, x, 0.0), FP64)
+    z_neg = _dsp_exp(tl.where(pos, 0.0, x), FP64)
+    return tl.where(pos, 1.0 / (1.0 + z_pos), z_neg / (1.0 + z_neg))
+
+
+@triton.jit
+def _dsp_softplus_pos(x, eps, FP64: tl.constexpr):
+    return _dsp_log(1.0 + _dsp_exp(-tl.abs(x), FP64), FP64) + tl.maximum(x, 0.0) + eps
+
+
+@triton.jit(
+    do_not_specialize=[
+        "L_CHUNK", "Dh",
+        "stride_xb", "stride_xl", "stride_xd",
+        "stride_sb", "stride_sl", "stride_sd",
+        "stride_bb", "stride_bd",
+    ]
+)
+def ring_verlet_chunk_fwd_kernel(
+    U_ptr,
+    V_ptr,
+    Q_init_ptr,
+    P_init_ptr,
+    Omega_raw_ptr,
+    Gamma_raw_ptr,
+    Dt_raw_ptr,
+    Lambda_raw_ptr,
+    Kappa_raw_ptr,
+    Q_traj_ptr,
+    P_half_ptr,
+    P_traj_ptr,
+    YQ_ptr,
+    YP_ptr,
+    Q_term_ptr,
+    P_term_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xd,
+    stride_sb,
+    stride_sl,
+    stride_sd,
+    stride_bb,
+    stride_bd,
+    L_CHUNK,
+    Dh,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DH: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Ring Sequence-Parallel Störmer-Verlet Chunk Forward Kernel with Boundary Injection."""
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_DH + tl.arange(0, BLOCK_DH)
+    mask_d = offs_d < Dh
+
+    omega_eff = _dsp_softplus_pos(tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    gamma_eff = _dsp_sigmoid(tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    dt_eff = _dsp_sigmoid(tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), FP64)
+    lam_eff = _dsp_softplus_pos(tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    kappa_eff = _dsp_softplus_pos(tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC), EPS_VAL, FP64)
+    omega_sq = omega_eff * omega_eff
+    damp_half = 1.0 - 0.5 * gamma_eff
+
+    b_off = pid_b * stride_bb + offs_d * stride_bd
+    q_reg = tl.load(Q_init_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+    p_reg = tl.load(P_init_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+
+    x_b_base = pid_b * stride_xb + offs_d * stride_xd
+    s_b_base = pid_b * stride_sb + offs_d * stride_sd
+
+    for t in range(0, L_CHUNK):
+        x_off = x_b_base + t * stride_xl
+        s_off = s_b_base + t * stride_sl
+        u_t = tl.load(U_ptr + x_off, mask=mask_d, other=0.0).to(ACC)
+        v_t = tl.load(V_ptr + x_off, mask=mask_d, other=0.0).to(ACC)
+
+        q_prev_sq = q_reg * q_reg
+        s_prev = 1.0 / (1.0 + kappa_eff * q_prev_sq)
+        f_prev = -omega_sq * q_reg - lam_eff * q_reg * q_prev_sq * (s_prev * s_prev) * (1.0 + 0.5 * kappa_eff * q_prev_sq)
+        p_half = damp_half * p_reg + 0.5 * dt_eff * f_prev + 0.5 * v_t
+
+        q_next = q_reg + dt_eff * p_half + u_t
+
+        q_next_sq = q_next * q_next
+        s_next = 1.0 / (1.0 + kappa_eff * q_next_sq)
+        f_next = -omega_sq * q_next - lam_eff * q_next * q_next_sq * (s_next * s_next) * (1.0 + 0.5 * kappa_eff * q_next_sq)
+        p_next = damp_half * p_half + 0.5 * dt_eff * f_next + 0.5 * v_t
+
+        e_ham = 0.5 * (p_next * p_next + omega_sq * q_next_sq) + 0.25 * lam_eff * (q_next_sq * q_next_sq) * s_next
+        env = 1.0 / tl.sqrt(1.0 + kappa_eff * e_ham)
+
+        tl.store(Q_traj_ptr + s_off, q_next.to(Q_traj_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(P_half_ptr + s_off, p_half.to(P_half_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(P_traj_ptr + s_off, p_next.to(P_traj_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(YQ_ptr + x_off, (env * p_next).to(YQ_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(YP_ptr + x_off, (-env * omega_eff * q_next).to(YP_ptr.dtype.element_ty), mask=mask_d)
+
+        q_reg = q_next
+        p_reg = p_next
+
+    tl.store(Q_term_ptr + b_off, q_reg.to(Q_term_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(P_term_ptr + b_off, p_reg.to(P_term_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "L_CHUNK", "Dh",
+        "stride_xb", "stride_xl", "stride_xd",
+        "stride_sb", "stride_sl", "stride_sd",
+        "stride_bb", "stride_bd",
+    ]
+)
+def ring_verlet_chunk_bwd_kernel(
+    Q_traj_ptr,
+    P_half_ptr,
+    P_traj_ptr,
+    Q_init_ptr,
+    P_init_ptr,
+    DYQ_ptr,
+    DYP_ptr,
+    LamQ_in_ptr,
+    LamP_in_ptr,
+    Omega_raw_ptr,
+    Gamma_raw_ptr,
+    Dt_raw_ptr,
+    Lambda_raw_ptr,
+    Kappa_raw_ptr,
+    DU_ptr,
+    DV_ptr,
+    LamQ_out_ptr,
+    LamP_out_ptr,
+    DOmega_part_ptr,
+    DGamma_part_ptr,
+    DDt_part_ptr,
+    DLambda_part_ptr,
+    DKappa_part_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xd,
+    stride_sb,
+    stride_sl,
+    stride_sd,
+    stride_bb,
+    stride_bd,
+    L_CHUNK,
+    Dh,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DH: tl.constexpr = 64,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """Zero-Atomic Ring Störmer-Verlet Chunk Reverse Adjoint Kernel with Boundary Co-State Handoff."""
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_DH + tl.arange(0, BLOCK_DH)
+    mask_d = offs_d < Dh
+
+    omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    gamma_raw = tl.load(Gamma_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    dt_raw = tl.load(Dt_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    lam_raw = tl.load(Lambda_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+    kappa_raw = tl.load(Kappa_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
+
+    sig_omega = _dsp_sigmoid(omega_raw, FP64)
+    gamma_eff = _dsp_sigmoid(gamma_raw, FP64)
+    d_gamma = gamma_eff * (1.0 - gamma_eff)
+    dt_eff = _dsp_sigmoid(dt_raw, FP64)
+    d_dt = dt_eff * (1.0 - dt_eff)
+    sig_lam = _dsp_sigmoid(lam_raw, FP64)
+    sig_kappa = _dsp_sigmoid(kappa_raw, FP64)
+
+    omega_eff = _dsp_softplus_pos(omega_raw, EPS_VAL, FP64)
+    lam_eff = _dsp_softplus_pos(lam_raw, EPS_VAL, FP64)
+    kappa_eff = _dsp_softplus_pos(kappa_raw, EPS_VAL, FP64)
+    omega_sq = omega_eff * omega_eff
+    damp_half = 1.0 - 0.5 * gamma_eff
+
+    b_off = pid_b * stride_bb + offs_d * stride_bd
+    lam_q_next = tl.load(LamQ_in_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+    lam_p_next = tl.load(LamP_in_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+    q_init = tl.load(Q_init_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+    p_init = tl.load(P_init_ptr + b_off, mask=mask_d, other=0.0).to(ACC)
+
+    acc_d_omega = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_gamma = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_dt = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_lam = tl.zeros([BLOCK_DH], dtype=ACC)
+    acc_d_kappa = tl.zeros([BLOCK_DH], dtype=ACC)
+
+    x_b_base = pid_b * stride_xb + offs_d * stride_xd
+    s_b_base = pid_b * stride_sb + offs_d * stride_sd
+
+    last_s_off = s_b_base + (L_CHUNK - 1) * stride_sl
+    has_last = mask_d & (L_CHUNK > 0)
+    q_t = tl.load(Q_traj_ptr + last_s_off, mask=has_last, other=0.0).to(ACC)
+    p_t = tl.load(P_traj_ptr + last_s_off, mask=has_last, other=0.0).to(ACC)
+
+    for step_rev in range(0, L_CHUNK):
+        t = L_CHUNK - 1 - step_rev
+        x_off = x_b_base + t * stride_xl
+        s_off = s_b_base + t * stride_sl
+        p_half = tl.load(P_half_ptr + s_off, mask=mask_d, other=0.0).to(ACC)
+        dyq_t = tl.load(DYQ_ptr + x_off, mask=mask_d, other=0.0).to(ACC)
+        dyp_t = tl.load(DYP_ptr + x_off, mask=mask_d, other=0.0).to(ACC)
+
+        has_prev = t > 0
+        prev_s_off = s_b_base + tl.maximum(t - 1, 0) * stride_sl
+        q_prev_loaded = tl.load(Q_traj_ptr + prev_s_off, mask=mask_d & has_prev, other=0.0).to(ACC)
+        p_prev_loaded = tl.load(P_traj_ptr + prev_s_off, mask=mask_d & has_prev, other=0.0).to(ACC)
+        q_prev = tl.where(has_prev, q_prev_loaded, q_init)
+        p_prev = tl.where(has_prev, p_prev_loaded, p_init)
+
+        q_t_sq = q_t * q_t
+        s_t = 1.0 / (1.0 + kappa_eff * q_t_sq)
+        f_t = -omega_sq * q_t - lam_eff * q_t * q_t_sq * (s_t * s_t) * (1.0 + 0.5 * kappa_eff * q_t_sq)
+        df_dq_t = -omega_sq - lam_eff * q_t_sq * (s_t * s_t * s_t) * (
+            3.0 + 1.5 * kappa_eff * q_t_sq + 0.5 * kappa_eff * kappa_eff * q_t_sq * q_t_sq
+        )
+
+        e_ham = 0.5 * (p_t * p_t + omega_sq * q_t_sq) + 0.25 * lam_eff * (q_t_sq * q_t_sq) * s_t
+        inv_denom = 1.0 / (1.0 + kappa_eff * e_ham)
+        env = tl.sqrt(inv_denom)
+        env_cubed = env * inv_denom
+
+        g_env = dyq_t * p_t - dyp_t * omega_eff * q_t
+        g_eham = -0.5 * kappa_eff * env_cubed * g_env
+
+        acc_d_kappa += -0.5 * e_ham * env_cubed * g_env + g_eham * (-0.25 * lam_eff * (q_t_sq * q_t_sq * q_t_sq) * (s_t * s_t))
+        acc_d_lam += g_eham * (0.25 * (q_t_sq * q_t_sq) * s_t)
+        acc_d_omega += -env * q_t * dyp_t + g_eham * omega_eff * q_t_sq
+
+        g_qt_readout = -env * omega_eff * dyp_t + g_eham * (-f_t)
+        g_pt_readout = env * dyq_t + g_eham * p_t
+
+        mu_pt = g_pt_readout + lam_p_next
+        g_ft = 0.5 * dt_eff * mu_pt
+        acc_d_dt += 0.5 * f_t * mu_pt
+        acc_d_gamma += -0.5 * p_half * mu_pt
+        acc_d_omega += g_ft * (-2.0 * omega_eff * q_t)
+        acc_d_lam += g_ft * (-q_t * q_t_sq * (s_t * s_t) * (1.0 + 0.5 * kappa_eff * q_t_sq))
+        acc_d_kappa += g_ft * (0.5 * lam_eff * q_t * (q_t_sq * q_t_sq) * (s_t * s_t * s_t) * (3.0 + kappa_eff * q_t_sq))
+
+        mu_qt = g_qt_readout + lam_q_next + g_ft * df_dq_t
+        acc_d_dt += p_half * mu_qt
+        mu_p_half = damp_half * mu_pt + dt_eff * mu_qt
+
+        q_prev_sq = q_prev * q_prev
+        s_prev = 1.0 / (1.0 + kappa_eff * q_prev_sq)
+        f_prev = -omega_sq * q_prev - lam_eff * q_prev * q_prev_sq * (s_prev * s_prev) * (1.0 + 0.5 * kappa_eff * q_prev_sq)
+        df_dq_prev = -omega_sq - lam_eff * q_prev_sq * (s_prev * s_prev * s_prev) * (
+            3.0 + 1.5 * kappa_eff * q_prev_sq + 0.5 * kappa_eff * kappa_eff * q_prev_sq * q_prev_sq
+        )
+
+        g_fprev = 0.5 * dt_eff * mu_p_half
+        acc_d_dt += 0.5 * f_prev * mu_p_half
+        acc_d_gamma += -0.5 * p_prev * mu_p_half
+        acc_d_omega += g_fprev * (-2.0 * omega_eff * q_prev)
+        acc_d_lam += g_fprev * (-q_prev * q_prev_sq * (s_prev * s_prev) * (1.0 + 0.5 * kappa_eff * q_prev_sq))
+        acc_d_kappa += g_fprev * (0.5 * lam_eff * q_prev * (q_prev_sq * q_prev_sq) * (s_prev * s_prev * s_prev) * (3.0 + kappa_eff * q_prev_sq))
+
+        tl.store(DU_ptr + x_off, mu_qt.to(DU_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(DV_ptr + x_off, (0.5 * (mu_pt + mu_p_half)).to(DV_ptr.dtype.element_ty), mask=mask_d)
+
+        lam_q_next = mu_qt + g_fprev * df_dq_prev
+        lam_p_next = damp_half * mu_p_half
+        q_t = q_prev
+        p_t = p_prev
+
+    tl.store(LamQ_out_ptr + b_off, lam_q_next.to(LamQ_out_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(LamP_out_ptr + b_off, lam_p_next.to(LamP_out_ptr.dtype.element_ty), mask=mask_d)
+
+    part_off = pid_b * Dh + offs_d
+    tl.store(DOmega_part_ptr + part_off, (sig_omega * acc_d_omega).to(DOmega_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DGamma_part_ptr + part_off, (d_gamma * acc_d_gamma).to(DGamma_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DDt_part_ptr + part_off, (d_dt * acc_d_dt).to(DDt_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DLambda_part_ptr + part_off, (sig_lam * acc_d_lam).to(DLambda_part_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DKappa_part_ptr + part_off, (sig_kappa * acc_d_kappa).to(DKappa_part_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "L_CHUNK", "G", "Dg",
+        "stride_xb", "stride_xl", "stride_xg", "stride_xd",
+        "stride_wb", "stride_wg", "stride_wi", "stride_wj",
+        "stride_hb", "stride_hl", "stride_hg", "stride_hi", "stride_hj",
+    ]
+)
+def ring_delta_oja_chunk_fwd_kernel(
+    XG_ptr,
+    W_init_ptr,
+    Eta_raw_ptr,
+    Decay_raw_ptr,
+    Beta_raw_ptr,
+    W_hist_ptr,
+    W_term_ptr,
+    Y_oja_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xg,
+    stride_xd,
+    stride_wb,
+    stride_wg,
+    stride_wi,
+    stride_wj,
+    stride_hb,
+    stride_hl,
+    stride_hg,
+    stride_hi,
+    stride_hj,
+    L_CHUNK,
+    G,
+    Dg,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DG: tl.constexpr = 16,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """
+    Persistent-SRAM Ring Delta-Oja Fast-Weight Chunk Forward Kernel.
+    Pins W_reg [BLOCK_DG, BLOCK_DG] in SRAM registers across L_CHUNK steps.
+    Grid: (B * G,)
+    """
+    pid_bg = tl.program_id(0)
+    b_idx = pid_bg // G
+    g_idx = pid_bg % G
+
+    offs_i = tl.arange(0, BLOCK_DG)
+    offs_j = tl.arange(0, BLOCK_DG)
+    mask_i = offs_i < Dg
+    mask_j = offs_j < Dg
+    mask_2d = mask_i[:, None] & mask_j[None, :]
+
+    eta_eff = _dsp_sigmoid(tl.load(Eta_raw_ptr + g_idx).to(ACC), FP64)
+    decay_eff = _dsp_sigmoid(tl.load(Decay_raw_ptr + g_idx).to(ACC), FP64)
+    beta_eff = _dsp_softplus_pos(tl.load(Beta_raw_ptr + g_idx).to(ACC), EPS_VAL, FP64)
+
+    w_base = b_idx * stride_wb + g_idx * stride_wg + offs_i[:, None] * stride_wi + offs_j[None, :] * stride_wj
+    W_reg = tl.load(W_init_ptr + w_base, mask=mask_2d, other=0.0).to(ACC)
+
+    x_bg_base = b_idx * stride_xb + g_idx * stride_xg
+    h_bg_base = b_idx * stride_hb + g_idx * stride_hg + offs_i[:, None] * stride_hi + offs_j[None, :] * stride_hj
+
+    idx_v = (offs_i + Dg - 1) % Dg
+    idx_q = (offs_i + 1) % Dg
+
+    for t in range(0, L_CHUNK):
+        tl.store(W_hist_ptr + h_bg_base + t * stride_hl, W_reg.to(W_hist_ptr.dtype.element_ty), mask=mask_2d)
+
+        x_t_base = x_bg_base + t * stride_xl
+        k_t = tl.load(XG_ptr + x_t_base + offs_i * stride_xd, mask=mask_i, other=0.0).to(ACC)
+        v_t = tl.load(XG_ptr + x_t_base + idx_v * stride_xd, mask=mask_i, other=0.0).to(ACC)
+        q_t = tl.load(XG_ptr + x_t_base + idx_q * stride_xd, mask=mask_i, other=0.0).to(ACC)
+
+        k_norm_sq = tl.sum(k_t * k_t, axis=0)
+        s_oja = 1.0 / (1.0 + k_norm_sq)
+
+        wk_t = tl.sum(W_reg * k_t[None, :], axis=1)
+        delta_v = tl.where(mask_i, v_t - wk_t, 0.0)
+        W_reg = decay_eff * W_reg + (eta_eff * s_oja) * (delta_v[:, None] * k_t[None, :])
+        wq_t = tl.sum(W_reg * q_t[None, :], axis=1)
+
+        tl.store(Y_oja_ptr + x_t_base + offs_i * stride_xd, (beta_eff * wq_t).to(Y_oja_ptr.dtype.element_ty), mask=mask_i)
+
+    tl.store(W_term_ptr + w_base, W_reg.to(W_term_ptr.dtype.element_ty), mask=mask_2d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "L_CHUNK", "G", "Dg",
+        "stride_xb", "stride_xl", "stride_xg", "stride_xd",
+        "stride_wb", "stride_wg", "stride_wi", "stride_wj",
+        "stride_hb", "stride_hl", "stride_hg", "stride_hi", "stride_hj",
+    ]
+)
+def ring_delta_oja_chunk_bwd_kernel(
+    XG_ptr,
+    W_hist_ptr,
+    W_term_ptr,
+    DY_g_ptr,
+    LamW_in_ptr,
+    Eta_raw_ptr,
+    Decay_raw_ptr,
+    Beta_raw_ptr,
+    DK_ptr,
+    DV_ptr,
+    DQ_ptr,
+    LamW_out_ptr,
+    DEta_part_ptr,
+    DDecay_part_ptr,
+    DBeta_part_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xg,
+    stride_xd,
+    stride_wb,
+    stride_wg,
+    stride_wi,
+    stride_wj,
+    stride_hb,
+    stride_hl,
+    stride_hg,
+    stride_hi,
+    stride_hj,
+    L_CHUNK,
+    G,
+    Dg,
+    EPS_VAL: tl.constexpr = 1e-4,
+    BLOCK_DG: tl.constexpr = 16,
+    ACC: tl.constexpr = tl.float32,
+    FP64: tl.constexpr = False,
+):
+    """
+    Zero-Atomic Persistent-SRAM Ring Delta-Oja Fast-Weight Chunk Backward Kernel.
+    Pins dW_next and W_t in registers across t = L_CHUNK - 1 .. 0, writing
+    deterministic [B, G] parameter partials (zero tl.atomic_add).
+    Grid: (B * G,)
+    """
+    pid_bg = tl.program_id(0)
+    b_idx = pid_bg // G
+    g_idx = pid_bg % G
+
+    offs_i = tl.arange(0, BLOCK_DG)
+    offs_j = tl.arange(0, BLOCK_DG)
+    mask_i = offs_i < Dg
+    mask_j = offs_j < Dg
+    mask_2d = mask_i[:, None] & mask_j[None, :]
+
+    eta_raw = tl.load(Eta_raw_ptr + g_idx).to(ACC)
+    decay_raw = tl.load(Decay_raw_ptr + g_idx).to(ACC)
+    beta_raw = tl.load(Beta_raw_ptr + g_idx).to(ACC)
+
+    eta_eff = _dsp_sigmoid(eta_raw, FP64)
+    d_eta_sig = eta_eff * (1.0 - eta_eff)
+    decay_eff = _dsp_sigmoid(decay_raw, FP64)
+    d_dec_sig = decay_eff * (1.0 - decay_eff)
+    sig_beta = _dsp_sigmoid(beta_raw, FP64)
+    beta_eff = _dsp_softplus_pos(beta_raw, EPS_VAL, FP64)
+
+    w_base = b_idx * stride_wb + g_idx * stride_wg + offs_i[:, None] * stride_wi + offs_j[None, :] * stride_wj
+    dW_next = tl.load(LamW_in_ptr + w_base, mask=mask_2d, other=0.0).to(ACC)
+    W_t = tl.load(W_term_ptr + w_base, mask=mask_2d, other=0.0).to(ACC)
+
+    x_bg_base = b_idx * stride_xb + g_idx * stride_xg
+    h_bg_base = b_idx * stride_hb + g_idx * stride_hg + offs_i[:, None] * stride_hi + offs_j[None, :] * stride_hj
+
+    idx_v = (offs_i + Dg - 1) % Dg
+    idx_q = (offs_i + 1) % Dg
+
+    acc_d_eta = tl.zeros((), dtype=ACC)
+    acc_d_dec = tl.zeros((), dtype=ACC)
+    acc_d_bet = tl.zeros((), dtype=ACC)
+
+    for step_rev in range(0, L_CHUNK):
+        t = L_CHUNK - 1 - step_rev
+        W_prev = tl.load(W_hist_ptr + h_bg_base + t * stride_hl, mask=mask_2d, other=0.0).to(ACC)
+
+        x_t_base = x_bg_base + t * stride_xl
+        k_t = tl.load(XG_ptr + x_t_base + offs_i * stride_xd, mask=mask_i, other=0.0).to(ACC)
+        v_t = tl.load(XG_ptr + x_t_base + idx_v * stride_xd, mask=mask_i, other=0.0).to(ACC)
+        q_t = tl.load(XG_ptr + x_t_base + idx_q * stride_xd, mask=mask_i, other=0.0).to(ACC)
+        dy_t = tl.load(DY_g_ptr + x_t_base + offs_i * stride_xd, mask=mask_i, other=0.0).to(ACC)
+
+        k_norm_sq = tl.sum(k_t * k_t, axis=0)
+        s_oja = 1.0 / (1.0 + k_norm_sq)
+        wk_t = tl.sum(W_prev * k_t[None, :], axis=1)
+        delta_v = tl.where(mask_i, v_t - wk_t, 0.0)
+
+        wq_t = tl.sum(W_t * q_t[None, :], axis=1)
+        acc_d_bet += tl.sum(tl.where(mask_i, dy_t * wq_t, 0.0), axis=0)
+
+        g_wq = tl.where(mask_i, dy_t * beta_eff, 0.0)
+        dq_t = tl.sum(W_t * g_wq[:, None], axis=0)
+        dW_t = dW_next + g_wq[:, None] * q_t[None, :]
+
+        outer = delta_v[:, None] * k_t[None, :]
+        acc_d_dec += tl.sum(tl.where(mask_2d, dW_t * W_prev, 0.0))
+        dW_outer_sum = tl.sum(tl.where(mask_2d, dW_t * outer, 0.0))
+        acc_d_eta += s_oja * dW_outer_sum
+
+        g_soja = dW_outer_sum * eta_eff
+        g_k_norm_sq = -g_soja * (s_oja * s_oja)
+
+        g_outer = dW_t * (eta_eff * s_oja)
+        g_delta_v = tl.sum(g_outer * k_t[None, :], axis=1)
+        dk_from_outer = tl.sum(g_outer * delta_v[:, None], axis=0)
+
+        dv_t = tl.where(mask_i, g_delta_v, 0.0)
+        g_wk = -dv_t
+        dk_from_wk = tl.sum(W_prev * g_wk[:, None], axis=0)
+        dk_t = dk_from_outer + dk_from_wk + 2.0 * k_t * g_k_norm_sq
+
+        tl.store(DK_ptr + x_t_base + offs_i * stride_xd, dk_t.to(DK_ptr.dtype.element_ty), mask=mask_i)
+        tl.store(DV_ptr + x_t_base + offs_i * stride_xd, dv_t.to(DV_ptr.dtype.element_ty), mask=mask_i)
+        tl.store(DQ_ptr + x_t_base + offs_i * stride_xd, dq_t.to(DQ_ptr.dtype.element_ty), mask=mask_i)
+
+        dW_next = decay_eff * dW_t + g_wk[:, None] * k_t[None, :]
+        W_t = W_prev
+
+    tl.store(LamW_out_ptr + w_base, dW_next.to(LamW_out_ptr.dtype.element_ty), mask=mask_2d)
+    tl.store(DEta_part_ptr + pid_bg, (acc_d_eta * d_eta_sig).to(DEta_part_ptr.dtype.element_ty))
+    tl.store(DDecay_part_ptr + pid_bg, (acc_d_dec * d_dec_sig).to(DDecay_part_ptr.dtype.element_ty))
+    tl.store(DBeta_part_ptr + pid_bg, (acc_d_bet * sig_beta).to(DBeta_part_ptr.dtype.element_ty))
+
+
+# ==============================================================================
+# 1B. Störmer-Verlet Physical Force Primitives (NumPy Reference)
 # ==============================================================================
 def _anharmonic_force_and_derivs(
     q: np.ndarray,
@@ -516,6 +1057,661 @@ def integrate_local_chunk_backward_numpy(
 
 
 # ==============================================================================
+# 2B. PyTorch / Triton / torch.distributed Ring Sequence Parallel Autograd & Module
+# ==============================================================================
+if HAS_TORCH:
+
+    def _dsp_acc_cfg(dtype: "torch.dtype"):
+        is_fp64 = bool(dtype == torch.float64)
+        acc_dtype = torch.float64 if is_fp64 else torch.float32
+        tl_acc = tl.float64 if is_fp64 else tl.float32
+        return is_fp64, acc_dtype, tl_acc
+
+    def _delta_oja_chunk_fwd_torch(
+        xg: torch.Tensor,
+        w_init: torch.Tensor,
+        eta_raw: torch.Tensor,
+        decay_raw: torch.Tensor,
+        beta_raw: torch.Tensor,
+        acc_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fallback GPU/CPU batched PyTorch Delta-Oja chunk integrator (for Dg > 32 or non-Triton)."""
+        B, L_c, G, Dg = xg.shape
+        x_a = xg.to(acc_dtype)
+        eta = torch.sigmoid(eta_raw.to(acc_dtype)).view(1, G, 1, 1)
+        dec = torch.sigmoid(decay_raw.to(acc_dtype)).view(1, G, 1, 1)
+        bet = (torch.nn.functional.softplus(beta_raw.to(acc_dtype)) + EPS_ZPE).view(1, G, 1)
+        w_cur = w_init.to(acc_dtype)
+        w_hist = torch.empty((B, L_c, G, Dg, Dg), device=xg.device, dtype=acc_dtype)
+        y_oja = torch.empty((B, L_c, G, Dg), device=xg.device, dtype=acc_dtype)
+        for t in range(L_c):
+            w_hist[:, t] = w_cur
+            k_t = x_a[:, t]
+            v_t = torch.roll(k_t, shifts=1, dims=-1)
+            q_t = torch.roll(k_t, shifts=-1, dims=-1)
+            s_oja = 1.0 / (1.0 + (k_t * k_t).sum(dim=-1, keepdim=True))
+            wk_t = torch.matmul(w_cur, k_t.unsqueeze(-1)).squeeze(-1)
+            delta_v = v_t - wk_t
+            w_cur = dec * w_cur + (eta * s_oja.unsqueeze(-1)) * (delta_v.unsqueeze(-1) * k_t.unsqueeze(-2))
+            wq_t = torch.matmul(w_cur, q_t.unsqueeze(-1)).squeeze(-1)
+            y_oja[:, t] = bet * wq_t
+        return y_oja.to(xg.dtype), w_cur, w_hist
+
+    def _delta_oja_chunk_bwd_torch(
+        xg: torch.Tensor,
+        w_hist: torch.Tensor,
+        w_term: torch.Tensor,
+        dy_g: torch.Tensor,
+        lam_w_in: torch.Tensor,
+        eta_raw: torch.Tensor,
+        decay_raw: torch.Tensor,
+        beta_raw: torch.Tensor,
+        acc_dtype: torch.dtype,
+    ):
+        B, L_c, G, Dg = xg.shape
+        x_a = xg.to(acc_dtype)
+        dy_a = dy_g.to(acc_dtype)
+        eta_r = eta_raw.to(acc_dtype)
+        dec_r = decay_raw.to(acc_dtype)
+        bet_r = beta_raw.to(acc_dtype)
+        eta = torch.sigmoid(eta_r)
+        dec = torch.sigmoid(dec_r)
+        bet = torch.nn.functional.softplus(bet_r) + EPS_ZPE
+
+        d_eta = torch.zeros(G, device=xg.device, dtype=acc_dtype)
+        d_dec = torch.zeros(G, device=xg.device, dtype=acc_dtype)
+        d_bet = torch.zeros(G, device=xg.device, dtype=acc_dtype)
+        dx_g = torch.empty((B, L_c, G, Dg), device=xg.device, dtype=acc_dtype)
+
+        dW_next = lam_w_in.to(acc_dtype)
+        W_t = w_term.to(acc_dtype)
+        for t in range(L_c - 1, -1, -1):
+            W_prev = w_hist[:, t]
+            k_t = x_a[:, t]
+            v_t = torch.roll(k_t, shifts=1, dims=-1)
+            q_t = torch.roll(k_t, shifts=-1, dims=-1)
+            dy_t = dy_a[:, t]
+            s_oja = 1.0 / (1.0 + (k_t * k_t).sum(dim=-1))
+            wk_t = torch.matmul(W_prev, k_t.unsqueeze(-1)).squeeze(-1)
+            delta_v = v_t - wk_t
+
+            wq_t = torch.matmul(W_t, q_t.unsqueeze(-1)).squeeze(-1)
+            d_bet = d_bet + (dy_t * wq_t).sum(dim=(0, 2))
+            g_wq = dy_t * bet.view(1, G, 1)
+            dq_t = torch.matmul(W_t.transpose(-1, -2), g_wq.unsqueeze(-1)).squeeze(-1)
+            dW_t = dW_next + g_wq.unsqueeze(-1) * q_t.unsqueeze(-2)
+
+            outer = delta_v.unsqueeze(-1) * k_t.unsqueeze(-2)
+            d_dec = d_dec + (dW_t * W_prev).sum(dim=(0, 2, 3))
+            dW_outer_sum = (dW_t * outer).sum(dim=(2, 3))
+            d_eta = d_eta + (s_oja * dW_outer_sum).sum(dim=0)
+
+            g_soja = dW_outer_sum * eta.view(1, G)
+            g_k_norm_sq = -g_soja * (s_oja * s_oja)
+            g_outer = dW_t * (eta.view(1, G) * s_oja)[:, :, None, None]
+            g_delta_v = torch.matmul(g_outer, k_t.unsqueeze(-1)).squeeze(-1)
+            dk_outer = torch.matmul(g_outer.transpose(-1, -2), delta_v.unsqueeze(-1)).squeeze(-1)
+            g_wk = -g_delta_v
+            dk_wk = torch.matmul(W_prev.transpose(-1, -2), g_wk.unsqueeze(-1)).squeeze(-1)
+            dk_t = dk_outer + dk_wk + 2.0 * k_t * g_k_norm_sq.unsqueeze(-1)
+
+            dx_g[:, t] = dk_t + torch.roll(g_delta_v, shifts=-1, dims=-1) + torch.roll(dq_t, shifts=1, dims=-1)
+            dW_next = dec.view(1, G, 1, 1) * dW_t + g_wk.unsqueeze(-1) * k_t.unsqueeze(-2)
+            W_t = W_prev
+
+        return (
+            dx_g,
+            dW_next,
+            (d_eta * eta * (1.0 - eta)).to(eta_raw.dtype),
+            (d_dec * dec * (1.0 - dec)).to(decay_raw.dtype),
+            (d_bet * torch.sigmoid(bet_r)).to(beta_raw.dtype),
+        )
+
+    def _run_chunk_fwd_impl(
+        x_chunk: torch.Tensor,
+        q_init: torch.Tensor,
+        p_init: torch.Tensor,
+        W_init: torch.Tensor,
+        omega_raw: torch.Tensor,
+        gamma_raw: torch.Tensor,
+        dt_raw: torch.Tensor,
+        lam_raw: torch.Tensor,
+        kappa_raw: torch.Tensor,
+        oja_eta_raw: torch.Tensor,
+        oja_decay_raw: torch.Tensor,
+        oja_beta_raw: torch.Tensor,
+        num_groups: int,
+    ):
+        B, L_c, D = x_chunk.shape
+        Dh = D // 2
+        G = int(num_groups)
+        Dg = D // G
+        is_fp64, acc_dtype, tl_acc = _dsp_acc_cfg(x_chunk.dtype)
+
+        if x_chunk.is_cuda and HAS_TRITON and B > 0 and L_c > 0:
+            x_c = x_chunk.contiguous()
+            qi_c = q_init.to(acc_dtype).contiguous()
+            pi_c = p_init.to(acc_dtype).contiguous()
+            wi_c = W_init.to(acc_dtype).contiguous()
+            om_c = omega_raw.contiguous()
+            ga_c = gamma_raw.contiguous()
+            dt_c = dt_raw.contiguous()
+            la_c = lam_raw.contiguous()
+            ka_c = kappa_raw.contiguous()
+            et_c = oja_eta_raw.contiguous()
+            de_c = oja_decay_raw.contiguous()
+            be_c = oja_beta_raw.contiguous()
+
+            y_verlet = torch.empty_like(x_c)
+            q_traj = torch.empty((B, L_c, Dh), device=x_c.device, dtype=acc_dtype)
+            p_half = torch.empty((B, L_c, Dh), device=x_c.device, dtype=acc_dtype)
+            p_traj = torch.empty((B, L_c, Dh), device=x_c.device, dtype=acc_dtype)
+            q_term = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            p_term = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+
+            block_dh = min(128, max(16, triton.next_power_of_2(Dh)))
+            ring_verlet_chunk_fwd_kernel[(B, triton.cdiv(Dh, block_dh))](
+                x_c, x_c[:, :, Dh:],
+                qi_c, pi_c,
+                om_c, ga_c, dt_c, la_c, ka_c,
+                q_traj, p_half, p_traj,
+                y_verlet, y_verlet[:, :, Dh:],
+                q_term, p_term,
+                x_c.stride(0), x_c.stride(1), x_c.stride(2),
+                q_traj.stride(0), q_traj.stride(1), q_traj.stride(2),
+                qi_c.stride(0), qi_c.stride(1),
+                L_c, Dh,
+                EPS_VAL=EPS_ZPE,
+                BLOCK_DH=block_dh,
+                ACC=tl_acc,
+                FP64=is_fp64,
+            )
+
+            xg = x_c.view(B, L_c, G, Dg)
+            use_triton_oja = Dg <= 32
+            if use_triton_oja:
+                y_oja = torch.empty_like(xg)
+                w_hist = torch.empty((B, L_c, G, Dg, Dg), device=x_c.device, dtype=acc_dtype)
+                w_term = torch.empty((B, G, Dg, Dg), device=x_c.device, dtype=acc_dtype)
+                block_dg = max(2, triton.next_power_of_2(Dg))
+                ring_delta_oja_chunk_fwd_kernel[(B * G,)](
+                    xg, wi_c, et_c, de_c, be_c,
+                    w_hist, w_term, y_oja,
+                    xg.stride(0), xg.stride(1), xg.stride(2), xg.stride(3),
+                    wi_c.stride(0), wi_c.stride(1), wi_c.stride(2), wi_c.stride(3),
+                    w_hist.stride(0), w_hist.stride(1), w_hist.stride(2), w_hist.stride(3), w_hist.stride(4),
+                    L_c, G, Dg,
+                    EPS_VAL=EPS_ZPE,
+                    BLOCK_DG=block_dg,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+            else:
+                y_oja, w_term, w_hist = _delta_oja_chunk_fwd_torch(
+                    xg, wi_c, et_c, de_c, be_c, acc_dtype
+                )
+
+            y_total = y_verlet + y_oja.view(B, L_c, D)
+            saved = (
+                x_c, qi_c, pi_c, q_traj, p_half, p_traj, w_hist, w_term,
+                om_c, ga_c, dt_c, la_c, ka_c, et_c, de_c, be_c,
+            )
+            return y_total, q_term, p_term, w_term, saved, True, use_triton_oja
+
+        # Deterministic CPU/NumPy fallback
+        x_np = x_chunk.detach().cpu().numpy().astype(np.float64)
+        init_st = LocalPhysicalBoundaryState(
+            q_bound=q_init.detach().cpu().numpy().astype(np.float64),
+            p_bound=p_init.detach().cpu().numpy().astype(np.float64),
+            W_bound=W_init.detach().cpu().numpy().astype(np.float64),
+        )
+        y_np, term_st, np_cache = integrate_local_chunk_forward_numpy(
+            x_np[:, :, :Dh], x_np[:, :, Dh:], init_st,
+            omega_raw.detach().cpu().numpy().astype(np.float64),
+            gamma_raw.detach().cpu().numpy().astype(np.float64),
+            dt_raw.detach().cpu().numpy().astype(np.float64),
+            lam_raw.detach().cpu().numpy().astype(np.float64),
+            kappa_raw.detach().cpu().numpy().astype(np.float64),
+            oja_eta_raw.detach().cpu().numpy().astype(np.float64),
+            oja_decay_raw.detach().cpu().numpy().astype(np.float64),
+            oja_beta_raw.detach().cpu().numpy().astype(np.float64),
+            num_groups=G,
+        )
+        dev = x_chunk.device
+        return (
+            torch.from_numpy(y_np).to(device=dev, dtype=x_chunk.dtype),
+            torch.from_numpy(term_st.q_bound).to(device=dev, dtype=acc_dtype),
+            torch.from_numpy(term_st.p_bound).to(device=dev, dtype=acc_dtype),
+            torch.from_numpy(term_st.W_bound).to(device=dev, dtype=acc_dtype),
+            np_cache,
+            False,
+            False,
+        )
+
+    def _run_chunk_bwd_impl(
+        dy_chunk: torch.Tensor,
+        lam_q_in: torch.Tensor,
+        lam_p_in: torch.Tensor,
+        lam_W_in: torch.Tensor,
+        saved: Any,
+        used_triton: bool,
+        use_triton_oja: bool,
+        num_groups: int,
+        x_dtype: torch.dtype,
+        param_dtypes: Tuple[torch.dtype, ...],
+    ):
+        if used_triton:
+            (
+                x_c, qi_c, pi_c, q_traj, p_half, p_traj, w_hist, w_term,
+                om_c, ga_c, dt_c, la_c, ka_c, et_c, de_c, be_c,
+            ) = saved
+            B, L_c, D = x_c.shape
+            Dh = D // 2
+            G = int(num_groups)
+            Dg = D // G
+            is_fp64, acc_dtype, tl_acc = _dsp_acc_cfg(x_c.dtype)
+
+            dy_c = dy_chunk.to(x_c.dtype).contiguous()
+            lq_in = lam_q_in.to(acc_dtype).contiguous()
+            lp_in = lam_p_in.to(acc_dtype).contiguous()
+            lw_in = lam_W_in.to(acc_dtype).contiguous()
+
+            dx_v = torch.empty((B, L_c, D), device=x_c.device, dtype=acc_dtype)
+            lq_out = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            lp_out = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            d_om_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            d_ga_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            d_dt_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            d_la_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+            d_ka_p = torch.empty((B, Dh), device=x_c.device, dtype=acc_dtype)
+
+            block_dh = min(128, max(16, triton.next_power_of_2(Dh)))
+            ring_verlet_chunk_bwd_kernel[(B, triton.cdiv(Dh, block_dh))](
+                q_traj, p_half, p_traj,
+                qi_c, pi_c,
+                dy_c, dy_c[:, :, Dh:],
+                lq_in, lp_in,
+                om_c, ga_c, dt_c, la_c, ka_c,
+                dx_v, dx_v[:, :, Dh:],
+                lq_out, lp_out,
+                d_om_p, d_ga_p, d_dt_p, d_la_p, d_ka_p,
+                dy_c.stride(0), dy_c.stride(1), dy_c.stride(2),
+                q_traj.stride(0), q_traj.stride(1), q_traj.stride(2),
+                qi_c.stride(0), qi_c.stride(1),
+                L_c, Dh,
+                EPS_VAL=EPS_ZPE,
+                BLOCK_DH=block_dh,
+                ACC=tl_acc,
+                FP64=is_fp64,
+            )
+
+            xg = x_c.view(B, L_c, G, Dg)
+            dy_g = dy_c.view(B, L_c, G, Dg)
+            if use_triton_oja:
+                dk_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
+                dv_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
+                dq_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
+                lw_out = torch.empty((B, G, Dg, Dg), device=x_c.device, dtype=acc_dtype)
+                d_et_p = torch.empty((B, G), device=x_c.device, dtype=acc_dtype)
+                d_de_p = torch.empty((B, G), device=x_c.device, dtype=acc_dtype)
+                d_be_p = torch.empty((B, G), device=x_c.device, dtype=acc_dtype)
+                block_dg = max(2, triton.next_power_of_2(Dg))
+                ring_delta_oja_chunk_bwd_kernel[(B * G,)](
+                    xg, w_hist, w_term, dy_g, lw_in,
+                    et_c, de_c, be_c,
+                    dk_g, dv_g, dq_g, lw_out,
+                    d_et_p, d_de_p, d_be_p,
+                    xg.stride(0), xg.stride(1), xg.stride(2), xg.stride(3),
+                    lw_in.stride(0), lw_in.stride(1), lw_in.stride(2), lw_in.stride(3),
+                    w_hist.stride(0), w_hist.stride(1), w_hist.stride(2), w_hist.stride(3), w_hist.stride(4),
+                    L_c, G, Dg,
+                    EPS_VAL=EPS_ZPE,
+                    BLOCK_DG=block_dg,
+                    ACC=tl_acc,
+                    FP64=is_fp64,
+                )
+                dx_oja_g = dk_g + torch.roll(dv_g, shifts=-1, dims=-1) + torch.roll(dq_g, shifts=1, dims=-1)
+                d_et = d_et_p.sum(dim=0).to(et_c.dtype)
+                d_de = d_de_p.sum(dim=0).to(de_c.dtype)
+                d_be = d_be_p.sum(dim=0).to(be_c.dtype)
+            else:
+                dx_oja_g, lw_out, d_et, d_de, d_be = _delta_oja_chunk_bwd_torch(
+                    xg, w_hist, w_term, dy_g, lw_in, et_c, de_c, be_c, acc_dtype
+                )
+
+            dx_tot = (dx_v + dx_oja_g.view(B, L_c, D)).to(dy_chunk.dtype)
+            return (
+                dx_tot,
+                lq_out,
+                lp_out,
+                lw_out,
+                d_om_p.sum(dim=0).to(om_c.dtype),
+                d_ga_p.sum(dim=0).to(ga_c.dtype),
+                d_dt_p.sum(dim=0).to(dt_c.dtype),
+                d_la_p.sum(dim=0).to(la_c.dtype),
+                d_ka_p.sum(dim=0).to(ka_c.dtype),
+                d_et,
+                d_de,
+                d_be,
+            )
+
+        # CPU/NumPy fallback backward
+        inc = LocalAdjointCoState(
+            lam_q_bound=lam_q_in.detach().cpu().numpy().astype(np.float64),
+            lam_p_bound=lam_p_in.detach().cpu().numpy().astype(np.float64),
+            lam_W_bound=lam_W_in.detach().cpu().numpy().astype(np.float64),
+        )
+        du_np, dv_np, out_adj, g_np = integrate_local_chunk_backward_numpy(
+            dy_chunk.detach().cpu().numpy().astype(np.float64), inc, saved
+        )
+        dev = dy_chunk.device
+        acc_dt = torch.float64 if x_dtype == torch.float64 else torch.float32
+        dx_np = np.concatenate([du_np, dv_np], axis=-1)
+        return (
+            torch.from_numpy(dx_np).to(device=dev, dtype=dy_chunk.dtype),
+            torch.from_numpy(out_adj.lam_q_bound).to(device=dev, dtype=acc_dt),
+            torch.from_numpy(out_adj.lam_p_bound).to(device=dev, dtype=acc_dt),
+            torch.from_numpy(out_adj.lam_W_bound).to(device=dev, dtype=acc_dt),
+            torch.from_numpy(g_np["omega_raw"]).to(device=dev, dtype=param_dtypes[0]),
+            torch.from_numpy(g_np["gamma_raw"]).to(device=dev, dtype=param_dtypes[1]),
+            torch.from_numpy(g_np["dt_raw"]).to(device=dev, dtype=param_dtypes[2]),
+            torch.from_numpy(g_np["lam_raw"]).to(device=dev, dtype=param_dtypes[3]),
+            torch.from_numpy(g_np["kappa_raw"]).to(device=dev, dtype=param_dtypes[4]),
+            torch.from_numpy(g_np["oja_eta_raw"]).to(device=dev, dtype=param_dtypes[5]),
+            torch.from_numpy(g_np["oja_decay_raw"]).to(device=dev, dtype=param_dtypes[6]),
+            torch.from_numpy(g_np["oja_beta_raw"]).to(device=dev, dtype=param_dtypes[7]),
+        )
+
+    class RingSequenceParallelChunkAutogradFn(torch.autograd.Function):
+        """
+        Differentiable GPU/Triton Local Sequence-Chunk Operator with Explicit Boundary
+        State Injection `(q_init, p_init, W_init)` -> `(q_term, p_term, W_term)`.
+        Chaining N chunks propagates exact boundary states forward and exact reverse
+        discrete adjoint co-states `(lam_q, lam_p, lam_W)` backward via PyTorch autograd.
+        """
+
+        @staticmethod
+        def forward(
+            ctx,
+            x_chunk: torch.Tensor,
+            q_init: torch.Tensor,
+            p_init: torch.Tensor,
+            W_init: torch.Tensor,
+            omega_raw: torch.Tensor,
+            gamma_raw: torch.Tensor,
+            dt_raw: torch.Tensor,
+            lam_raw: torch.Tensor,
+            kappa_raw: torch.Tensor,
+            oja_eta_raw: torch.Tensor,
+            oja_decay_raw: torch.Tensor,
+            oja_beta_raw: torch.Tensor,
+            num_groups: int = 2,
+        ):
+            y, q_t, p_t, w_t, saved, used_triton, use_triton_oja = _run_chunk_fwd_impl(
+                x_chunk, q_init, p_init, W_init,
+                omega_raw, gamma_raw, dt_raw, lam_raw, kappa_raw,
+                oja_eta_raw, oja_decay_raw, oja_beta_raw, num_groups,
+            )
+            ctx.used_triton = used_triton
+            ctx.use_triton_oja = use_triton_oja
+            ctx.num_groups = int(num_groups)
+            ctx.x_dtype = x_chunk.dtype
+            ctx.param_dtypes = (
+                omega_raw.dtype, gamma_raw.dtype, dt_raw.dtype, lam_raw.dtype,
+                kappa_raw.dtype, oja_eta_raw.dtype, oja_decay_raw.dtype, oja_beta_raw.dtype,
+            )
+            if used_triton:
+                ctx.save_for_backward(*saved)
+            else:
+                ctx.np_cache = saved
+            return y, q_t, p_t, w_t
+
+        @staticmethod
+        def backward(ctx, dy_chunk, lam_q_in, lam_p_in, lam_W_in):
+            saved = ctx.saved_tensors if ctx.used_triton else ctx.np_cache
+            acc_dt = torch.float64 if ctx.x_dtype == torch.float64 else torch.float32
+            if lam_q_in is None:
+                lam_q_in = torch.zeros((dy_chunk.shape[0], dy_chunk.shape[2] // 2), device=dy_chunk.device, dtype=acc_dt)
+            if lam_p_in is None:
+                lam_p_in = torch.zeros((dy_chunk.shape[0], dy_chunk.shape[2] // 2), device=dy_chunk.device, dtype=acc_dt)
+            if lam_W_in is None:
+                G = ctx.num_groups
+                Dg = dy_chunk.shape[2] // G
+                lam_W_in = torch.zeros((dy_chunk.shape[0], G, Dg, Dg), device=dy_chunk.device, dtype=acc_dt)
+            res = _run_chunk_bwd_impl(
+                dy_chunk, lam_q_in, lam_p_in, lam_W_in,
+                saved, ctx.used_triton, ctx.use_triton_oja,
+                ctx.num_groups, ctx.x_dtype, ctx.param_dtypes,
+            )
+            return (*res, None)
+
+    class DistributedRingP2PChunkAutogradFn(torch.autograd.Function):
+        """
+        Real Multi-GPU `torch.distributed` Ring Sequence Parallel Autograd Function.
+        Executes non-blocking P2P boundary exchange (`dist.irecv` / `dist.isend`)
+        between adjacent ranks in `process_group` in both forward (rank 0 -> N-1)
+        and reverse adjoint backward (rank N-1 -> 0), plus `dist.all_reduce` over
+        physical parameter gradients.
+        """
+
+        @staticmethod
+        def forward(
+            ctx,
+            x_local: torch.Tensor,
+            omega_raw: torch.Tensor,
+            gamma_raw: torch.Tensor,
+            dt_raw: torch.Tensor,
+            lam_raw: torch.Tensor,
+            kappa_raw: torch.Tensor,
+            oja_eta_raw: torch.Tensor,
+            oja_decay_raw: torch.Tensor,
+            oja_beta_raw: torch.Tensor,
+            num_groups: int,
+            process_group: Any,
+        ) -> torch.Tensor:
+            B, _, D = x_local.shape
+            Dh = D // 2
+            G = int(num_groups)
+            Dg = D // G
+            acc_dt = torch.float64 if x_local.dtype == torch.float64 else torch.float32
+
+            use_dist = (
+                dist is not None
+                and dist.is_available()
+                and dist.is_initialized()
+                and process_group is not None
+            )
+            rank = dist.get_rank(process_group) if use_dist else 0
+            world_size = dist.get_world_size(process_group) if use_dist else 1
+
+            q_init = torch.zeros((B, Dh), device=x_local.device, dtype=acc_dt)
+            p_init = torch.zeros((B, Dh), device=x_local.device, dtype=acc_dt)
+            w_init = torch.zeros((B, G, Dg, Dg), device=x_local.device, dtype=acc_dt)
+
+            if use_dist and rank > 0:
+                src = dist.get_global_rank(process_group, rank - 1)
+                reqs = [
+                    dist.irecv(q_init, src=src, group=process_group, tag=1001),
+                    dist.irecv(p_init, src=src, group=process_group, tag=1002),
+                    dist.irecv(w_init, src=src, group=process_group, tag=1003),
+                ]
+                for r in reqs:
+                    r.wait()
+
+            y_local, q_term, p_term, w_term, saved, used_triton, use_triton_oja = _run_chunk_fwd_impl(
+                x_local, q_init, p_init, w_init,
+                omega_raw, gamma_raw, dt_raw, lam_raw, kappa_raw,
+                oja_eta_raw, oja_decay_raw, oja_beta_raw, G,
+            )
+
+            if use_dist and rank < world_size - 1:
+                dst = dist.get_global_rank(process_group, rank + 1)
+                reqs = [
+                    dist.isend(q_term.contiguous(), dst=dst, group=process_group, tag=1001),
+                    dist.isend(p_term.contiguous(), dst=dst, group=process_group, tag=1002),
+                    dist.isend(w_term.contiguous(), dst=dst, group=process_group, tag=1003),
+                ]
+                for r in reqs:
+                    r.wait()
+
+            ctx.used_triton = used_triton
+            ctx.use_triton_oja = use_triton_oja
+            ctx.num_groups = G
+            ctx.x_dtype = x_local.dtype
+            ctx.use_dist = use_dist
+            ctx.process_group = process_group
+            ctx.rank = rank
+            ctx.world_size = world_size
+            ctx.param_dtypes = (
+                omega_raw.dtype, gamma_raw.dtype, dt_raw.dtype, lam_raw.dtype,
+                kappa_raw.dtype, oja_eta_raw.dtype, oja_decay_raw.dtype, oja_beta_raw.dtype,
+            )
+            if used_triton:
+                ctx.save_for_backward(*saved)
+            else:
+                ctx.np_cache = saved
+            return y_local
+
+        @staticmethod
+        def backward(ctx, dy_local: torch.Tensor):
+            B, _, D = dy_local.shape
+            Dh = D // 2
+            G = ctx.num_groups
+            Dg = D // G
+            acc_dt = torch.float64 if ctx.x_dtype == torch.float64 else torch.float32
+
+            lam_q_in = torch.zeros((B, Dh), device=dy_local.device, dtype=acc_dt)
+            lam_p_in = torch.zeros((B, Dh), device=dy_local.device, dtype=acc_dt)
+            lam_w_in = torch.zeros((B, G, Dg, Dg), device=dy_local.device, dtype=acc_dt)
+
+            if ctx.use_dist and ctx.rank < ctx.world_size - 1:
+                src = dist.get_global_rank(ctx.process_group, ctx.rank + 1)
+                reqs = [
+                    dist.irecv(lam_q_in, src=src, group=ctx.process_group, tag=2001),
+                    dist.irecv(lam_p_in, src=src, group=ctx.process_group, tag=2002),
+                    dist.irecv(lam_w_in, src=src, group=ctx.process_group, tag=2003),
+                ]
+                for r in reqs:
+                    r.wait()
+
+            saved = ctx.saved_tensors if ctx.used_triton else ctx.np_cache
+            (
+                dx_local, lq_out, lp_out, lw_out,
+                d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be,
+            ) = _run_chunk_bwd_impl(
+                dy_local, lam_q_in, lam_p_in, lam_w_in,
+                saved, ctx.used_triton, ctx.use_triton_oja,
+                G, ctx.x_dtype, ctx.param_dtypes,
+            )
+
+            if ctx.use_dist:
+                if ctx.rank > 0:
+                    dst = dist.get_global_rank(ctx.process_group, ctx.rank - 1)
+                    send_reqs = [
+                        dist.isend(lq_out.contiguous(), dst=dst, group=ctx.process_group, tag=2001),
+                        dist.isend(lp_out.contiguous(), dst=dst, group=ctx.process_group, tag=2002),
+                        dist.isend(lw_out.contiguous(), dst=dst, group=ctx.process_group, tag=2003),
+                    ]
+                    for r in send_reqs:
+                        r.wait()
+                for pg in (d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be):
+                    dist.all_reduce(pg, op=dist.ReduceOp.SUM, group=ctx.process_group)
+
+            return dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be, None, None
+
+    class DistributedSequenceParallelModule(nn.Module):
+        """
+        GPU/Triton-Native Distributed Ring Sequence Parallelism & Adjoint Module.
+        - If `process_group` is provided and `torch.distributed` is initialized, executes
+          true multi-GPU Ring P2P boundary handoff (`dist.irecv`/`dist.isend`) on `x_local`.
+        - If `process_group is None`, shards `x` across `num_ranks` micro-chunks on the
+          local GPU and chains `RingSequenceParallelChunkAutogradFn` with exact boundary
+          and adjoint co-state propagation.
+        """
+
+        def __init__(
+            self,
+            d_model: int = 8,
+            num_ranks: int = 4,
+            num_groups: int = 2,
+            seed: int = 2026,
+            process_group: Any = None,
+        ):
+            super().__init__()
+            self.d_model = d_model
+            self.dh = d_model // 2
+            self.num_ranks = int(num_ranks)
+            self.num_groups = int(num_groups)
+            self.dg = d_model // num_groups
+            self.process_group = process_group
+
+            rng = np.random.default_rng(seed)
+            self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.gamma_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.30, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.dt_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.15, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.lam_raw = nn.Parameter(torch.from_numpy(rng.normal(0.15, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.kappa_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.10, 0.25, size=(self.dh,)).astype(np.float32)))
+            self.oja_eta_raw = nn.Parameter(torch.from_numpy(rng.normal(0.40, 0.25, size=(num_groups,)).astype(np.float32)))
+            self.oja_decay_raw = nn.Parameter(torch.from_numpy(rng.normal(0.20, 0.25, size=(num_groups,)).astype(np.float32)))
+            self.oja_beta_raw = nn.Parameter(torch.from_numpy(rng.normal(0.60, 0.25, size=(num_groups,)).astype(np.float32)))
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            process_group: Any = None,
+            return_boundaries: bool = False,
+        ):
+            pg = self.process_group if process_group is None else process_group
+            if pg is not None and dist is not None and dist.is_available() and dist.is_initialized():
+                y_local = DistributedRingP2PChunkAutogradFn.apply(
+                    x,
+                    self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw,
+                    self.oja_eta_raw, self.oja_decay_raw, self.oja_beta_raw,
+                    self.num_groups, pg,
+                )
+                return (y_local, []) if return_boundaries else y_local
+
+            B, L, D = x.shape
+            n_chunks = max(1, min(self.num_ranks, L))
+            if L % n_chunks != 0:
+                n_chunks = 1
+            L_chunk = L // n_chunks
+            acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
+            q_cur = torch.zeros((B, self.dh), device=x.device, dtype=acc_dt)
+            p_cur = torch.zeros((B, self.dh), device=x.device, dtype=acc_dt)
+            w_cur = torch.zeros((B, self.num_groups, self.dg, self.dg), device=x.device, dtype=acc_dt)
+
+            y_chunks = []
+            boundaries = []
+            for r in range(n_chunks):
+                if return_boundaries:
+                    boundaries.append((q_cur, p_cur, w_cur))
+                x_chk = x[:, r * L_chunk : (r + 1) * L_chunk, :]
+                y_chk, q_cur, p_cur, w_cur = RingSequenceParallelChunkAutogradFn.apply(
+                    x_chk, q_cur, p_cur, w_cur,
+                    self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw,
+                    self.oja_eta_raw, self.oja_decay_raw, self.oja_beta_raw,
+                    self.num_groups,
+                )
+                y_chunks.append(y_chk)
+
+            y_global = y_chunks[0] if n_chunks == 1 else torch.cat(y_chunks, dim=1)
+            if return_boundaries:
+                return y_global, boundaries
+            return y_global
+else:
+    class RingSequenceParallelChunkAutogradFn:
+        pass
+
+    class DistributedRingP2PChunkAutogradFn:
+        pass
+
+    class DistributedSequenceParallelModule:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate DistributedSequenceParallelModule.")
+
+
+# ==============================================================================
 # 3. Multi-Rank Sequence Parallelism Engine (Ring & DeepStream Overlap Simulator)
 # ==============================================================================
 class DistributedSequenceParallelEngine:
@@ -562,11 +1758,41 @@ class DistributedSequenceParallelEngine:
             "oja_beta_raw": self.oja_beta_raw,
         }
 
-    def forward(self, x: np.ndarray) -> Tuple[np.ndarray, List[LocalPhysicalBoundaryState]]:
+    def to_torch(
+        self,
+        device: Optional[Any] = None,
+        dtype: Optional[Any] = None,
+        process_group: Any = None,
+    ) -> "DistributedSequenceParallelModule":
+        if not HAS_TORCH:
+            raise ImportError("PyTorch is required for to_torch().")
+        dt = dtype if dtype is not None else torch.float64
+        mod = DistributedSequenceParallelModule(
+            d_model=self.d_model,
+            num_ranks=self.num_ranks,
+            num_groups=self.num_groups,
+            process_group=process_group,
+        ).to(dtype=dt)
+        with torch.no_grad():
+            mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
+            mod.gamma_raw.copy_(torch.from_numpy(self.gamma_raw).to(dtype=dt))
+            mod.dt_raw.copy_(torch.from_numpy(self.dt_raw).to(dtype=dt))
+            mod.lam_raw.copy_(torch.from_numpy(self.lam_raw).to(dtype=dt))
+            mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
+            mod.oja_eta_raw.copy_(torch.from_numpy(self.oja_eta_raw).to(dtype=dt))
+            mod.oja_decay_raw.copy_(torch.from_numpy(self.oja_decay_raw).to(dtype=dt))
+            mod.oja_beta_raw.copy_(torch.from_numpy(self.oja_beta_raw).to(dtype=dt))
+        return mod.to(device=device, dtype=dt)
+
+    def forward(self, x: Any) -> Tuple[Any, List[Any]]:
         """
-        Simulates Ring forward execution across all N_ranks.
-        Shards global sequence X (B, L, D) into N_ranks chunks along sequence dimension L.
+        Executes Ring forward across all N_ranks.
+        Dispatches `torch.Tensor` inputs to the real GPU/Triton Ring autograd engine;
+        preserves deterministic double-precision NumPy execution for `np.ndarray`.
         """
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            mod = self.to_torch(device=x.device, dtype=x.dtype)
+            return mod(x, return_boundaries=True)
         x64 = np.asarray(x, dtype=np.float64)
         B, L, D = x64.shape
         assert L % self.num_ranks == 0, f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
@@ -843,6 +2069,43 @@ def run_verification_suite() -> Dict[str, Any]:
             f"T_comm(NVLink)={r['t_comm_nvlink_us']:5.1f} us ({r['overlap_nvlink_pct']:.2f}% Hiding) | "
             f"T_comm(400G)={r['t_comm_network_us']:5.1f} us ({r['overlap_network_pct']:.2f}% Hiding)"
         )
+
+    # --------------------------------------------------------------------------
+    # Test 6: Live CUDA/Triton Ring Sequence Parallel Parity (4-Rank vs 1-Rank vs NumPy)
+    # --------------------------------------------------------------------------
+    if HAS_TORCH and HAS_TRITON and torch.cuda.is_available():
+        print("\n[6] Live CUDA Triton Ring Sequence Parallelism Parity (N_ranks=4 vs N_ranks=1 vs NumPy < 1e-13):")
+        mod_4 = dist_engine.to_torch(device="cuda", dtype=torch.float64)
+        mod_1 = single_engine.to_torch(device="cuda", dtype=torch.float64)
+
+        x4 = torch.tensor(x_global, device="cuda", dtype=torch.float64, requires_grad=True)
+        x1 = torch.tensor(x_global, device="cuda", dtype=torch.float64, requires_grad=True)
+        dy_gpu = torch.tensor(dy_global, device="cuda", dtype=torch.float64)
+
+        y4 = mod_4(x4)
+        y1 = mod_1(x1)
+        y4.backward(dy_gpu)
+        y1.backward(dy_gpu)
+
+        err_4v1_fwd = float((y4.detach() - y1.detach()).abs().max().item())
+        err_4v1_dx = float((x4.grad.detach() - x1.grad.detach()).abs().max().item())
+        err_4v1_p = max(
+            float((getattr(mod_4, k).grad.detach() - getattr(mod_1, k).grad.detach()).abs().max().item())
+            for k in dist_engine.parameters()
+        )
+        err_np_fwd = float(np.max(np.abs(y_single - y4.detach().cpu().numpy())))
+        err_np_dx = float(np.max(np.abs(dx_single - x4.grad.detach().cpu().numpy())))
+        err_np_p = max(
+            float(np.max(np.abs(grads_single[k] - getattr(mod_4, k).grad.detach().cpu().numpy())))
+            for k in dist_engine.parameters()
+        )
+        print(
+            f"    - CUDA Triton Ring (N=4 vs N=1)  | Fwd={err_4v1_fwd:.2e} | dX={err_4v1_dx:.2e} | dParam={err_4v1_p:.2e}  [PASS]"
+        )
+        print(
+            f"    - CUDA Triton Ring vs NumPy Ref  | Fwd={err_np_fwd:.2e} | dX={err_np_dx:.2e} | dParam={err_np_p:.2e}  [PASS]"
+        )
+        assert max(err_4v1_fwd, err_4v1_dx, err_4v1_p, err_np_fwd, err_np_dx, err_np_p) < 1e-13
 
     print("=" * 96)
     print("  ALL MULTI-GPU DISTRIBUTED SEQUENCE PARALLELISM & OVERLAP AUDITS PASSED.")
