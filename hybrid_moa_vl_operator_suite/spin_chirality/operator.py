@@ -145,7 +145,9 @@ try:
     import triton.language as tl
 
     HAS_TRITON = True
-except ImportError:  # pragma: no cover
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name not in ("torch", "triton"):
+        raise
     HAS_TRITON = False
     triton = None
     tl = None
@@ -155,7 +157,9 @@ try:
     import torch.nn as nn
 
     HAS_TORCH = True
-except ImportError:  # pragma: no cover
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name != "torch":
+        raise
     HAS_TORCH = False
     torch = None  # type: ignore
     nn = None  # type: ignore
@@ -1215,7 +1219,7 @@ def _check_unitarity() -> dict:
 
 def _check_gradcheck() -> dict:
     if not HAS_TORCH:
-        return {"gradcheck": float("nan")}
+        return {"skipped_no_torch": 0.0}
     torch.manual_seed(0)
     G = 2
     op = SpinChiralityOperator(SpinChiralityConfig(dim=4 * G, dt=0.1), dtype=torch.complex128)
@@ -1647,6 +1651,25 @@ if HAS_TORCH:
 # ==============================================================================
 # 7. Triton 融合序列核：复旋量拆成实 8 维，逐 (b,g) 程序在寄存器中沿 L 迭代
 # ==============================================================================
+if HAS_TORCH:
+
+    def _c2r_mat(M):
+        A, B = M.real, M.imag  # dtype 跟随 M
+        return torch.cat([torch.cat([A, -B], dim=-1), torch.cat([B, A], dim=-1)], dim=-2)
+
+    def _c2r_vec(u):
+        B, L, D = u.shape
+        G = D // 4
+        v = u.reshape(B, L, G, 4)
+        return torch.cat([v.real, v.imag], dim=-1).reshape(B, L, 8 * G).contiguous()
+
+    def _r2c_vec(r):
+        B, L, D = r.shape
+        G = D // 8
+        v = r.reshape(B, L, G, 8)
+        return torch.complex(v[..., :4].contiguous(), v[..., 4:].contiguous()).reshape(B, L, 4 * G)
+
+
 if HAS_TORCH and HAS_TRITON:
 
     @triton.jit
@@ -1763,23 +1786,6 @@ if HAS_TORCH and HAS_TRITON:
             tl.store(DU + base + n * (BLOCK * G) + offs, c * lam)
         tl.atomic_add(DC, tl.sum(dc_acc))
 
-
-    def _c2r_mat(M):
-        A, B = M.real, M.imag  # dtype 跟随 M
-        return torch.cat([torch.cat([A, -B], dim=-1), torch.cat([B, A], dim=-1)], dim=-2)
-
-    def _c2r_vec(u):
-        B, L, D = u.shape
-        G = D // 4
-        v = u.reshape(B, L, G, 4)
-        return torch.cat([v.real, v.imag], dim=-1).reshape(B, L, 8 * G).contiguous()
-
-    def _r2c_vec(r):
-        B, L, D = r.shape
-        G = D // 8
-        v = r.reshape(B, L, G, 8)
-        return torch.complex(v[..., :4].contiguous(), v[..., 4:].contiguous()).reshape(B, L, 4 * G)
-
     def sequence_triton_forward(u, M, coupling):
         """Triton 融合前向（fp64，CUDA），支持静态 M(G,4,4) 与时变 M(L,G,4,4)。"""
         Mr = _c2r_mat(M).contiguous()
@@ -1864,6 +1870,8 @@ if HAS_TORCH and HAS_TRITON:
         return dict(numpy_vs_torch=e1, numpy_vs_triton=e2,
                     bwd_du=err(dUr, g_ur), bwd_dm=err(dMr, g_Mr), bwd_dc=err(dC, g_cr))
 
+
+if HAS_TORCH:
 
     def sequence_adjoint_real(go, u, y, M, c):
         """离散伴随（实表示）：λ_n = g_n + M_{n+1}ᵀ λ_{n+1}，支持静态/时变 M。"""
@@ -1951,6 +1959,8 @@ if HAS_TORCH and HAS_TRITON:
 
     def _check_chirality_conservation() -> dict:
         """物理判据：非 z 轴下 m=0 时手性荷沿序列守恒；m>0 时以 2m 频率振荡。"""
+        if not HAS_TRITON:
+            return {"skipped_no_triton": 0.0}
         if not torch.cuda.is_available():
             return {"skipped_no_cuda": 0.0}
         torch.manual_seed(0)
@@ -1985,12 +1995,14 @@ def _check_index_4d() -> dict:
     计算在 `lattice4d` 里（FFT-Schur 惯性法，8N⁴ 维稀疏算符，核心维与 N 无关）；
     这里只负责调用与归一。缺 scipy 或模块不可用时记为跳过（不算失败）。
     """
-    try:
-        from . import lattice4d                      # 包内形态
-    except ImportError:
+    if __package__:
+        from . import lattice4d
+    else:
         try:
-            import lattice4d                          # 单文件同目录形态
-        except ImportError:
+            import lattice4d
+        except ModuleNotFoundError as exc:
+            if exc.name != "lattice4d":
+                raise
             return {"skipped_no_lattice": 0.0}
     if not getattr(lattice4d, "HAS_SCIPY", False):
         return {"skipped_no_scipy": 0.0}
@@ -2543,15 +2555,16 @@ def _check_self_contained() -> dict:
 
 def _lattice1d():
     """取 lattice1d 模块（包内形态或单文件同目录形态），拿不到就返回 None。"""
-    try:
+    if __package__:
         from . import lattice1d
-        return lattice1d
-    except ImportError:
+    else:
         try:
             import lattice1d
-            return lattice1d
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "lattice1d":
+                raise
             return None
+    return lattice1d
 
 
 def _check_lattice_1d() -> dict:
@@ -2670,15 +2683,16 @@ def _check_gauge_midpoint() -> dict:
 
 def _fock():
     """取 fock 模块（包内形态或同目录形态），拿不到返回 None。"""
-    try:
+    if __package__:
         from . import fock
-        return fock
-    except ImportError:
+    else:
         try:
             import fock
-            return fock
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "fock":
+                raise
             return None
+    return fock
 
 
 def _check_fock_space() -> dict:
@@ -2760,15 +2774,16 @@ def _check_pair_production_1d() -> dict:
 
 def _schwinger():
     """取 schwinger 模块（包内形态或同目录形态），拿不到返回 None。"""
-    try:
+    if __package__:
         from . import schwinger
-        return schwinger
-    except ImportError:
+    else:
         try:
             import schwinger
-            return schwinger
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "schwinger":
+                raise
             return None
+    return schwinger
 
 
 def _check_gauge_backreaction() -> dict:
@@ -2800,15 +2815,16 @@ def _check_massive_backreaction() -> dict:
 
 def _kogut_susskind():
     """取 kogut_susskind 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import kogut_susskind
-        return kogut_susskind
-    except ImportError:
+    else:
         try:
             import kogut_susskind
-            return kogut_susskind
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "kogut_susskind":
+                raise
             return None
+    return kogut_susskind
 
 
 def _check_confinement_1d() -> dict:
@@ -2826,15 +2842,16 @@ def _check_confinement_1d() -> dict:
 
 def _ks_ed():
     """取 ks_ed 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_ed
-        return ks_ed
-    except ImportError:
+    else:
         try:
             import ks_ed
-            return ks_ed
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_ed":
+                raise
             return None
+    return ks_ed
 
 
 def _check_ks_ed() -> dict:
@@ -2855,15 +2872,16 @@ def _check_ks_ed() -> dict:
 
 def _ks_lanczos():
     """取 ks_lanczos 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_lanczos
-        return ks_lanczos
-    except ImportError:
+    else:
         try:
             import ks_lanczos
-            return ks_lanczos
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_lanczos":
+                raise
             return None
+    return ks_lanczos
 
 
 def _check_ks_continuum() -> dict:
@@ -2891,15 +2909,16 @@ def _check_ks_continuum() -> dict:
 
 def _ks_mps():
     """取 ks_mps 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_mps
-        return ks_mps
-    except ImportError:
+    else:
         try:
             import ks_mps
-            return ks_mps
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_mps":
+                raise
             return None
+    return ks_mps
 
 
 def _check_ks_mps() -> dict:
@@ -2918,15 +2937,16 @@ def _check_ks_mps() -> dict:
 
 def _ks_photon():
     """取 ks_photon 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_photon
-        return ks_photon
-    except ImportError:
+    else:
         try:
             import ks_photon
-            return ks_photon
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_photon":
+                raise
             return None
+    return ks_photon
 
 
 def _check_ks_photon() -> dict:
@@ -2946,15 +2966,16 @@ def _check_ks_photon() -> dict:
 
 def _ks_photon_weight():
     """取 ks_photon_weight 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_photon_weight
-        return ks_photon_weight
-    except ImportError:
+    else:
         try:
             import ks_photon_weight
-            return ks_photon_weight
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_photon_weight":
+                raise
             return None
+    return ks_photon_weight
 
 
 def _check_ks_photon_weight() -> dict:
@@ -2976,15 +2997,16 @@ def _check_ks_photon_weight() -> dict:
 
 def _ks_photon_mass():
     """取 ks_photon_mass 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_photon_mass
-        return ks_photon_mass
-    except ImportError:
+    else:
         try:
             import ks_photon_mass
-            return ks_photon_mass
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_photon_mass":
+                raise
             return None
+    return ks_photon_mass
 
 
 def _check_ks_photon_mass() -> dict:
@@ -3011,15 +3033,16 @@ def _check_ks_photon_mass() -> dict:
 
 def _ks_dispersion():
     """取 ks_dispersion 模块，拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_dispersion
-        return ks_dispersion
-    except ImportError:
+    else:
         try:
             import ks_dispersion
-            return ks_dispersion
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_dispersion":
+                raise
             return None
+    return ks_dispersion
 
 
 def _check_ks_dispersion() -> dict:
@@ -3047,15 +3070,16 @@ def _check_ks_dispersion() -> dict:
 
 def _ks_basis():
     """取 ks_basis 模块（包内形态或单文件同目录形态），拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_basis
-        return ks_basis
-    except ImportError:
+    else:
         try:
             import ks_basis
-            return ks_basis
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_basis":
+                raise
             return None
+    return ks_basis
 
 def _check_ks_basis() -> dict:
     """P41：1+1D Kogut–Susskind 的**平移**与动量扇区（`ks_basis.py`）。
@@ -3090,15 +3114,16 @@ def _check_ks_basis() -> dict:
 
 def _ks_omega():
     """取 ks_omega 模块（包内形态或单文件同目录形态），拿不到返回 None。"""
-    try:
+    if __package__:
         from . import ks_omega
-        return ks_omega
-    except ImportError:
+    else:
         try:
             import ks_omega
-            return ks_omega
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "ks_omega":
+                raise
             return None
+    return ks_omega
 
 
 def _check_ks_omega() -> dict:
@@ -3170,6 +3195,7 @@ def _check_axis_smoothness() -> dict:
         "numpy_zero_axis_unitary": e_np_unit,
     }
     if not HAS_TORCH:
+        out["skipped_no_torch"] = 0.0
         return out
 
     bad_dtype = 0.0
@@ -3369,6 +3395,7 @@ def _check_strang_time_dependent() -> dict:
         "tv_step_vs_forward": e_step_tv,
     }
     if not HAS_TORCH:
+        out["skipped_no_torch"] = 0.0
         return out
 
     op_gen = SpinChiralityOperator(
@@ -3408,32 +3435,30 @@ def _check_strang_time_dependent() -> dict:
     out["tv_grad_analytic_vs_ref"] = max(float((a - b).abs().max()) for a, b in zip(g_ana, g_ref))
 
     if HAS_TRITON and torch.cuda.is_available():
-        try:
-            u_cu = torch.tensor(u_tv, dtype=torch.complex128, device="cuda")
-            M_cu = torch.tensor(M_seq, dtype=torch.complex128, device="cuda")
-            y_tri = sequence_triton_forward(u_cu, M_cu, c_tv)
-            out["tv_triton_vs_numpy"] = float((y_tri.cpu() - torch.tensor(y_tv_seq)).abs().max())
+        u_cu = torch.tensor(u_tv, dtype=torch.complex128, device="cuda")
+        M_cu = torch.tensor(M_seq, dtype=torch.complex128, device="cuda")
+        y_tri = sequence_triton_forward(u_cu, M_cu, c_tv)
+        out["tv_triton_vs_numpy"] = float((y_tri.cpu() - torch.tensor(y_tv_seq)).abs().max())
 
-            go_cu = go_t.to("cuda")
-            Mr = _c2r_mat(M_cu).detach().requires_grad_(True)
-            ur = _c2r_vec(u_cu).detach().requires_grad_(True)
-            cr = torch.tensor([c_tv], device="cuda", dtype=torch.float64, requires_grad=True)
-            s = torch.zeros(B_tv, G_tv, 8, device="cuda", dtype=torch.float64)
-            outs = []
-            for n in range(L_tv):
-                s = torch.einsum("gij,bgj->bgi", Mr[n], s) + cr[0] * ur[:, n].view(B_tv, G_tv, 8)
-                outs.append(s.reshape(B_tv, 8 * G_tv))
-            y_ref_cu = torch.stack(outs, 1)
-            g_ur, g_Mr, g_cr = torch.autograd.grad(y_ref_cu, [ur, Mr, cr], _c2r_vec(go_cu))
-            dUr, dMr, dC = sequence_triton_backward(go_cu, u_cu, y_tri.detach(), M_cu, c_tv)
-            out["tv_triton_bwd"] = max(
-                float((dUr - g_ur).abs().max()),
-                float((dMr - g_Mr).abs().max()),
-                float((dC - g_cr).abs().max()),
-            )
-        except Exception as exc:
-            if type(exc).__name__ != "CalledProcessError":
-                raise
+        go_cu = go_t.to("cuda")
+        Mr = _c2r_mat(M_cu).detach().requires_grad_(True)
+        ur = _c2r_vec(u_cu).detach().requires_grad_(True)
+        cr = torch.tensor([c_tv], device="cuda", dtype=torch.float64, requires_grad=True)
+        s = torch.zeros(B_tv, G_tv, 8, device="cuda", dtype=torch.float64)
+        outs = []
+        for n in range(L_tv):
+            s = torch.einsum("gij,bgj->bgi", Mr[n], s) + cr[0] * ur[:, n].view(B_tv, G_tv, 8)
+            outs.append(s.reshape(B_tv, 8 * G_tv))
+        y_ref_cu = torch.stack(outs, 1)
+        g_ur, g_Mr, g_cr = torch.autograd.grad(y_ref_cu, [ur, Mr, cr], _c2r_vec(go_cu))
+        dUr, dMr, dC = sequence_triton_backward(go_cu, u_cu, y_tri.detach(), M_cu, c_tv)
+        out["tv_triton_bwd"] = max(
+            float((dUr - g_ur).abs().max()),
+            float((dMr - g_Mr).abs().max()),
+            float((dC - g_cr).abs().max()),
+        )
+    else:
+        out["skipped_no_cuda" if HAS_TRITON else "skipped_no_triton"] = 0.0
     return out
 
 
@@ -3546,6 +3571,7 @@ def _check_real_wrapper_procrustes() -> dict:
         "procrustes_su2": e_su2_fit,
     }
     if not HAS_TORCH:
+        out["skipped_no_torch"] = 0.0
         return out
 
     # 4. PyTorch RealSpinChiralityOperator 合同门禁、精度、梯度与序列传播
@@ -3736,42 +3762,92 @@ _AUDIT_CHECKS = (
     ("P45 实数等变包装与手性传感反演", "_check_real_wrapper_procrustes"),
 )
 
-_TRITON_CHECKS = {"_check_sequence_triton", "_check_chirality_conservation"}
+_OPTIONAL_CHECKS = {
+    "_check_sequence_grad": ("torch",),
+    "_check_sequence_triton": ("torch", "triton"),
+    "_check_analytic_adjoint": ("torch",),
+    "_check_chirality_conservation": ("torch",),
+}
+
+# 缺失项只按明确的检查项目和依赖名称豁免。内部导入或编译失败仍是失败。
+_OPTIONAL_PARTS = {
+    "_check_gradcheck": {"torch"},
+    "_check_sequence_triton": {"cuda"},
+    "_check_chirality_conservation": {"cuda", "triton"},
+    "_check_index_4d": {"scipy", "lattice"},
+    "_check_lattice_1d": {"lattice1d"},
+    "_check_domain_wall_1d": {"lattice1d"},
+    "_check_time_evolution": {"lattice1d"},
+    "_check_gauge_1d": {"lattice1d"},
+    "_check_fock_space": {"fock"},
+    "_check_sea_chiral_1d": {"lattice1d"},
+    "_check_pair_production_1d": {"lattice1d"},
+    "_check_gauge_backreaction": {"schwinger"},
+    "_check_massive_backreaction": {"schwinger"},
+    "_check_confinement_1d": {"kogut_susskind"},
+    "_check_ks_continuum": {"ks_lanczos"},
+    "_check_ks_omega": {"ks_omega", "ks_lanczos"},
+    "_check_axis_smoothness": {"torch"},
+    "_check_strang_time_dependent": {"torch", "cuda", "triton"},
+    "_check_real_wrapper_procrustes": {"torch"},
+}
+for _module in ("ks_ed", "ks_mps", "ks_photon", "ks_photon_weight", "ks_photon_mass",
+                "ks_dispersion", "ks_basis"):
+    _OPTIONAL_PARTS[f"_check_{_module}"] = {_module}
+
+
+def _audit_worst(detail: dict) -> float:
+    """逐项检查残差。只有明确跳过的检查可以不产生任何残差。"""
+    worst = None
+    for key, value in detail.items():
+        if key.startswith("skipped") or key.endswith("_magnitude"):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+            raise ValueError(f"{key} 缺少数值残差")
+        error = abs(float(value))
+        if not np.isfinite(error):
+            return float("inf")
+        worst = error if worst is None else max(worst, error)
+    if worst is not None:
+        return worst
+    if any(k.startswith("skipped") for k in detail):
+        return 0.0
+    raise ValueError("缺少有效残差")
 
 
 def run_physics_audit(verbose: bool = True) -> dict:
     """跑 P1–P45 全项物理自检。
 
-    缺可选依赖（torch / triton / CUDA 工具链）的项记 `skipped=True`，不算失败；
-    其余任何异常都记 `worst=inf`。返回 {项名: {"detail", "worst", "skipped"}}。
+    缺已知可选依赖时标注跳过，已执行的指标仍计入最大残差。
+    非有限残差、内部异常及未知跳过原因均令 worst=inf。
     """
     report = {}
     if verbose:
         print("=" * 96)
     for name, fn_name in _AUDIT_CHECKS:
         fn = globals().get(fn_name)
-        if fn is None:
-            report[name] = {"detail": {}, "worst": 0.0, "skipped": True,
-                            "exception": "缺少可选依赖（torch / triton），本项未注册"}
-            if verbose:
-                print(f"{name:<16} 跳过：缺少可选依赖（torch / triton）")
-            continue
         try:
-            r = fn()
+            if fn is None:
+                available = {"torch": HAS_TORCH, "triton": HAS_TRITON}
+                missing = [dep for dep in _OPTIONAL_CHECKS.get(fn_name, ()) if not available[dep]]
+                if not missing:
+                    raise RuntimeError(f"未注册检查函数 {fn_name}")
+                r = {f"skipped_no_{dep}": 0.0 for dep in missing}
+            else:
+                r = fn()
+                allowed = {f"skipped_no_{dep}" for dep in _OPTIONAL_PARTS.get(fn_name, ())}
+                unknown = [k for k in r if k.startswith("skipped") and k not in allowed]
+                if unknown:
+                    raise ValueError(f"未授权的跳过项 {unknown}")
+            worst = _audit_worst(r)
         except Exception as exc:
             kind = type(exc).__name__
-            excused = kind in ("ImportError", "ModuleNotFoundError") or (
-                kind == "CalledProcessError" and fn_name in _TRITON_CHECKS
-            )
-            report[name] = {"detail": {}, "worst": 0.0 if excused else float("inf"),
-                            "skipped": excused, "exception": f"{kind}: {exc}"}
+            report[name] = {"detail": {}, "worst": float("inf"),
+                            "skipped": False, "exception": f"{kind}: {exc}"}
             if verbose:
-                print(f"{name:<16} {'跳过' if excused else '失败'}：{kind}: {exc}")
+                print(f"{name:<16} 失败：{kind}: {exc}")
             continue
         skipped = any(k.startswith("skipped") for k in r)
-        errs = {k: v for k, v in r.items()
-                if not k.endswith("_magnitude") and not k.startswith("skipped")}
-        worst = max((abs(v) for v in errs.values()), default=0.0)
         report[name] = {"detail": r, "worst": worst, "skipped": skipped}
         if verbose:
             detail = ", ".join(f"{k}={v:.2e}" for k, v in r.items())

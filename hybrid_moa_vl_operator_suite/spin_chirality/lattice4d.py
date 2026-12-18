@@ -43,7 +43,9 @@ try:                                    # scipy 是可选依赖（extra: lattice
     from scipy.sparse.linalg import eigsh
 
     HAS_SCIPY = True
-except ImportError:                     # pragma: no cover
+except ModuleNotFoundError as exc:      # pragma: no cover
+    if exc.name != "scipy":
+        raise
     sp = None
     expm = None
     eigsh = None
@@ -107,7 +109,7 @@ def link_unit_residual(links) -> float:
 def build_kernel(N: int, links=None, m: float = 0.0, r: float = 1.0):
     """稀疏 Wilson–Dirac 核算符 A = D_W − 1（8N⁴ 维，SU(2) 色 × Dirac 4）。
 
-    正向 D_W(s, s+μ) = γ_μ U_μ(s)/2 − r/2；反向用**同一条链接**的共轭，
+    正向 D_W(s, s+μ) = (γ_μ − rI) ⊗ U_μ(s)/2；反向用**同一条链接**的共轭，
     因此 γ⁵Aγ⁵ = A† 精确成立（H = γ⁵A 厄米）。
     """
     _require_scipy()
@@ -124,8 +126,10 @@ def build_kernel(N: int, links=None, m: float = 0.0, r: float = 1.0):
             nb[si, mu] = ix[tuple(t)]
 
     Gam = np.array(GAMMA)
-    blk_f = np.einsum("mij,smab->smiajb", Gam, U).reshape(V, 4, 8, 8) / 2 - (r / 2) * I8
-    blk_b = -np.einsum("mij,smab->smiajb", Gam, U.conj().transpose(0, 1, 3, 2)).reshape(V, 4, 8, 8) / 2 - (r / 2) * I8
+    I4 = np.eye(4, dtype=complex)[None, :, :]
+    U_dag = U.conj().transpose(0, 1, 3, 2)
+    blk_f = np.einsum("mij,smab->smiajb", 0.5 * (Gam - r * I4), U).reshape(V, 4, 8, 8)
+    blk_b = np.einsum("mij,smab->smiajb", 0.5 * (-Gam - r * I4), U_dag).reshape(V, 4, 8, 8)
 
     a_idx = np.arange(8)
     Varr = np.arange(V)
@@ -251,16 +255,19 @@ def inertia(M: np.ndarray) -> int:
 
 # =============================================================== 指标主流程
 def index_by_schur(N: int, R: float = 2.5, thr: float = 0.18, eps: float = 1e-6,
-                   sign: int = +1, verbose: bool = False) -> dict:
+                   sign: int = +1, verbose: bool = False, *, max_core_sites: int = 640) -> dict:
     """FFT-Schur 惯性法：给出 FLSG 瞬子背景下的 4D 指标与其区间。
 
-    返回 dict：index、eta、核心维、两端是否一致、是否用 Lanczos 定符号。
+    返回实际使用的扰动界、核心维数、两端是否一致及是否需要细化或定符号。
+    稠密计算最多使用 max_core_sites 个站点，超出时显式报错。
     """
     _require_scipy()
     links = flsg_links(N, R, sign)
     strong = {k: (np.max(np.abs(U - I_LINK)) > thr) for k, U in links.items()}
     links_c = {k: (U if strong[k] else I_LINK) for k, U in links.items()}
     core = core_sites(strong, N)
+    if len(core) > max_core_sites:
+        raise ValueError(f"初始核心有 {len(core)} 个站点，超过上限 {max_core_sites}，请调大 thr")
     eta = eta_bound(links, strong, N)
 
     G5s = gamma5_matrix(N)
@@ -268,31 +275,87 @@ def index_by_schur(N: int, R: float = 2.5, thr: float = 0.18, eps: float = 1e-6,
     H_c = (G5s @ build_kernel(N, links_c)).tocsr()
     dim = H_0.shape[0]
     ix = {s: i for i, s in enumerate(itertools.product(range(N), repeat=4))}
-    idx = np.concatenate([8 * ix[s] + np.arange(8) for s in core])
-    E_C = (H_c - H_0)[idx][:, idx].toarray()
+    idx = (np.concatenate([8 * ix[s] + np.arange(8) for s in core])
+           if core else np.empty(0, dtype=np.int64))
+    E_C = (H_c - H_0)[idx][:, idx].toarray() if len(idx) else np.zeros((0, 0), complex)
     del H_0, H_c
+
+    def _schur_index_at(sig_val: float, core_s, E_mat) -> float:
+        if len(core_s) == 0:
+            return free_inertia(N, sig_val) - dim / 2.0
+        Gc = core_block(free_green(N, sig_val), core_s, N)
+        n_G = inertia(Gc)
+        M = np.linalg.inv(Gc) + E_mat
+        n_core = inertia(M)
+        del Gc, M
+        return free_inertia(N, sig_val) + n_core - n_G - dim / 2.0
 
     res = {}
     for sgn in (+1, -1):
         sig = sgn * (eta + eps)
-        Gc = core_block(free_green(N, sig), core, N)
-        n_G = inertia(Gc)
-        M = np.linalg.inv(Gc) + E_C
-        n_core = inertia(M)
-        del Gc, M
-        res[sgn] = free_inertia(N, sig) + n_core - n_G - dim / 2.0
+        res[sgn] = _schur_index_at(sig, core, E_C)
 
     resolved = None
-    if abs(res[+1] - res[-1]) >= 0.5:            # 区间不闭合：用 Lanczos 定窗口内符号
-        k_win = int(abs(res[+1] - res[-1])) + 2
-        Hsp = (G5s @ build_kernel(N, links)).tocsr()
-        vals, vecs = eigsh((Hsp @ Hsp).tocsr(), k=k_win, which="SA")
-        Msub = vecs.conj().T @ (Hsp @ vecs)
-        w = np.sort(np.linalg.eigvalsh((Msub + Msub.conj().T) / 2))
-        lo = max(abs(eta + eps), 0.0)
-        in_win = w[(w > -lo) & (w < lo)]
-        n_neg_H = int(round(res[-1] + dim / 2.0)) + int(np.sum(in_win < 0))
-        resolved = n_neg_H - dim / 2.0
+    if abs(res[+1] - res[-1]) >= 0.5:            # 区间不闭合：先自适应收紧阈值，否则用认证谱隙+Lanczos
+        # 按 η 使用的谱范数分批纳入弱链接。等强链接一起选取，
+        # 避免固定步长一跳越过可用核心，随后把整个格点矩阵稠密化。
+        groups = {}
+        for key, U in links.items():
+            if not strong[key]:
+                norm = round(float(np.linalg.norm(U - I_LINK, 2)), 12)
+                groups.setdefault(norm, []).append(key)
+        sites = set(core)
+        refined = False
+        for norm in sorted(groups, reverse=True):
+            batch = dict.fromkeys(groups[norm], True)
+            expanded = sites.union(core_sites(batch, N))
+            if len(expanded) > max_core_sites:
+                break
+            sites = expanded
+            strong.update(batch)
+            refined = True
+        if refined:
+            core = sorted(sites)
+            eta = eta_bound(links, strong, N)
+            links_c = {k: (U if strong[k] else I_LINK) for k, U in links.items()}
+            idx = np.concatenate([8 * ix[s] + np.arange(8) for s in core])
+            delta = G5s @ (build_kernel(N, links_c) - build_kernel(N))
+            E_C = delta[idx][:, idx].toarray()
+            del delta
+            res = {sgn: _schur_index_at(sgn * (eta + eps), core, E_C) for sgn in (+1, -1)}
+        if abs(res[+1] - res[-1]) < 0.5:
+            resolved = res[+1]
+        else:
+            lo = max(abs(eta + eps), 1e-6)
+            base_nneg = None
+            max_in_win = None
+            mu = 2.0 * lo
+            for mult in (2.0, 3.0, 4.0, 6.0):
+                mu_try = mult * lo
+                n_below = int(round(_schur_index_at(-(mu_try + lo), core, E_C) + dim / 2.0))
+                n_above = int(round(_schur_index_at(-(mu_try - lo), core, E_C) + dim / 2.0))
+                if n_below == n_above:
+                    mu = mu_try
+                    base_nneg = n_below
+                    n_top = int(round(_schur_index_at(+(mu_try + lo), core, E_C) + dim / 2.0))
+                    max_in_win = max(1, n_top - n_below)
+                    break
+
+            Hsp = (G5s @ build_kernel(N, links)).tocsr()
+            if base_nneg is not None:
+                k_win = min(max_in_win + 4, dim - 2)
+                if k_win > 8 * max_core_sites:
+                    raise RuntimeError(f"谱窗口过宽，无法在核心上限内判定指标，窗口维数 {k_win}")
+                vals, vecs = eigsh((Hsp @ Hsp).tocsr(), k=k_win, which="SA")
+                Msub = vecs.conj().T @ (Hsp @ vecs)
+                w = np.sort(np.linalg.eigvalsh((Msub + Msub.conj().T) / 2))
+                in_win = w[(w > -mu) & (w < 0.0)]
+                resolved = (base_nneg + int(len(in_win))) - dim / 2.0
+            else:
+                if N ** 4 > max_core_sites:
+                    raise RuntimeError("指标区间未闭合且未找到谱隙，完整矩阵超过核心上限")
+                w_all = np.linalg.eigvalsh(Hsp.toarray())
+                resolved = float(np.sum(w_all < 0)) - dim / 2.0
 
     ok = abs(res[+1] - res[-1]) < 0.5
     index = res[+1] if ok else (resolved if resolved is not None else res[+1])

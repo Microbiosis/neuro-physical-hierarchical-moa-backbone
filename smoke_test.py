@@ -185,7 +185,7 @@ def test_no_silent_skips():
 
     背景：spin_chirality 的 P17（3+1D 格点指标）与 P21/P22/P27/P34/P41/P43–P45
     在包形态下若子模块解析错误会静默返回 skipped_no_*。"""
-    importlib.import_module(f"{PKG}.spin_chirality.lattice4d")
+    lattice4d = importlib.import_module(f"{PKG}.spin_chirality.lattice4d")
 
     spin = importlib.import_module(f"{PKG}.spin_chirality.operator")
     skips = []
@@ -207,13 +207,19 @@ def test_no_silent_skips():
         r = fn()
         if isinstance(r, dict):
             for k, v in r.items():
-                # skipped_no_scipy 是合法的：scipy 是可选依赖，缺它就该跳过。
-                # skipped_no_lattice / skipped_no_* 才是 bug：模块找不到。
-                if k.startswith("skipped") and k != "skipped_no_scipy":
+                # 仅允许真实缺失的外部可选依赖，缺同族文件仍应失败。
+                if k == "skipped_no_scipy" and not lattice4d.HAS_SCIPY:
+                    continue
+                if k == "skipped_no_torch" and not spin.HAS_TORCH:
+                    continue
+                if k == "skipped_no_triton" and not spin.HAS_TRITON:
+                    continue
+                if k == "skipped_no_cuda" and spin.HAS_TORCH and not spin.torch.cuda.is_available():
+                    continue
+                if k.startswith("skipped"):
                     skips.append(f"{name}: {k}={v}")
-                elif not k.endswith("_magnitude") and not k.startswith("skipped"):
-                    if abs(float(v)) >= 1e-5:
-                        skips.append(f"{name}: {k}={v} >= 1e-5")
+                elif not k.endswith("_magnitude") and not abs(float(v)) < 1e-5:
+                    skips.append(f"{name}: {k}={v} 超差或非有限")
     if skips:
         raise RuntimeError("在包形态下被静默跳过或残差超标: " + "; ".join(skips))
     return "spin P17/P21/P22/P27/P34/P41/P43–P45 在包形态下真实执行（未静默跳过）"

@@ -14,7 +14,7 @@ P41 把基重写成 (mask, E)、让 T 成纯置换以后，`[H,T] = 0` 精确，
    最低态就是基态，取第二个）。不物化稠密矩阵：H 存成 (row, col, val) 三元组，matvec 用
    `np.bincount` 做；扇区基是轨道上的 Fourier 组合，Q†HQ 也是同一套三元组，于是纯 numpy、
    N 能到 18（dim = 1.4e5）。
-② `OMEGA_SCAN`：N = 16 上 6 个耦合的实测表（由根目录 `ks_omega_scan.py` 重算），
+② `OMEGA_SCAN`：N = 16 上 6 个耦合的实测表（用 `tests/check_spin_tables.py` 重算），
    以及从表里读出的两个判据——质量的连续极限与色散斜率。
 ③ `check_omega()`：P42 的判据，残差表。
 
@@ -210,12 +210,14 @@ def dispersion(N: int, g: float, m: float = 0.0, t: float = 0.5, Emax: int = 2,
             return mv_full(full)[colsel]
 
         ew = _lanczos(mv, len(colsel), k=max(nkeep, 2 if k < 1e-9 else 1), iters=iters)
+        if np.ndim(ew) != 1 or len(ew) < (2 if k < 1e-9 else 1) or not np.isfinite(ew).all():
+            raise ValueError(f"N={N}、g={g}、动量 {k} 的本征值缺失或非有限")
         picked[lab] = ew
         e0 = ew[0] if e0 is None else min(e0, ew[0])
     out = {}
     for lab, ew in picked.items():
         k = np.pi * lab[0] / lab[1]
-        w = (ew[1] if (k < 1e-9 and len(ew) > 1) else ew[0]) - e0
+        w = (ew[1] if k < 1e-9 else ew[0]) - e0
         kk = round(min(k, np.pi - k), 9)
         out.setdefault(kk, w)
     ks = np.array(sorted(out))
@@ -223,7 +225,7 @@ def dispersion(N: int, g: float, m: float = 0.0, t: float = 0.5, Emax: int = 2,
 
 
 # --------------------------------------------------------------------------
-# 记录的扫描表（N = 16；根目录 ks_omega_scan.py 重算）
+# 记录的扫描表（N = 16，可用 tests/check_spin_tables.py 重算）
 # --------------------------------------------------------------------------
 OMEGA_SCAN = {
     1.0: [0.7846470165687922, 0.8605235907643434, 1.0377038629518434,
@@ -241,8 +243,7 @@ OMEGA_SCAN = {
 }
 SCAN_N = 16
 # 折叠到 [0, π/2] 之后的动量网格：k = 2πj/16 与 π − k 合并
-SCAN_K = [0.0, float(2 * np.pi / 16), float(np.pi / 2),
-          float(2 * np.pi / 16 * 3), float(np.pi / 2)]
+SCAN_K = [2 * np.pi * j / SCAN_N for j in range(SCAN_N // 4 + 1)]
 
 
 def omega_scan(N: int = SCAN_N, xs=(1.0, 0.7, 0.5, 0.4, 0.3, 0.2), iters: int = 90,
@@ -254,7 +255,7 @@ def omega_scan(N: int = SCAN_N, xs=(1.0, 0.7, 0.5, 0.4, 0.3, 0.2), iters: int = 
         out[float(x)] = [float(w) for w in ws]
         if verbose:
             print(f"  x={x:.2f} 扇区 {nsec}  " +
-                  " ".join(f"{k:.3f}:{w:.6f}" for k, w in zip(ks, ws)), flush=True)
+                  " ".join(f"{k:.3f}:{w:.6f}" for k, w in zip(ks, ws, strict=True)), flush=True)
     return out
 
 
@@ -291,7 +292,7 @@ def extrapolate(table: dict | None = None, key: str = "mass", xs_max: float = 0.
 # (x, N) 二维表：有限尺寸与格点间距分开看
 # --------------------------------------------------------------------------
 # gap(x, N)（t = 0.5、Emax = 2、m = 0；k = 0 扇区的 E₁ − E₀）。
-# 复现：根目录 `python ks_omega_scan.py --2d`（N = 18 那一列约 100 s）。
+# 复现：根目录 `python -B tests/check_spin_tables.py`。
 GAP_2D_NS = (8, 10, 12, 14, 16, 18)
 GAP_2D = {
     1.0: [0.783990834490, 0.784529642449, 0.784626211005,
@@ -313,7 +314,9 @@ GAP_2D = {
 
 def gap_2d(N: int, x: float, iters: int = 90) -> float:
     """只解 k = 0 扇区的 gap（比 `dispersion` 快 8 倍：一个扇区而不是八个）。"""
-    _k, w, _n = dispersion(N, x, iters=iters, kmax=0.0)
+    k, w, nsec = dispersion(N, x, iters=iters, kmax=0.0)
+    if nsec != 1 or np.shape(k) != (1,) or k[0] != 0 or np.shape(w) != (1,) or not np.isfinite(w[0]):
+        raise ValueError(f"N={N}、x={x} 的零动量能隙无效")
     return float(w[0])
 
 
@@ -336,7 +339,7 @@ def joint_fit(table: dict | None = None, ns=GAP_2D_NS) -> dict:
     table = GAP_2D if table is None else table
     rows, y = [], []
     for x, vals in table.items():
-        for n, g in zip(ns, vals):
+        for n, g in zip(ns, vals, strict=True):
             rows.append((x, float(n)))
             y.append(float(g) / x)          # G(x, N) = gap / x
     y = np.array(y)
@@ -397,16 +400,18 @@ def _dense_reference(N: int, g: float, m: float = 0.0, t: float = 0.5, Emax: int
     H, states, index = _kb.build_h(N, g, m, t, Emax)
     labels, U = _kb.momentum_sectors(N, states, index)
     codes = _kb._label_codes([tuple(x) for x in labels])
-    w = np.linalg.eigvalsh(H)
+    w = _finite_row("稠密参考全谱", np.linalg.eigvalsh(H), len(H))
     e0 = w[0]
     out = {}
     for code in sorted(set(codes.tolist())):
         sel = np.where(codes == code)[0]
         Uk = U[:, sel]
-        ew = np.linalg.eigvalsh(Uk.conj().T @ H @ Uk)
+        ew = _finite_row("稠密参考扇区", np.linalg.eigvalsh(Uk.conj().T @ H @ Uk), len(sel))
         lab = labels[sel[0]]
         k = np.pi * lab[0] / lab[1]
-        ww = (ew[1] if (k < 1e-9 and len(ew) > 1) else ew[0]) - e0
+        if k < 1e-9 and len(ew) < 2:
+            raise ValueError("稠密参考的零动量扇区缺少激发态")
+        ww = (ew[1] if k < 1e-9 else ew[0]) - e0
         out.setdefault(round(min(k, np.pi - k), 9), ww)
     ks = np.array(sorted(out))
     return ks, np.array([out[k] for k in ks]), H, states, index, U, labels
@@ -425,44 +430,94 @@ def _field_weights(N: int, g: float, m: float = 0.0, t: float = 0.5, Emax: int =
     return w, tot, rule
 
 
+def _finite_row(label, values, size):
+    """先查形状及有限性，再比较。禁止截短行或让 NaN 参与最大值归约。"""
+    row = np.asarray(values)
+    if row.shape != (size,) or row.dtype.kind not in "iuf" or not np.isfinite(row).all():
+        raise ValueError(f"{label} 需要 {size} 个有限实数，实际形状为 {row.shape}")
+    return row
+
+
+def _check_grid(label, n, k):
+    expected = 2 * np.pi * np.arange(n // 4 + 1) / n
+    actual = _finite_row(label, k, expected.size)
+    # 求解器将折叠后的动量取到小数点后九位。
+    if np.max(np.abs(actual - expected)) >= 1e-9:
+        raise ValueError(f"{label} 动量与 N={n} 的折叠网格不一致")
+
+
+def _checked_spectrum(n, x):
+    k, w, sectors = dispersion(n, x)
+    label = f"色散 N={n}、x={x}"
+    if sectors != n // 2:
+        raise ValueError(f"{label} 只求解了 {sectors} 个扇区")
+    _check_grid(label, n, k)
+    return _finite_row(label, w, n // 4 + 1)
+
+
+def _check_spectra():
+    """每个尺寸只求解一次。退出后释放稠密参考矩阵，再开始大尺寸扫描。"""
+    err, spectra = 0., {}
+    for n in (8, 12):
+        kd, wd, h, _, _, u, labels = _dense_reference(n, 1.)
+        _check_grid("稠密参考", n, kd)
+        ref = _finite_row(f"稠密参考 N={n}", wd, n // 4 + 1)
+        spectra[n] = _checked_spectrum(n, 1.)
+        err = max(err, float(np.max(np.abs(ref - spectra[n]))))
+    # 两个尺寸的末点均为 π/2，已核对网格和长度。
+    w8, w12 = spectra[8], spectra[12]
+    if w12[-1] <= 0:
+        raise ValueError("N=12 的 π/2 参考能隙必须为正")
+    fin = float(abs(w8[-1] - w12[-1]) / w12[-1])
+
+    # N=12 的六个扇区用整数编号配对，不能因舍入或缺项而跳过一对。
+    codes = _kb._label_codes([tuple(x) for x in labels])
+    raw = {}
+    for code in np.unique(codes):
+        sel = np.flatnonzero(codes == code)
+        m, length = labels[sel[0]]
+        if length <= 0 or (6 * m) % length:
+            raise ValueError("N=12 的动量标签无效")
+        j = int(6 * m // length)
+        block = u[:, sel]
+        raw[j] = float(np.linalg.eigvalsh(block.conj().T @ h @ block)[0])
+    if set(raw) != set(range(6)) or not np.isfinite(list(raw.values())).all():
+        raise ValueError("N=12 的折叠对照缺少扇区或含非有限值")
+    pair_err = max(abs(raw[j] - raw[6 - j]) for j in (1, 2))
+    return err, fin, pair_err, w8[0]
+
+
+def _check_tables():
+    xs = (1., .7, .5, .4, .3, .2)
+    ns = (8, 10, 12, 14, 16, 18)
+    if SCAN_N != 16 or set(OMEGA_SCAN) != set(xs):
+        raise ValueError("OMEGA_SCAN 应覆盖 N=16 的六个耦合值")
+    if tuple(GAP_2D_NS) != ns or set(GAP_2D) != {*xs, .25}:
+        raise ValueError("GAP_2D 应覆盖七个耦合值和六个格点尺寸")
+    _check_grid("SCAN_K", SCAN_N, SCAN_K)
+    err = gap_err = 0.
+    for x, row in OMEGA_SCAN.items():
+        expected = _finite_row(f"OMEGA_SCAN x={x}", row, len(SCAN_K))
+        actual = _checked_spectrum(SCAN_N, x)
+        err = max(err, float(np.max(np.abs(actual - expected))))
+    for x, row in GAP_2D.items():
+        expected = _finite_row(f"GAP_2D x={x}", row, len(ns))
+        actual = _finite_row(f"能隙 x={x}", [gap_2d(n, x) for n in ns], len(ns))
+        gap_err = max(gap_err, float(np.max(np.abs(actual - expected))))
+    return err, gap_err
+
+
 def check_omega() -> dict:
     """P42：动量分辨的光子色散 ω(k)（`ks_omega.py`）。
 
     判据全部是残差（< 1e-5 才算过）；只作读数的以 `_magnitude` 结尾。
     """
     out = {}
-    # ① Lanczos + 三元组 vs 稠密 ED（同一个 H，两条独立实现）
-    err = 0.0
-    for N in (8, 12):
-        kd, wd, *_ = _dense_reference(N, 1.0)
-        kn, wn, _ = dispersion(N, 1.0)
-        m = min(len(kd), len(kn))
-        err = max(err, float(np.abs(np.array(wd[:m]) - np.array(wn[:m])).max()))
+    # ① 至 ③ 同时核对扇区谱、有限尺寸和布里渊区折叠。
+    err, fin, pair_err, gap8 = _check_spectra()
     out["扇区谱 vs 稠密 ED（N=8/12, g=1）"] = err
-
-    # ② 有限尺寸：同一个 k = π/2 在两个尺寸上（N=8 与 N=12）
-    k8, w8, _ = dispersion(8, 1.0)
-    k12, w12, _ = dispersion(12, 1.0)
-    i8 = int(np.argmin(np.abs(k8 - np.pi / 2)))
-    i12 = int(np.argmin(np.abs(k12 - np.pi / 2)))
-    fin = float(abs(w8[i8] - w12[i12]) / w12[i12])
     out["有限尺寸 ω(π/2) 偏差 > 2e-3（0/1）"] = 0.0 if fin < 2e-3 else 1.0
     out["有限尺寸 ω(π/2)：N=8 vs N=12（相对）_magnitude"] = fin
-
-    # ③ BZ 折叠：E(k) = E(π − k)（N = 12 的 k 与 π − k 是两个不同扇区）
-    kd, wd, H, states, index, U, labels = _dense_reference(12, 1.0)
-    codes = _kb._label_codes([tuple(x) for x in labels])
-    raw = {}
-    for code in sorted(set(codes.tolist())):
-        sel = np.where(codes == code)[0]
-        lab = labels[sel[0]]
-        raw[round(np.pi * lab[0] / lab[1], 9)] = float(
-            np.linalg.eigvalsh(U[:, sel].conj().T @ H @ U[:, sel])[0])
-    e0 = min(raw.values())
-    pair_err = 0.0
-    for k, val in raw.items():
-        if k <= np.pi / 2 + 1e-9 and (round(np.pi - k, 9) in raw):
-            pair_err = max(pair_err, abs((val - e0) - (raw[round(np.pi - k, 9)] - e0)))
     out["BZ 折叠 E(k)=E(π−k)（N=12）"] = pair_err
 
     # ④ 电场求和规则：Σ_n |<n|E_x|0>|² = <E_x²>
@@ -486,16 +541,11 @@ def check_omega() -> dict:
         out["skipped_no_ks_lanczos"] = 0.0
     else:
         gap35 = float(_lan.gap_lanczos(8, 1.0)["gap"])
-        out["ω(0) vs P35 的 gap 之差（N=8, x=1）_magnitude"] = abs(w8[0] - gap35) / gap35
+        out["ω(0) vs P35 的 gap 之差（N=8, x=1）_magnitude"] = abs(gap8 - gap35) / gap35
 
-    # ⑦ 表内两行现场复现（N = 16）
-    rep = 0.0
-    for x in (1.0, 0.2):
-        _k, ws, _n = dispersion(SCAN_N, x)
-        row = OMEGA_SCAN[x]
-        n = min(len(ws), len(row))
-        rep = max(rep, float(np.abs(ws[:n] - np.array(row[:n])).max()))
-    out["OMEGA_SCAN 表复现（N=16，x=1.0/0.2）"] = rep
+    # ⑦ 逐点重算 30 个色散值和 42 个能隙值。
+    rep, rep2 = _check_tables()
+    out["OMEGA_SCAN 表复现（N=16，6×5）"] = rep
 
     # ⑧ 斜率随 x → 0 单调趋 1
     zs = z_local()
@@ -523,9 +573,7 @@ def check_omega() -> dict:
     out["1/√π_magnitude"] = SQRT_PI_INV
 
     # ⑩ (x, N) 二维：表复现 + 六种联合拟合
-    rep2 = max(abs(gap_2d(14, 0.5) - GAP_2D[0.5][GAP_2D_NS.index(14)]),
-               abs(gap_2d(12, 0.2) - GAP_2D[0.2][GAP_2D_NS.index(12)]))
-    out["GAP_2D 表复现（x=0.5/N=14、x=0.2/N=12）"] = float(rep2)
+    out["GAP_2D 表复现（7×6）"] = rep2
     ms = model_selection()
     a0 = ms["A0"]
     out["x² 项在两种有限尺寸处理下变号（0/1）"] = 0.0 if ms["x2_sign_flips"] else 1.0
@@ -537,9 +585,12 @@ def check_omega() -> dict:
     out["x² 系数（1/N² 处理）_magnitude"] = ms["x2_n2"][0]
     out["x² 系数（exp 处理）_magnitude"] = ms["x2_exp"][0]
     out["六种形式全收的散布_magnitude"] = ms["spread_all6"]
-    for k, nm in zip(("1/N²", "1/N", "exp"), _CORE_FORMS):
+    for k, nm in zip(("1/N²", "1/N", "exp"), _CORE_FORMS, strict=True):
         out[f"  A0[{k}]_magnitude"] = float(ms["joint"][nm]["A0"])
         out[f"  A0[{k}] 误差_magnitude"] = float(ms["joint"][nm]["err"])
+    for key, value in out.items():
+        if not np.isfinite(value):
+            raise ValueError(f"P42 的 {key} 非有限")
     return out
 
 
