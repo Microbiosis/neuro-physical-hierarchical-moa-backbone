@@ -1816,6 +1816,46 @@ if HAS_TORCH:
             )
 
 
+    def _stokes_pair(sx: torch.Tensor, sy: torch.Tensor, offset: float = 0.0):
+        """在求方向和相位前处理未定义的偏振，避免对零半径求导。"""
+        dtype = torch.float64 if sx.dtype == torch.float64 else torch.float32
+        x, y = sx.to(dtype) + offset, sy.to(dtype)
+        if sx.dtype == torch.float16:
+            # 半精度投影的反向也会写回半精度。半径小于最小正规数时，
+            # 沿用原点的固定方向和零方向梯度，其余位置保留真实导数。
+            zero = x.square() + y.square() < torch.finfo(torch.float16).tiny ** 2
+        else:
+            zero = (x == 0) & (y == 0)
+        return x.masked_fill(zero, 1.0), y.masked_fill(zero, 0.0)
+
+
+    def _stokes_half_phase(sx: torch.Tensor, sy: torch.Tensor, *, offset: float = 0.0):
+        """半角相位与单位方向共用同一回退条件。"""
+        x, y = _stokes_pair(sx, sy, offset)
+        return 0.5 * torch.atan2(y, x)
+
+
+    def _stokes_unit_coeffs(sx: torch.Tensor, sy: torch.Tensor, eps: float = 1e-8,
+                            *, offset: float = 0.0):
+        """Return unit Stokes coefficients with a deterministic zero-vector limit.
+
+        The epsilon keeps the first normalization finite at the origin; the second
+        normalization restores c2^2+s2^2=1 so the induced squeezing matrix is exactly
+        symplectic in real arithmetic.
+        """
+        sx, sy = _stokes_pair(sx, sy, offset)
+        norm = torch.sqrt(sx * sx + sy * sy + eps)
+        c2 = sx / norm
+        s2 = sy / norm
+        # 原点无唯一方向。先保护开方，再选固定方向，约定此处的回退梯度为零。
+        unit_sq = c2 * c2 + s2 * s2
+        zero = unit_sq == 0
+        safe_unit = torch.sqrt(unit_sq.masked_fill(zero, 1.0))
+        c2 = (c2 / safe_unit).masked_fill(zero, 1.0)
+        s2 = (s2 / safe_unit).masked_fill(zero, 0.0)
+        return c2, s2
+
+
     class GaussianQuantumOpticsZPEBlock(nn.Module):
         """
         Genuine Continuous-Variable Gaussian Quantum Optics & Open-System Langevin FDT
@@ -1868,11 +1908,20 @@ if HAS_TORCH:
             use_triton: bool = True,
         ) -> Tuple[torch.Tensor, Dict[str, float]]:
             B, L, _ = x.shape
+            # 自动混合精度下，先将投影结果量化再升精度，反向仍会经过半精度。
+            # 输入和权重均为单精度时，仅令这次投影保留单精度。
+            if (x.dtype == self.drive_proj.weight.dtype == torch.float32
+                    and torch.is_autocast_enabled(x.device.type)
+                    and torch.get_autocast_dtype(x.device.type) == torch.float16):
+                with torch.autocast(x.device.type, enabled=False):
+                    drives = self.drive_proj(x)
+            else:
+                drives = self.drive_proj(x)
             (
                 uq_r, up_r, dg_r, ef_r,
                 r_raw, sx_r, sy_r,
                 rh_raw, sxh_r, syh_r,
-            ) = self.drive_proj(x).chunk(10, dim=-1)
+            ) = drives.chunk(10, dim=-1)
 
             acc_dtype = torch.float64 if uq_r.dtype == torch.float64 else torch.float32
             uq_in = uq_r.to(acc_dtype)
@@ -1894,11 +1943,7 @@ if HAS_TORCH:
                 # Stage A: Phase-wrap-free Stokes-vector symplectic pre-conditioning S(r_hom, theta_hom) in Sp(2, R)
                 # Allows up to ±17.4 dB (|r| <= 2.0) un-squeezing of anisotropic noise prior to cavity scan
                 r_hom = 2.0 * torch.tanh(rh_raw.to(acc_dtype))
-                sxh = sxh_r.to(acc_dtype) + 1e-4
-                syh = syh_r.to(acc_dtype)
-                inv_nh = 1.0 / torch.sqrt(sxh * sxh + syh * syh + 1e-8)
-                c2_h = sxh * inv_nh
-                s2_h = syh * inv_nh
+                c2_h, s2_h = _stokes_unit_coeffs(sxh_r, syh_r, offset=1e-4)
                 cr_h = torch.cosh(r_hom)
                 sr_h = torch.sinh(r_hom)
                 s00_h = cr_h - sr_h * c2_h
@@ -1910,7 +1955,7 @@ if HAS_TORCH:
                 # Stage B: Sub-threshold OPO stability guarantee: lambda * exp(|r_step|) < 1
                 r_max = (self.config.max_squeezing_frac * gam * self.config.dt_step).view(1, 1, -1).clamp(max=0.45)
                 r_step = r_max * torch.tanh(r_raw.to(acc_dtype))
-                theta = 0.5 * torch.atan2(sy_r.to(acc_dtype), sx_r.to(acc_dtype) + 1e-4)
+                theta = _stokes_half_phase(sx_r, sy_r, offset=1e-4)
                 ef = ef_r.to(acc_dtype)
 
             # Initialize in exact pure vacuum state |0>: r_0 = 0, Sigma_0 = (hbar / 2) * I_2

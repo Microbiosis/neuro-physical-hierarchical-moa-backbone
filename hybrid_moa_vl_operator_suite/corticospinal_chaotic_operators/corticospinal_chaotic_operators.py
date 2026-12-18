@@ -498,7 +498,7 @@ if HAS_TRITON:
         GradIU_ptr, GradIV_ptr, GradIW_ptr,     # [B, L, D] forcing input grads
         GradU0_ptr, GradV0_ptr, GradW0_ptr,     # [B, D] initial state grads
         GradA_ptr, GradB_ptr, GradC_ptr, GradKTdas_ptr, GradGAxon_ptr,
-        GradTauP_ptr, GradTauA_ptr,             # [D] atomic-accumulated parameter grads
+        GradTauP_ptr, GradTauA_ptr,             # [B, D] 每个样本的参数梯度
         stride_b, stride_l, stride_bd,
         L,
         D_MODEL: tl.constexpr,
@@ -514,7 +514,7 @@ if HAS_TRITON:
         Single-Launch Exact Reverse-Time Delay Adjoint Kernel for the Delayed
         Cortico-Bulbo-Spinal Chaotic DDE. Computes exact analytical gradients w.r.t.
         all 13 inputs & parameters (including continuous delays `tau_p`, `tau_a`)
-        with zero cross-time race conditions and 1 final atomic reduction per channel.
+        with per-sample parameter gradients reduced across the batch after the kernel.
         """
         pid_b = tl.program_id(0)
         pid_d = tl.program_id(1)
@@ -796,18 +796,18 @@ if HAS_TRITON:
             lam_v = tot_v + g_vp + g_v1
             lam_w = tot_w + g_wp + g_w1
 
-        # Store initial state gradients and atomic-reduce per-channel param grads across B
+        # 每个样本写入独立行，跨批次的求和留给调用方。
         tl.store(GradU0_ptr + bd_off, (lam_u + acc_u0).to(GradU0_ptr.dtype.element_ty), mask=mask)
         tl.store(GradV0_ptr + bd_off, (lam_v + acc_v0).to(GradV0_ptr.dtype.element_ty), mask=mask)
         tl.store(GradW0_ptr + bd_off, (lam_w + acc_w0).to(GradW0_ptr.dtype.element_ty), mask=mask)
 
-        tl.atomic_add(GradA_ptr + offs_d, acc_a.to(GradA_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradB_ptr + offs_d, acc_b.to(GradB_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradC_ptr + offs_d, acc_c.to(GradC_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradKTdas_ptr + offs_d, acc_ktdas.to(GradKTdas_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradGAxon_ptr + offs_d, acc_gaxon.to(GradGAxon_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradTauP_ptr + offs_d, acc_taup.to(GradTauP_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradTauA_ptr + offs_d, acc_taua.to(GradTauA_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradA_ptr + bd_off, acc_a.to(GradA_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradB_ptr + bd_off, acc_b.to(GradB_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradC_ptr + bd_off, acc_c.to(GradC_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradKTdas_ptr + bd_off, acc_ktdas.to(GradKTdas_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradGAxon_ptr + bd_off, acc_gaxon.to(GradGAxon_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTauP_ptr + bd_off, acc_taup.to(GradTauP_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTauA_ptr + bd_off, acc_taua.to(GradTauA_ptr.dtype.element_ty), mask=mask)
 
 else:
     def persistent_corticospinal_dde_fwd_kernel(*args, **kwargs):
@@ -1598,13 +1598,8 @@ if HAS_TORCH:
                 g_v0 = torch.empty_like(v0_c)
                 g_w0 = torch.empty_like(w0_c)
 
-                grad_a = torch.zeros_like(a_c, dtype=acc_dt)
-                grad_b = torch.zeros_like(b_c, dtype=acc_dt)
-                grad_c = torch.zeros_like(c_c, dtype=acc_dt)
-                grad_k = torch.zeros_like(k_c, dtype=acc_dt)
-                grad_g = torch.zeros_like(g_c, dtype=acc_dt)
-                grad_tp = torch.zeros_like(tp_c, dtype=acc_dt)
-                grad_ta = torch.zeros_like(ta_c, dtype=acc_dt)
+                # 每个批样本独立写回七组梯度，再沿批次维归约，避免并发原子加法的顺序漂移。
+                partials = torch.empty((7, B, D), device=dev, dtype=acc_dt)
 
                 block_d = min(triton.next_power_of_2(D), 128)
                 grid = (B, triton.cdiv(D, block_d))
@@ -1615,12 +1610,13 @@ if HAS_TORCH:
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                     ad_u, ad_v, ad_w,
                     g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
-                    grad_a, grad_b, grad_c, grad_k, grad_g, grad_tp, grad_ta,
+                    *partials.unbind(0),
                     L * D, D, D, L,
                     D_MODEL=D, dt_step=ctx.dt_step, eps_con=ctx.eps_con,
                     ctrl_sat=ctx.ctrl_sat, lambda_con=ctx.lambda_con,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                grad_a, grad_b, grad_c, grad_k, grad_g, grad_tp, grad_ta = partials.sum(dim=1)
                 return (
                     g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
                     grad_a.to(a_c.dtype), grad_b.to(b_c.dtype), grad_c.to(c_c.dtype),

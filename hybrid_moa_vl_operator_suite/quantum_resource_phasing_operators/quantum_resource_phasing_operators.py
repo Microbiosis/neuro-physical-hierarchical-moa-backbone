@@ -1201,19 +1201,12 @@ if HAS_TORCH:
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact singularity-free SO(3) Rodrigues rotation R(v) r in PyTorch."""
         s = vx * vx + vy * vy + vz * vz
-        small = s < 1.0e-4
-        s_safe = torch.where(small, torch.ones_like(s), s)
-        th = torch.sqrt(s_safe)
-        alpha = torch.where(
-            small,
-            1.0 - s * (1.0 / 6.0) + s * s * (1.0 / 120.0) - s * s * s * (1.0 / 5040.0),
-            torch.sin(th) / th,
-        )
-        beta = torch.where(
-            small,
-            0.5 - s * (1.0 / 24.0) + s * s * (1.0 / 720.0) - s * s * s * (1.0 / 40320.0),
-            (1.0 - torch.cos(th)) / s_safe,
-        )
+        # 先保护开方的输入，避免零轴处反传 0 × ∞。一次项由下方叉积给出。
+        zero = s == 0
+        th = torch.sqrt(s.masked_fill(zero, 1.0)).masked_fill(zero, 0.0)
+        # torch.sinc(x) = sin(pi*x)/(pi*x), including sinc(0)=1.
+        alpha = torch.sinc(th / torch.pi)
+        beta = 0.5 * torch.sinc(th / (2.0 * torch.pi)) ** 2
         ax = vy * rz - vz * ry
         ay = vz * rx - vx * rz
         az = vx * ry - vy * rx
