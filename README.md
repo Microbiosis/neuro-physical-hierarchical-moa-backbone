@@ -1,19 +1,15 @@
 # Neuro-Physical Hierarchical MoA Backbone
 
-**Hybrid MoA Vision-Language & Tri-ISA Self-Bootstrapping Operator Suite** — 46 standalone
-neural operator and infrastructure modules covering physical, neurobiological, computer-architecture,
-numerical and distributed domains. Each module is independently importable and runnable;
-there is no orchestrator layer — the operators are the deliverable.
+**Hybrid MoA Vision-Language & Tri-ISA Self-Bootstrapping Operator Suite** 提供 46 个神经算子与基础设施模块，覆盖物理、神经动力学、计算机体系结构、数值计算与分布式训练。22 个模块可单文件导入，另外 24 个模块随 `spin_chirality/` 或 `payload/` 整族导入。项目交付算子库，不包含统一编排层。
 
 Core domain modules ship four layers (dataclass config, deterministic NumPy analytical
 kernels, `torch.nn.Module` operators, and fused `autograd.Function` / `@triton.jit`
 implementations), plus **12 first-principles non-Transformer physical/neurodynamic blocks**
-with persistent-SRAM zero-atomic Triton kernels and **5 upgraded trainable PDE/distributed
+with persistent-SRAM Triton kernels and **5 upgraded trainable PDE/distributed
 infrastructure `nn.Module` layers**. Every single one of the 46 modules is importable even
 without torch installed (fallback stubs raise a clear `ImportError` only when instantiated).
 
-Totals: **46 operator/infrastructure modules** plus the 5-dimensional independence audit (819 lines),
-26 package `__init__.py` initializers (577 lines), and 1 `__main__.py` entry (20 lines) — 74 `.py` files, **64,967 lines** in total (organized into 25 subpackages, **429 public exports**, **167 `@triton.jit` GPU kernels** with **165/167 live-wired**); a clean-room smoke test covers **16 checks**.
+算子包包含 46 个实现模块、1 个五维审计脚本、26 个 `__init__.py` 和 1 个 `__main__.py`，合计 74 个 Python 文件、65,478 行。本次启用 PyTorch 的环境导出 430 个符号。源码中 167 个 `@triton.jit` 定义包括 116 个有显式启动点的内核、49 个仅被直接调用的辅助函数和 2 个未见调用的定义。详见[算子清单](docs/OPERATOR_MAP.md)和[算子问题与复验记录](docs/OPERATOR_ISSUES.md)。
 
 ---
 
@@ -26,22 +22,22 @@ Totals: **46 operator/infrastructure modules** plus the 5-dimensional independen
 ├── README.md                                 本文件
 ├── docs/assets/                              两张架构演化蓝图 PNG
 └── hybrid_moa_vl_operator_suite/             算子包（Python package）
-    ├── __init__.py                           递归子包动态初始化（零硬编码表）→ 429 个公开导出
+    ├── __init__.py                           递归子包动态初始化（零硬编码表）→ 430 个公开导出
     ├── README.md                             包内说明（子目录版本文档）
     ├── audit/
-    │   └── operator_independence_verification.py   五维独立性审计（819 行）
+    │   └── operator_independence_verification.py   五维独立性审计（946 行）
     ├── quantum_resource_phasing_operators/
-    │   └── quantum_resource_phasing_operators.py   量子资源相位 + Lindblad-Bloch CPTP 通道（2,309 行）
+    │   └── quantum_resource_phasing_operators.py   量子资源相位 + Lindblad-Bloch CPTP 通道（2,302 行）
     ├── cpu_gpu_self_bootstrapping_operators/
     │   └── cpu_gpu_self_bootstrapping_operators.py Tri-ISA 自举 + 隐式不动点 IFT/Roofline（3,347 行）
     ├── moa_operators/
-    │   └── moa_operators.py                        系统级 MoA + 块稀疏 FlashAttention + 图文融合（2,360 行）
+    │   └── moa_operators.py                        系统级 MoA + 块稀疏 FlashAttention + 图文融合（2,391 行）
     ├── sleep_subconscious_neuro_operators/
     │   └── sleep_subconscious_neuro_operators.py   睡眠/潜意识 + Wake-Sleep CLS 持续学习（2,315 行）
     ├── moa_triton_kernels/
     │   └── moa_triton_kernels.py                   Triton 内核 + tile 模拟器（800 行）
     ├── vacuum_zpe_fluctuation_operators/
-    │   └── vacuum_zpe_fluctuation_operators.py     真空零点能 + 高斯量子光学 Sp(2,R) 压缩态（2,667 行）
+    │   └── vacuum_zpe_fluctuation_operators.py     真空零点能 + 高斯量子光学 Sp(2,R) 压缩态（2,712 行）
     ├── spin_chirality/                             自旋手性拓扑算子族（P1–P45，15 个模块 + __init__.py + __main__.py）
     ├── payload/                                    病毒宿主载荷算子族（9 个模块，基于 payload_core）
     └── … 其余 16 个单算子子包（共 25 个子包：24 个算子子包 + audit/）
@@ -75,29 +71,29 @@ together with four further independence dimensions).
 | Module | Domain | Lines |
 |---|---|---|
 | `cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py` | Tri-ISA CPU + SIMT GPU 自举 + **`ImplicitFixedPointRooflineBlock`**（SRAM Newton-Raphson 隐式不动点 + $O(1)$ 精确 IFT 伴随 + 实时 Roofline 调度） | 3,347 |
-| `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 量子资源相位（Stage I.C）+ **`LindbladBlochResourceBlock`**（精确 Strang 分裂 CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） | 2,309 |
-| `audit/operator_independence_verification.py` | 五维算子独立性审计（隔离 / 表示独立 / 梯度子空间 / 参数交叉灵敏 / 不可替代贡献）；文件隔离覆盖 46 个模块，五维独立性分析覆盖 14 个领域算子 | 819 |
+| `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 量子资源相位（Stage I.C）+ **`LindbladBlochResourceBlock`**（精确 Strang 分裂 CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） | 2,302 |
+| `audit/operator_independence_verification.py` | 五维审计覆盖 46 个模块的隔离导入，以及 14 路算子的前向表示、输入梯度、固定扰动和合成目标恢复 | 946 |
 | `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | Borbély/SHY/类淋巴/SWR-PGO + **`WakeSleepConsolidationOp`**（CA3 快记忆 + 生成式梦境回放 CLS 持续学习） | 2,315 |
-| `moa_operators/moa_operators.py` | 系统级 MoA：异构 proposer / **块稀疏 FlashAttention Triton 核（跳过非激活块 HBM）** / 聚合 + 跨模态图文融合 | 2,360 |
-| `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 皮质-脊髓混沌通路 + **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE + 轴突传导延迟） | 2,382 |
+| `moa_operators/moa_operators.py` | 系统级 MoA：异构 proposer / **块稀疏 FlashAttention Triton 核（跳过非激活块 HBM）** / 聚合 + 跨模态图文融合 | 2,391 |
+| `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 皮质-脊髓混沌通路 + **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE + 轴突传导延迟） | 2,378 |
 | `spinal_cord_pathway_operators/spinal_cord_pathway_operators.py` | 脊髓节段通路 + **`SpinalCPGReflexODEBlock`**（5 态 Matsuoka 半中枢 CPG + Ia 交互抑制 + Renshaw + 背角 PAD ETD2-RK ODE） | 2,213 |
-| `vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py` | 真空零点能下限/Casimir/Schwinger + **`GaussianQuantumOpticsZPEBlock`**（$Sp(2,\mathbb{R})$ 辛压缩协方差演化与不确定性下界） | 2,667 |
+| `vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py` | 真空零点能下限/Casimir/Schwinger + **`GaussianQuantumOpticsZPEBlock`**（$Sp(2,\mathbb{R})$ 辛压缩协方差演化与不确定性下界） | 2,712 |
 | `baryogenesis_parity_operators/baryogenesis_parity_operators.py` | 宇称不守恒/CKM + **`ChiralBoltzmannBaryogenesisBlock`**（Sakharov 三条件手性 Boltzmann 输运方程） | 2,351 |
 | `supermembrane_spacetime_operators/supermembrane_spacetime_operators.py` | 11 维超膜 DBI/RSKK + **`SymplecticRelativisticBraneBlock`**（相对论 DBI 膜辛 Störmer-Verlet 场演化） | 2,471 |
 | `quantum_tidal_operators/quantum_tidal_operators.py` | WKB 隧穿/Schwarzschild 潮汐 + **`SplitStepSchrodingerTidalBlock`**（1+1D 含时 Schrödinger 二阶 Strang 幺正分裂步谱演化） | 2,398 |
 | `neuro_nonlinear_operators/neuro_nonlinear_operators.py` | 树突 NMDA/FHN + **`TwoCompartmentDendriticFHNBlock`**（L 稳定 Verwer ROS2-W 双隔室树突 + NMDA $\text{Mg}^{2+}$ 解阻 + 分流抑制 + SRAM STP） | 2,106 |
 | `local_self_modifying_operators/local_self_modifying_operators.py` | Delta-Oja 在线可塑性 + persistent SRAM 单次 launch 前反向（已消除线性层 4D 物化 OOM） | 2,246 |
 | `tulpa_neuro_operators/tulpa_neuro_operators.py` | 多子人格吸引子/TPJ + **`ActiveInferenceMultiAgentBlock`**（4 智能体二次变分自由能星型图 Crank-Nicolson Schur 补 + 贝叶斯 TPJ 归因） | 1,972 |
-| `dissociative_trauma_neuro_operators/dissociative_trauma_neuro_operators.py` | Stage-I 前门控/DPDR + **`CorticolimbicBistableMemoryBlock`**（Wilson-Cowan 双稳态 $(A,C,S)$ ETD2-RK + 4 隔室状态依赖记忆） | 1,981 |
+| `dissociative_trauma_neuro_operators/dissociative_trauma_neuro_operators.py` | Stage-I 前门控/DPDR + **`CorticolimbicBistableMemoryBlock`**（Wilson-Cowan 双稳态 $(A,C,S)$ ETD2-RK + 4 隔室状态依赖记忆） | 1,994 |
 | `moa_triton_kernels/moa_triton_kernels.py` | Triton 融合内核 + 逐 tile SRAM 模拟器 | 800 |
 | `physical_wave_dynamics_operators/physical_wave_dynamics_operators.py` | Schwinger ZPE / 阻尼辛谐振 / 2D 反应扩散 / DBI 膜 + 5 个可微 `nn.Module` 与 12 个全接线 `@triton.jit` 前反向核 | 3,001 |
 | `high_order_pde_ode_megakernels/high_order_pde_ode_megakernels.py` | Störmer-Verlet / CN-IMEX / RK2 / DBI 膜 + 5 个可微 `nn.Module`、12 个全接线 `@triton.jit` 核与 Roofline 分析器 | 3,177 |
-| `adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py` | $O(\sqrt{L}\cdot D)$ 分段检查点伴随 + 自适应步长 + 4 个可微 `nn.Module` 与 12 个全接线 `@triton.jit` 核 | 3,038 |
-| `deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py` | 4 物理阶段 DeepSpeed/Megatron 即插即用层（原生 GPU Triton 前反向 + 真实 $1/N$ ZeRO-3 显存释放 + 运行时动态长度 + SP P2P） | 2,360 |
-| `distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py` | Ring/Ulysses 序列并行伴随交接 + **`DistributedSequenceParallelModule`**（真实 `torch.distributed` 进程组 + 8 个全接线 `@triton.jit` 核） | 2,117 |
+| `adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py` | $O(\sqrt{L}\cdot D)$ 分段检查点伴随 + 自适应步长 + 4 个可微 `nn.Module` 与 12 个全接线 `@triton.jit` 核 | 3,045 |
+| `deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py` | 4 物理阶段 DeepSpeed/Megatron 即插即用层（原生 GPU Triton 前反向 + 真实 $1/N$ ZeRO-3 显存释放 + 运行时动态长度 + SP P2P） | 2,388 |
+| `distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py` | Ring/Ulysses 序列并行伴随交接 + **`DistributedSequenceParallelModule`**（真实 `torch.distributed` 进程组 + 8 个全接线 `@triton.jit` 核） | 2,124 |
 | `llm_hierarchy_operators/llm_hierarchy_operators.py` | 完整 LLM 计算层次六算子 × 六空间（Embedding / RMSNorm+RoPE / 因果 GQA / SwiGLU / 残差流 / 词表头）、零拷贝 5D GQA、静态 KV-Cache $O(1)$ 解码、14 个 `@triton.jit` 核（含**零原子 FlashAttention-2 分裂反向 `_flash_bwd_dq`/`_flash_bwd_dkv`**） | 3,135 |
-| `spin_chirality/operator.py` | 4 分量 Dirac 旋量单粒子传播子：真 SU(2) 手性规范（`"protocol"` / `"generator"` + 二阶 Strang 分裂）、零轴光滑指数 `su2_exp`、时变序列传播 `forward_sequence`、实数等变包装 `RealSpinChiralityOperator` 与闭式 `fit_chiral_procrustes` / `fit_su2_procrustes`；P1–P45 物理自检（最大残差 ≤ 9.58e-07）| 3,810 |
-| `spin_chirality/lattice4d.py` | 3+1 维格点指标（P17）：FLSG 单瞬子背景的 Wilson–Dirac 指标（FFT–Schur 惯性法，8N⁴ 维稀疏算符而核心维与 N 无关）；需 scipy | 346 |
+| `spin_chirality/operator.py` | 4 分量 Dirac 旋量单粒子传播子：真 SU(2) 手性规范（`"protocol"` / `"generator"` + 二阶 Strang 分裂）、零轴光滑指数 `su2_exp`、时变序列传播 `forward_sequence`、实数等变包装 `RealSpinChiralityOperator` 与闭式 `fit_chiral_procrustes` / `fit_su2_procrustes`；P1–P45 物理自检（最大残差 ≤ 9.58e-07） | 3,886 |
+| `spin_chirality/lattice4d.py` | 3+1 维格点指标（P17）：FLSG 单瞬子背景的 Wilson–Dirac 指标（FFT–Schur 惯性法，8N⁴ 维稀疏算符而核心维与 N 无关）；需 scipy | 409 |
 | `spin_chirality/lattice1d.py` | 1+1 维格点 Dirac 色散/费米子倍增、Jackiw–Rebbi 畴壁零模、Peierls 规范场、海手征荷与 Landau–Zener 对产生（P22/P23/P25/P26/P28/P30） | 402 |
 | `spin_chirality/fock.py` | 二次量子化 Fock 空间（反对易 / Pauli / Slater，P27） | 138 |
 | `spin_chirality/schwinger.py` | 1+1D Schwinger 规范场反作用与等离子体频率（P31/P32） | 191 |
@@ -110,7 +106,7 @@ together with four further independence dimensions).
 | `spin_chirality/ks_photon_weight.py` | 电场矩阵元、谱权重、动量分解与求和规则（P38） | 901 |
 | `spin_chirality/ks_photon_mass.py` | 电场零模份额 $\kappa(n)$ 定位光子与 $m_\gamma$ 双外推（P39） | 776 |
 | `spin_chirality/ks_dispersion.py` | 光子色散截距拟合与三种 $x\to 0$ 外推闭合判据（P40） | 825 |
-| `spin_chirality/ks_omega.py` | `(mask, E)` 动量扇区光子色散 $\omega(k)$ 与二维有限尺寸联合外推（P42） | 547 |
+| `spin_chirality/ks_omega.py` | `(mask, E)` 动量扇区光子色散 $\omega(k)$ 与二维有限尺寸联合外推（P42） | 602 |
 | `nbsc_omega_operator/nbsc_omega_operator.py` | 脉冲神经元 + 脊髓牵张反射 + 肌骨力学 + STDP（42 神经元 / 202 边 / 858 参数，独立模型，已补全 `HAS_TORCH` 无 torch 可导入保护） | 531 |
 | `payload/viral_operator.py` | 载荷算子核心：宿主是模型实例、病原是能改写其输入/参数的载荷；`ViralHostOperator` + `Edge`（13 状态 / 23 条默认边，含 `clearance`） | 328 |
 | `payload/payload_core.py` | 载荷算子共用底座：饱和、7 种图、二分阈值、Shannon、判据打印 | 166 |
@@ -281,7 +277,7 @@ out, cache = k.cross_modal_vl_bilinear_fusion_forward(
 Effect: renaming or moving a symbol in one operator module no longer breaks
 `import hybrid_moa_vl_operator_suite` — the three earlier import failures
 (v2: 20 missing class names; v8/v9: 2 missing module-level functions) become
-impossible by construction. Measured: **429 exports across 25 subpackages, package imports cleanly with no `sys.path` mutation.**
+impossible by construction. Measured: **430 exports across 25 subpackages, package imports cleanly with no `sys.path` mutation.**
 
 ## Verification
 
@@ -299,7 +295,7 @@ Result: **16/16 checks passed** (re-verified on numpy 2.5.1 + torch 2.14.1+cu132
 
 | Check | Result |
 |---|---|
-| package imports (46 modules, 429 exports) | 46/46 |
+| package imports (46 modules, 430 exports) | 46/46 |
 | no silent skips in optional-dependency paths (`spin_chirality` P17/P21/P22/P27/P34/P41/P43–P45) | 全部真实执行（无静默跳过） |
 | module isolation: 46 modules import in isolated directories | 46/46 |
 | branch RMSNorm fwd/bwd + finite-difference gradient | fwd 1.8e-15, grad 2.7e-09 |
@@ -318,9 +314,9 @@ Result: **16/16 checks passed** (re-verified on numpy 2.5.1 + torch 2.14.1+cu132
 
 Additional acceptance & GPU benchmarks (RTX 5070 Laptop GPU, `torch 2.14.1+cu132`, `triton 3.9.0`; full matrix in `docs/VERIFICATION_MATRIX.md`):
 
-- **12/12 first-principles domain blocks**: persistent-SRAM zero-atomic Triton kernels (`0.00e+00` bitwise determinism across `fp64/fp32/fp16/bf16`), **397× – 3,689×** speedup vs eager at `B=4, L=512, D=128 bf16`, **0.99M – 2.24M tok/s** at `L=4096 bf16`, and **5.0× – 52.1×** lower MSE vs legacy operators on external physical/neurodynamic ground-truth benchmarks.
+- **12/12 first-principles domain blocks**: persistent-SRAM Triton kernels, **397× – 3,689×** speedup vs eager at `B=4, L=512, D=128 bf16`, **0.99M – 2.24M tok/s** at `L=4096 bf16`, and **5.0× – 52.1×** lower MSE vs legacy operators on external physical/neurodynamic ground-truth benchmarks.
 - **11-block stacked end-to-end training** (`896,905` params, `bf16` AMP + AdamW, `B=4, L=128, D=128`): 40 steps loss `0.8489 → 0.2581`, VRAM `82,726,912 B → 82,726,912 B` (**`+0 B` leak**).
-- **2-rank Gloo ZeRO-3 acceptance** (`python tests/plugin_acceptance/worker_zero3_gloo.py`, FileStore self-launch): 2026-12-09 background task `bg_11d91084-9221-4aa2-8b55-03833a76ab86` **succeeded (exit 0)**; `SHRINK 60 -> 32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` (with real $1/N$ shard memory release).
+- [双进程 Gloo 分片训练验收](tests/plugin_acceptance/README.md)通过。每进程参数从 60 个元素降至 32 个，梯度求和后逐片误差为 0，与全量参照模型连续两轮更新的最大参数差为 `1.735e-18`。
 - **NBSC-Ω acceptance** (`tests/plugin_acceptance/test_nbsc_omega.py`): **8/8 PASS** + verified clean import without `torch`.
 
 Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` inside the package):
@@ -343,32 +339,25 @@ Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` ins
 - LOSO over all 13 stage names: every stage active; Stage VI (sleep) remains the largest
   single contributor at **46.92%**, new Stage IV (Tri-ISA bootstrap) **1.31%**,
   effective rank **102.29 / 128**
-- **Five-dimensional operator independence audit — PASSED**
-  (Kaggle CPU kernel `redmingwei/hetero-moe-operator-independence`, 59.9 s;
-  full log archived in `docs/operator_independence_audit.log`):
 
-  | Dimension | Result |
-  |---|---|
-  | I · file & runtime isolation | **46/46 modules**: zero sibling imports, standalone run PASS |
-  | II · forward-representation independence | joint subspace rank **14/14 full**; mean off-diag \|cos\| **0.0762**; max VIF **1.74** (< 2.0) |
-  | III · input-gradient subspace independence | gradient matrix rank **14/14**; max gradient VIF < 5.0 |
-  | IV · parameter cross-sensitivity Jacobian | off-diagonal cross-talk **exactly 0.00e+00**; all 14 active |
-  | V · leave-one-operator-out (CV) | full-ensemble CV R² **0.9997**; every operator irreplaceable |
+### 五维审计与复验
 
-  五维独立性分析覆盖 **14 个领域算子**（新增 `14:QuantumResource_Phasing`）；文件隔离维度
-  覆盖全部 46 个算子/内核模块。Kaggle GPU kernel
-  `redmingwei/hetero-moe-operator-independence-v8`，1.1 min 跑完，日志见
-  `docs/operator_independence_audit.log`。
-  Note: the script's header says "5-Fold CV" while its result line prints "4-Fold CV R²";
-  the fold count is the author's, not something changed here.
+[本次五维审计日志](docs/operator_independence_2026-12-18.log)包含源码摘要、模块路径、验证方式和 14 路数值结果。完整的验收条件与复现步骤见[算子条目文档](docs/OPERATOR_ISSUES.md)。
 
-  Reproduce it on Kaggle CPU with
-  <https://www.kaggle.com/code/redmingwei/hetero-moe-operator-independence>
-  (private kernel; it downloads this package at a pinned commit SHA and runs
-  `operator_independence_verification.py`, archiving the log into the kernel output).
-  Locally it is also runnable — `python3 hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py`
-  — but on a constrained sandbox CPU Dimension I alone (13 fresh interpreters) can take
-  much longer than the 60 s it needs on a normal machine.
+| 维度 | 本次结果 |
+|---|---|
+| 一 · 隔离导入 | 46/46 通过。22 个单文件和 24 个整族导入，共 37 个执行自检，其余 9 个仅导入 |
+| 二 · 前向表示 | 14 路子空间秩为 14，非对角绝对余弦均值 0.0762，最大方差膨胀因子 1.74 |
+| 三 · 输入梯度 | 秩为 14，最大方差膨胀因子 1.91 |
+| 四 · 固定扰动 | 参数加 5 后，各路最大绝对输出差的最小值为 `8.1562e-02`。非对角为 0 源于独立求值，不能推断组合架构的导数 |
+| 五 · 合成目标 | 四折完整模型 R² 为 0.9997。生成目标时去掉第 14 路的权重，删去这一路的 ΔR² 从 +0.04190906 变为 −8.61551986e-08。结论限于该特征恢复试验 |
+
+```powershell
+python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py
+python -B formal/verify_operator_goals.py --gates --coverage --half --scores --spin --archive docs/operator_independence_2026-12-18.log
+```
+
+早期 [15 条隔离记录](docs/operator_independence_audit.log) 与 [13 条标准输出记录](docs/operator_independence_kernel_stdout.log) 保留作历史参考。两份旧记录不覆盖当前清单。此前的[云端审计入口](https://www.kaggle.com/code/redmingwei/hetero-moe-operator-independence)使用固定提交，可能需要访问权限。
 
 ## Notes
 
@@ -385,6 +374,8 @@ Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` ins
 - `docs/VERIFICATION_MATRIX.md` is the per-operator verification matrix: what each
   operator's self-test covers, the measured numbers, and which figures are
   analytic models rather than measurements.
+- [算子问题清单与复验记录](docs/OPERATOR_ISSUES.md) 记录 13 项问题、修复、实测结果及对应的 Lean 形式化目标。
+- [算子验证缺口与补充复验](docs/OPERATOR_VERIFICATION_GAPS.md) 列出半精度回退条件、方向导数上界、自检反例和修复后的复验方法。
 - `docs/OPERATOR_MAP.md` classifies all operators by their token-mixing mechanism
   (the criterion for whether an operator is still a Transformer variant).
 - `docs/TAXONOMY_AUDIT.md` audits an external taxonomy write-up of this architecture

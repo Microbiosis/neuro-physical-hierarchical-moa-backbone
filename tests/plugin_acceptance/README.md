@@ -3,9 +3,9 @@
 验收 `hybrid_moa_vl_operator_suite/deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py` 的两个分布式能力：
 ZeRO-3 参数分片/归约，以及 Megatron 序列并行的前向/反向 P2P。
 
-这些测试**不依赖硬件加速器**（`gloo` 后端 + CPU），2 分钟内跑完，用来让 CI 或本地快速复核。
+两项均可用 CPU 和 Gloo 进行数值对照。跨卡验证需要两张显卡和支持 NCCL 的 PyTorch。
 
-## 1. ZeRO-3：分片 / all-gather / 训练 / reduce-scatter
+## 1. ZeRO-3 参数分片、梯度求和与连续更新
 
 ```bash
 python3 tests/plugin_acceptance/worker_zero3_gloo.py
@@ -22,30 +22,51 @@ python3 tests/plugin_acceptance/worker_zero3_gloo.py
 [r0] 1.SHRINK 60 -> 32 (53.3%) status=['PARTITIONED']
 [r0] 2.TRAIN OK ngrads=14
 [r0] 3.REDUCE_SCATTER 14 shards worst=0.000e+00 OK
-  4.SUM shards=-2.67072926 grads=-2.67072926 ratio=-1.00000000
+  4.SUM shards=-2.67072926 grads=-2.67072926 diff=1.332e-15
+[r0] SGD step=1 worst=1.735e-18
+[r0] SGD step=2 worst=1.735e-18
 ```
 
-### 本次成功记录（2026-12-09）
+### 历史记录（2026-12-09，覆盖归约前四项）
 
 - 命令：`python tests/plugin_acceptance/worker_zero3_gloo.py`
 - 后台任务：`bg_11d91084-9221-4aa2-8b55-03833a76ab86`
 - 状态：`succeeded`，退出码 `0`
 - 结果：`SHRINK 60 -> 32 (53.3%)`；`TRAIN OK ngrads=14`；`REDUCE_SCATTER worst=0.000e+00`；`ratio=-1.00000000`
 
-四项含义：
+### 当前验收条件
 
 | 项 | 验证内容 | 判定 |
 |---|---|---|
 | `1.SHRINK` | `p.data` 被换成 1/N 分片，实际存储下降 | 60 → 32 元素 |
 | `2.TRAIN` | 分片后仍能前向+反向，全部参数拿到梯度 | `ngrads=14` |
 | `3.REDUCE_SCATTER` | 本地分片 == 各 rank 梯度之和的对应切片 | `worst = 0.000e+00` |
-| `4.SUM` | 分片总和 == 完整梯度总和 | `\|ratio\| = 1.00000000` |
+| `4.SUM` | 分片总和与完整梯度总和同号同值 | 绝对和相对容差均为 `1e-12` |
+| `SGD step=1/2` | 两轮随机梯度下降后逐个参数对照全量模型 | 每轮最大绝对差不超过 `1e-12`，补齐位均为零 |
 
-> `ratio` 为负是正常的：`y.sum().backward()` 下各 stage 的雅可比对角为负。判据是 `|ratio| = 1`。
+两进程使用不同输入。每轮在全量模型上用 `all_reduce(SUM)` 求和作为参照，分片模型在 `reduce_scatter_gradients()` 后直接调用标准优化器的 `step()`。两边学习率均为 `0.01`，无动量和权重衰减。每轮更新前两进程共同调用 NumPy 前向读取权重，检查输出与分片梯度状态。分片读取含集合通信，所有进程应以相同顺序调用。
 
-## 2. 序列并行：前向 + 反向跨卡 P2P
+旧记录的比值使用绝对值作分母，当前直接比较带符号的和并输出绝对差。末位可能随归约顺序变化。
 
-需要 2 张 GPU（NCCL）：
+## 2. 序列并行与完整序列逐项对照
+
+在仓库根目录运行双进程 CPU 检查。
+
+```bash
+python -B tests/plugin_acceptance/check_sequence_parallel.py
+```
+
+使用两张显卡时运行同一脚本，显式选择 NCCL。
+
+```bash
+python -B tests/plugin_acceptance/check_sequence_parallel.py --backend nccl
+```
+
+两个进程使用同一完整样本的不同区间。脚本对照完整序列的输出、边界位置与动量、输入梯度和模型参数梯度，要求数值有限且绝对差不超过 `1e-10`。四种切分为 `4+4`、`3+4`、`0+7`、`7+0`。`3+4` 只对后段施加损失，前段应收到非零梯度。任一进程的断言失败都会使脚本非零退出。
+
+本次 CPU 最大绝对差为 `8.88e-16`。当前只有一张显卡，跨卡对照尚未运行。
+
+### 原有跨卡诊断命令
 
 ```bash
 python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29513 \
@@ -61,12 +82,11 @@ python3 -m torch.distributed.run --nproc_per_node 2 --master_port 29513 \
 [r1] BWD ok |dx|=...
 ```
 
-**判据**：两个 rank 的 `q_bound` 必须不同（rank 1 的边界来自 rank 0），
-且 stderr 应出现 `Unbatched P2P op (send/recv)` 警告 —— 那是反向 P2P 触发的，是它真在传协态的证据。
+原脚本会捕获并打印部分异常，进程可能正常退出。警告文本、边界不同或梯度范数非零都不能单独证明数值一致。验收请使用上面的完整序列对照。
 
 ## 已知边界
 
-- `gloo` 只支持 CPU；GPU 上的 NCCL 路径需另测。
-- 这两个脚本验证的是**通信语义**，不测 kernel 性能。
+- 本次 Gloo 测试使用 CPU，GPU 上的 NCCL 路径需另测。
+- 这些脚本验证通信和数值一致性，不测内核性能。
 - 单进程模式下 `DeepSpeedZeROCompatibleWrapper` 用 `_all_rank_shards` 本地拼接模拟多 rank，
   与真实多进程路径共用同一套 `all_gather` / `reduce_scatter` 逻辑分支。

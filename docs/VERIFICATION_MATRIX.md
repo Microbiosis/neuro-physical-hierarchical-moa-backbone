@@ -1,9 +1,11 @@
 # 验证矩阵（2026-12-09 升级闭环版）
 
-本仓库 **46 个算子/内核模块**（外加 1 个五维审计脚本、26 个 `__init__.py` 与 1 个 `__main__.py`，分布于 25 个子包，合计 74 个 `.py`，**64,967 行**，
-包导出 **429 个符号**，内含 **167 个 `@triton.jit` GPU 核且 165/167 全量实装接线**）。每个算子都自带自检入口与显式导出，按子目录隔离组织，可单模块或整族拷出独立运行（`spin_chirality/` 15 模块与 `payload/` 9 件套各自按族拷贝），且 46/46 全员支持无 `torch` 环境导入。
+本仓库 **46 个算子/内核模块**（外加 1 个五维审计脚本、26 个 `__init__.py` 与 1 个 `__main__.py`，分布于 25 个子包，合计 74 个 `.py`，**65,478 行**，
+本次启用 PyTorch 时导出 **430 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块与 `payload/` 的 9 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，46 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了本次实测与 Lean 规格的对应关系。
 
 本表记录**各算子的自检覆盖与实测数值**，以及**哪些数字是实测、哪些是解析模型**。
+
+**2026 年 12 月 18 日复验**　[半精度偏振与自检完整性](OPERATOR_VERIFICATION_GAPS.md)记录回退半径、阈值处的跳变、单位方向及半角相位的局部上界。时滞算子外部基准的重复测量见[对照记录](OPERATOR_VERIFICATION_GAPS.md#control)。精确算术的上界只约束所选分支的局部导数。半精度分量写回后的上界另有误差条件。
 
 ---
 
@@ -11,8 +13,8 @@
 
 | 算子 | 自检套件 | 覆盖内容 | 关键实测值 |
 |---|---|---|---|
-| **12 个第一性原理重构领域算子块**（见下表 §四.2） | P1–P6 物理不变量 + FP64/FP32/FP16/BF16 对拍 + 外部真值基准 | 连续 ODE/DDE/PDE / CPTP GKSL / 辛压缩 / 隐式 IFT / 主动推理 / Wake-Sleep CLS | FP64 误差 $\le 1.33\times 10^{-15}$；零原子逐位确定性 `0.00e+00`；外部基准 **5.0×–52.1×** 击败旧版；RTX 5070 提速 **397×–3,689×** |
-| **5 个升级基础设施模块**（`physical_wave` / `high_order_pde` / `adaptive_checkpointed` / `distributed_sp` / `deepspeed_plugin`） | `nn.Module` + Triton 前反向对拍 + 2-rank Gloo ZeRO-3 | 52 个 `@triton.jit` 核 100% 实装接线、原生 GPU 反向、真实 $1/N$ ZeRO-3 释放、真 `torch.distributed` | `worker_zero3_gloo.py` 2-rank `SHRINK 60→32 (53.3%)`，`REDUCE_SCATTER worst=0.000e+00`，`ratio=-1.00000000` |
+| **12 个第一性原理重构领域算子块**（见下表 §四.2） | P1–P6 物理不变量 + FP64/FP32/FP16/BF16 对拍 + 外部真值基准 | 连续 ODE/DDE/PDE / CPTP GKSL / 辛压缩 / 隐式 IFT / 主动推理 / Wake-Sleep CLS | FP64 误差 $\le 1.33\times 10^{-15}$；外部基准 **5.0×–52.1×** 击败旧版；RTX 5070 提速 **397×–3,689×** |
+| **5 个升级基础设施模块**（`physical_wave` / `high_order_pde` / `adaptive_checkpointed` / `distributed_sp` / `deepspeed_plugin`） | `nn.Module` + Triton 前反向对拍 + 2-rank Gloo ZeRO-3 | 52 个 `@triton.jit` 核 100% 实装接线、原生 GPU 反向、真实 $1/N$ ZeRO-3 释放、真 `torch.distributed` | `worker_zero3_gloo.py` 2-rank `SHRINK 60→32 (53.3%)`，`REDUCE_SCATTER worst=0.000e+00`，两轮参数最大差 `1.735e-18` |
 | `local_self_modifying_operators` | 12 项 gradcheck + 五维 | 有理 Hebbian + Delta-Oja 快权重 + SRAM 单 launch（已消除线性层 4D OOM） | gradcheck 1e-10~1e-09；`\|Y_seq−Y_sram\| = 2.78e-16`；launches 1024→1（HBM 省 93.4%） |
 | `llm_hierarchy_operators` | 三引擎对拍 + Gradcheck + 训练冒烟 | LLM 六算子 × 六空间 + **零原子 FlashAttention-2 分裂反向** | 前向 ≤6.66e-16；整模型 1.22e-15；Gradcheck 参数 6.87e-09；40 步 AdamW loss 4.8293→0.0050 |
 | `spin_chirality`（15 模块族） | **P1–P45 物理自检** | Clifford / SU(2) / Larmor / Ward / 幺正 / 反常 / 1+1D 格点 / Fock / Schwinger / KS 连续极限与光子色散 / `su2_exp` 零轴光滑 / Strang 二阶分裂与时变序列 / `RealSpinChiralityOperator` 与 Procrustes 闭式反演 | 45 项全绿，最大残差 **9.58e-07**；P12 Triton 三重对齐 2.84e-14；P43–P45 残差 1.01e-07 / 1.42e-14 / 5.47e-10 |
@@ -28,18 +30,26 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/46 模块独立 import，429 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
-| 五维独立性审计 | `python3 hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | **ALL 5 DIMENSIONS VERIFIED**（46 条 ISOLATED PASS） |
-| 2-rank Gloo ZeRO-3 验收 | `python3 tests/plugin_acceptance/worker_zero3_gloo.py`（FileStore 自启动 2 进程） | **2026-12-09 后台任务 `bg_11d91084-9221-4aa2-8b55-03833a76ab86`：`succeeded` / exit 0**；`SHRINK 60→32 (53.3%)`, `TRAIN OK ngrads=14`, `REDUCE_SCATTER worst=0.000e+00`, `ratio=-1.00000000` |
-| NBSC-Ω 验收 | `python3 tests/plugin_acceptance/test_nbsc_omega.py` | **8/8 PASS** + 无 `torch` 导入 PASS |
-| 行数与核数一致性 | AST 全量扫描 `hybrid_moa_vl_operator_suite/` | 74 文件 64,967 行，167 核中 165/167 实装接线，不一致 **0** 处 |
+| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/46 模块独立 import，430 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
+| 单元测试 | `python -B -m unittest discover -s tests -p "test_*.py" -v` | 66 项通过，覆盖半精度阈值、梯度差分、严格模式及隔离执行反例 |
+| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-18.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
+| 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin` | 半精度梯度、严格自检、隔离方式和子进程输出四组通过，未再发现反例 |
+| P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
+| 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分均通过，最大差 `8.88e-16`，多卡待测 |
+| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-18.log)，源码摘要与 46 个路径核对通过 |
+| 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，分片误差 0，连续两次更新最大绝对差 `1.735e-18` |
+| 自旋手性严格自检 | `python -B -m hybrid_moa_vl_operator_suite.spin_chirality --require-full` | 45 项通过，跳过 0 项，最大残差 `9.58e-07` |
+| NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | 8/8 通过 |
+| [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 74 个 Python 文件 | 167 个装饰定义，116 个有显式启动点，49 个仅有直接调用，2 个未见调用 |
 
 ### 五维审计的两套口径
 
 | 维度 | 覆盖 | 结果 |
 |---|---|---|
-| **Dimension I** 文件隔离 | **46 个算子/内核模块**（审计脚本自身不在其列表内） | 每个跨族 `AST Sibling Deps = 0`，单文件/整族拷临时目录独立运行 46/46 PASS |
-| **Dimension II–V** 五维正交性 | **14 个领域算子** | 秩 14/14；Max VIF 1.91 < 5.0；参数交叉灵敏非对角精确 **0.00e+00**；LOOO R² 0.9997，ΔR² ∈ [+0.0284, +0.0479] |
+| 第一维 · 隔离 | 46 个实现模块 | 22 个单文件导入，24 个整族导入。37 个执行自检，9 个仅验证导入 |
+| 第二、三维 · 表示及梯度 | 14 路解析算子 | 两种矩阵秩均为 14，最大方差膨胀因子分别为 1.74 和 1.91 |
+| 第四维 · 固定扰动 | 逐路加 5 | 14 路最大绝对输出差的最小值 `8.1562e-02`，各路独立求值使非对角项恰为 0 |
+| 第五维 · 合成目标 | 四折逐路删减 | 完整模型 R² 为 0.9997，等权时 ΔR² 范围为 [+0.0284, +0.0479]。第 14 路零权重负对照为 `−8.61551986e-08` |
 
 扩展模型与基础设施不参与 Dimension II–V，因为它们没有统一的参数化接口。
 
@@ -56,7 +66,7 @@
 | `distributed_sequence_parallel` 通信隐藏 | 99.87% | `L_chk·D·flops/peak` 推算，未发起集合通信 |
 
 **与之相对，以下是实测的**：检查点伴随 vs 全轨迹伴随 `8.882e-16` / `3.553e-15`；有限差分梯度 `3.6e-10`~`1.05e-09`；
-五维审计秩 14/14、非对角 `0.00e+00`、R² `0.9997`。
+本次审计的样本秩为 14，独立求值的非对角输出差为 0，合成目标四折 R² 为 0.9997。
 
 ---
 
@@ -92,7 +102,7 @@
 | `ActiveInferenceMultiAgentBlock` | 4.52 ms | 9.62 ms | 1.70M tok/s | 180.9 MB | **397×** vs Eager；多代理共识 $R^2=+0.9907$（**11.1×** vs 旧版） |
 
 - **11 块级联端到端训练**（`896,905` 参数，`B=4, L=128, D=128`, `bf16` AMP + AdamW）：40 步 Loss `0.8489 → 0.2581`（10.43 s 含首次 JIT），VRAM `82,726,912 B → 82,726,912 B`（**`+0 B` 泄漏**）。
-- **零原子确定性与动态长度**：6 块 × 4 精度（`fp64/fp32/fp16/bf16`）× 4 次重复均精确 `0.00e+00`；`L=65..80` 连续 96 次前反向 `338.97 ms`（`3.53 ms/call`，零重编译）；200 步 6 块显存浸泡 `+0 B` 泄漏。
+- **历史重复测量与动态长度**：6 块 × 4 精度（`fp64/fp32/fp16/bf16`）× 4 次重复均精确 `0.00e+00`；`L=65..80` 连续 96 次前反向 `338.97 ms`（`3.53 ms/call`，零重编译）；200 步 6 块显存浸泡 `+0 B` 泄漏。
 
 ---
 
