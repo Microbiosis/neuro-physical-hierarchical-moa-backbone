@@ -1596,17 +1596,48 @@ if HAS_TORCH:
             stacked = torch.stack(raw_outputs, dim=1)
             return self.dropout_layer(self.vectorized_branch_norm(stacked) * self.branch_scale)
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def forward(
+            self, x: torch.Tensor, *, halting_target: Optional[torch.Tensor] = None,
+        ):
+            """训练时连续加权，推理时按阈值停止。默认只返回提议张量。
+
+            训练时可传入 [B,L,1] 的目标线性得分，额外返回各轮平均平方损失。
+            """
+            if halting_target is not None:
+                if not (self.training and self.config.enable_adaptive_halting and self.refinement_projs):
+                    raise ValueError("停止门辅助损失要求启用自适应停止且训练时至少有一轮细化")
+                if halting_target.shape != (*x.shape[:2], 1):
+                    raise ValueError("halting_target 应为 [B,L,1] 的线性得分")
             proposals = self._single_pass(x)
-            for step_idx, ref_proj in enumerate(self.refinement_projs):
+            losses = []
+            active = None
+            for ref_proj in self.refinement_projs:
                 mean_prop = proposals.mean(dim=1)
-                if self.config.enable_adaptive_halting:
-                    halt_prob = torch.sigmoid(self.halting_gate(mean_prop))
-                    active_mask = (halt_prob < self.config.halting_threshold).to(proposals.dtype)
-                    refined_x = x + active_mask * F.silu(ref_proj(mean_prop))
-                else:
+                if not self.config.enable_adaptive_halting:
                     refined_x = x + 0.25 * F.silu(ref_proj(mean_prop))
-                proposals = 0.5 * proposals + 0.5 * self._single_pass(refined_x)
+                    proposals = 0.5 * proposals + 0.5 * self._single_pass(refined_x)
+                    continue
+
+                score = self.halting_gate(mean_prop)
+                if self.training:
+                    if halting_target is not None:
+                        losses.append((score - halting_target).square().mean())
+                    # 累积继续细化的概率，使主任务损失也能训练停止门。
+                    keep = torch.sigmoid(-score)
+                    active = keep if active is None else active * keep
+                else:
+                    keep = torch.sigmoid(score) < self.config.halting_threshold
+                    active = keep if active is None else active & keep
+                    if not active.any():
+                        break
+                refined_x = x + active * F.silu(ref_proj(mean_prop))
+                updated = 0.5 * proposals + 0.5 * self._single_pass(refined_x)
+                if self.training:
+                    proposals = torch.lerp(proposals, updated, active.unsqueeze(1).to(proposals.dtype))
+                else:
+                    proposals = torch.where(active.unsqueeze(1), updated, proposals)
+            if halting_target is not None:
+                return proposals, torch.stack(losses).mean()
             return proposals
 
 

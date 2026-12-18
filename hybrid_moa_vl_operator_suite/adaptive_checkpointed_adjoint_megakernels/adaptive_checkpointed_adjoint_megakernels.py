@@ -1840,6 +1840,13 @@ def dbi_gauge_membrane_backward_numpy(
 # ==============================================================================
 if HAS_TORCH:
 
+    def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
+        """NumPy 不直接接收 BF16，先升为 FP32，再沿用原来的计算精度。"""
+        value = tensor.detach().cpu()
+        if value.dtype == torch.bfloat16:
+            value = value.float()
+        return value.numpy()
+
     def _ac_acc_cfg(dtype: "torch.dtype"):
         is_fp64 = bool(dtype == torch.float64)
         acc_dtype = torch.float64 if is_fp64 else torch.float32
@@ -1903,13 +1910,13 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = checkpointed_adaptive_verlet_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                gamma_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                eta_err_raw.detach().cpu().numpy(),
-                lam_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(gamma_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(eta_err_raw),
+                _numpy_input(lam_raw),
+                _numpy_input(kappa_raw),
                 seg_len=eff_seg,
             )
             ctx.cache = cache
@@ -1970,7 +1977,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_ga, d_dt, d_et, d_la, d_ka = checkpointed_adaptive_verlet_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2046,15 +2053,15 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = adaptive_crank_nicolson_2d_forward_numpy(
-                x.detach().cpu().numpy(),
-                du_raw.detach().cpu().numpy(),
-                dv_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                mu_imp_raw.detach().cpu().numpy(),
-                eta_stiff_raw.detach().cpu().numpy(),
-                eps_raw.detach().cpu().numpy(),
-                b_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(du_raw),
+                _numpy_input(dv_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(mu_imp_raw),
+                _numpy_input(eta_stiff_raw),
+                _numpy_input(eps_raw),
+                _numpy_input(b_raw),
+                _numpy_input(kappa_raw),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2117,7 +2124,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_du, d_dv, d_dt, d_mu, d_et, d_ep, d_b, d_ka = adaptive_crank_nicolson_2d_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2176,12 +2183,12 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = adaptive_rk21_zpe_wave_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                m_gap_raw.detach().cpu().numpy(),
-                alpha_raw.detach().cpu().numpy(),
-                h_rk_raw.detach().cpu().numpy(),
-                beta_tol_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(m_gap_raw),
+                _numpy_input(alpha_raw),
+                _numpy_input(h_rk_raw),
+                _numpy_input(beta_tol_raw),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2230,7 +2237,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_mg, d_al, d_hr, d_bt = adaptive_rk21_zpe_wave_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2295,12 +2302,12 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = dbi_gauge_membrane_forward_numpy(
-                x.detach().cpu().numpy(),
-                tau_raw.detach().cpu().numpy(),
-                beta_raw.detach().cpu().numpy(),
-                chi_raw.detach().cpu().numpy(),
-                mu_mem.detach().cpu().numpy(),
-                a_gauge.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(tau_raw),
+                _numpy_input(beta_raw),
+                _numpy_input(chi_raw),
+                _numpy_input(mu_mem),
+                _numpy_input(a_gauge),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2358,7 +2365,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_tau, d_bet, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes

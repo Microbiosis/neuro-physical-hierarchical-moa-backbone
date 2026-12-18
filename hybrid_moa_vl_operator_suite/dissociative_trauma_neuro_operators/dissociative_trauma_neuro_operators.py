@@ -57,6 +57,12 @@ class DissociativeTraumaConfig:
     flashbulb_salience_scale: float = 0.60
     rms_norm_eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if self.d_model <= 0 or self.n_heads <= 0 or self.d_model % self.n_heads:
+            raise ValueError("d_model 和 n_heads 必须为正，且 n_heads 必须整除 d_model")
+        if self.num_compartments <= 0 or self.n_heads % self.num_compartments:
+            raise ValueError("num_compartments 必须为正且整除 n_heads")
+
 
 @dataclass
 class CorticolimbicBistableMemoryConfig:
@@ -787,14 +793,18 @@ class DissociativeTraumaAnalyticalKernels:
 
         head_out = np.einsum("bhij,bhjd->bhid", attn, v)
 
+        C = amnestic_barrier_logits.shape[0]
+        if not C or H % C or amnestic_barrier_logits.shape != (C, C):
+            raise ValueError("屏障矩阵应为方阵，且分区数必须整除头数")
         perm = 1.0 / (1.0 + np.exp(-np.clip(amnestic_barrier_logits, -500.0, 500.0)))
         perm_norm = perm / (np.sum(perm, axis=-1, keepdims=True) + 1e-6)
-        compartment_out = np.einsum("ij,bjld->bild", perm_norm, head_out)
+        grouped = head_out.reshape(B, C, H // C, L, Dh)
+        compartment_out = np.einsum("ij,bjkld->bikld", perm_norm, grouped).reshape(B, H, L, Dh)
         out = compartment_out.transpose(0, 2, 1, 3).reshape(B, L, H * Dh)
 
-        off_diag_mask = 1.0 - np.eye(H)
+        off_diag_mask = 1.0 - np.eye(C)
         mean_cross_compartment_leakage = float(
-            np.sum(perm_norm * off_diag_mask) / max(H * (H - 1), 1)
+            np.sum(perm_norm * off_diag_mask) / max(C * (C - 1), 1)
         )
         return out, {
             "mean_cross_compartment_permeability": mean_cross_compartment_leakage,
@@ -982,10 +992,10 @@ if HAS_TORCH:
     class DissociativeTraumaNeuroOp(nn.Module):
         def __init__(self, config: DissociativeTraumaConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
+            self.num_compartments = config.num_compartments
             self.d_head = config.d_model // config.n_heads
 
             self.fused_circuit_proj = nn.Linear(config.d_model, 3 * config.d_model, bias=True)
@@ -995,7 +1005,7 @@ if HAS_TORCH:
             self.gamma_dpdr = nn.Parameter(torch.full((config.d_model,), config.gamma_dpdr_init))
 
             self.qkv_comp = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
-            init_barrier = torch.eye(config.n_heads) * 3.0 - 1.5
+            init_barrier = torch.eye(self.num_compartments) * 3.0 - 1.5
             self.amnestic_barrier_logits = nn.Parameter(init_barrier)
 
             self.reintegration_proj = nn.Linear(2 * config.d_model, config.d_model, bias=False)
@@ -1037,7 +1047,11 @@ if HAS_TORCH:
 
             perm = torch.sigmoid(self.amnestic_barrier_logits)
             perm_norm = perm / (perm.sum(dim=-1, keepdim=True) + 1e-6)
-            comp_out = torch.einsum("ij,bjld->bild", perm_norm, head_out)
+            # 头按连续区间等分，仅混合各分区内相同位置的头，保留区内通道。
+            C = self.num_compartments
+            grouped = head_out.reshape(B, C, self.n_heads // C, L, self.d_head)
+            comp_out = torch.einsum("ij,bjkld->bikld", perm_norm, grouped)
+            comp_out = comp_out.reshape(B, self.n_heads, L, self.d_head)
             comp_out = comp_out.transpose(1, 2).contiguous().view(B, L, D)
 
             out = self.out_norm(
@@ -1046,9 +1060,8 @@ if HAS_TORCH:
 
             with torch.no_grad():
                 mean_g_shut = float(g_shut_tensor.detach().mean().item())
-                mean_perm = float(
-                    (perm_norm * (1.0 - torch.eye(self.n_heads, device=x.device))).mean().item()
-                )
+                offdiag = ~torch.eye(C, dtype=torch.bool, device=x.device)
+                mean_perm = float(perm_norm[offdiag].mean().item()) if C > 1 else 0.0
             diagnostics: Dict[str, object] = {
                 "g_shut_tensor": g_shut_tensor,
                 "mean_corticolimbic_shutdown_gate": mean_g_shut,

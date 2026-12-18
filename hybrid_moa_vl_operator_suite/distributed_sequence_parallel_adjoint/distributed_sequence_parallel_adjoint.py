@@ -1061,6 +1061,13 @@ def integrate_local_chunk_backward_numpy(
 # ==============================================================================
 if HAS_TORCH:
 
+    def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
+        """NumPy 不直接接收 BF16，先升为 FP32，再沿用原来的计算精度。"""
+        value = tensor.detach().cpu()
+        if value.dtype == torch.bfloat16:
+            value = value.float()
+        return value.numpy()
+
     def _dsp_acc_cfg(dtype: "torch.dtype"):
         is_fp64 = bool(dtype == torch.float64)
         acc_dtype = torch.float64 if is_fp64 else torch.float32
@@ -1259,22 +1266,22 @@ if HAS_TORCH:
             return y_total, q_term, p_term, w_term, saved, True, use_triton_oja
 
         # Deterministic CPU/NumPy fallback
-        x_np = x_chunk.detach().cpu().numpy().astype(np.float64)
+        x_np = _numpy_input(x_chunk).astype(np.float64)
         init_st = LocalPhysicalBoundaryState(
-            q_bound=q_init.detach().cpu().numpy().astype(np.float64),
-            p_bound=p_init.detach().cpu().numpy().astype(np.float64),
-            W_bound=W_init.detach().cpu().numpy().astype(np.float64),
+            q_bound=_numpy_input(q_init).astype(np.float64),
+            p_bound=_numpy_input(p_init).astype(np.float64),
+            W_bound=_numpy_input(W_init).astype(np.float64),
         )
         y_np, term_st, np_cache = integrate_local_chunk_forward_numpy(
             x_np[:, :, :Dh], x_np[:, :, Dh:], init_st,
-            omega_raw.detach().cpu().numpy().astype(np.float64),
-            gamma_raw.detach().cpu().numpy().astype(np.float64),
-            dt_raw.detach().cpu().numpy().astype(np.float64),
-            lam_raw.detach().cpu().numpy().astype(np.float64),
-            kappa_raw.detach().cpu().numpy().astype(np.float64),
-            oja_eta_raw.detach().cpu().numpy().astype(np.float64),
-            oja_decay_raw.detach().cpu().numpy().astype(np.float64),
-            oja_beta_raw.detach().cpu().numpy().astype(np.float64),
+            _numpy_input(omega_raw).astype(np.float64),
+            _numpy_input(gamma_raw).astype(np.float64),
+            _numpy_input(dt_raw).astype(np.float64),
+            _numpy_input(lam_raw).astype(np.float64),
+            _numpy_input(kappa_raw).astype(np.float64),
+            _numpy_input(oja_eta_raw).astype(np.float64),
+            _numpy_input(oja_decay_raw).astype(np.float64),
+            _numpy_input(oja_beta_raw).astype(np.float64),
             num_groups=G,
         )
         dev = x_chunk.device
@@ -1397,12 +1404,12 @@ if HAS_TORCH:
 
         # CPU/NumPy fallback backward
         inc = LocalAdjointCoState(
-            lam_q_bound=lam_q_in.detach().cpu().numpy().astype(np.float64),
-            lam_p_bound=lam_p_in.detach().cpu().numpy().astype(np.float64),
-            lam_W_bound=lam_W_in.detach().cpu().numpy().astype(np.float64),
+            lam_q_bound=_numpy_input(lam_q_in).astype(np.float64),
+            lam_p_bound=_numpy_input(lam_p_in).astype(np.float64),
+            lam_W_bound=_numpy_input(lam_W_in).astype(np.float64),
         )
         du_np, dv_np, out_adj, g_np = integrate_local_chunk_backward_numpy(
-            dy_chunk.detach().cpu().numpy().astype(np.float64), inc, saved
+            _numpy_input(dy_chunk).astype(np.float64), inc, saved
         )
         dev = dy_chunk.device
         acc_dt = torch.float64 if x_dtype == torch.float64 else torch.float32
