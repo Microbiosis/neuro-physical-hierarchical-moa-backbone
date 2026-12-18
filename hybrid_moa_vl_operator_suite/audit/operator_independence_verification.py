@@ -1,51 +1,23 @@
-"""
-Comprehensive Operator Independence Verification Suite (`operator_independence_verification.py`).
+"""算子独立性审计。
 
-Conducts a 5-Dimensional Independence Audit across all 15 standalone operator/kernel
-modules (covering all 14 foundational physical, quantum-resource, neurobiological &
-computer-architecture operators):
-
-Dimension I — Physical File & Runtime Isolation Independence (Sandbox Tempdir Audit):
-   - Copies each of the 15 standalone modules (`moa_operators.py`, `moa_triton_kernels.py`,
-     `vacuum_zpe_fluctuation_operators.py`, `baryogenesis_parity_operators.py`,
-     `supermembrane_spacetime_operators.py`, `quantum_tidal_operators.py`,
-     `quantum_resource_phasing_operators.py`, `spinal_cord_pathway_operators.py`,
-     `corticospinal_chaotic_operators.py`, `dissociative_trauma_neuro_operators.py`,
-     `neuro_nonlinear_operators.py`, `local_self_modifying_operators.py`,
-     `tulpa_neuro_operators.py`, `sleep_subconscious_neuro_operators.py`,
-     `cpu_gpu_self_bootstrapping_operators.py`) ONE BY ONE into an empty `/tmp`
-     directory with ZERO sibling files.
-   - Verifies:
-     (a) Static AST import graph has 0 local sibling dependencies.
-     (b) Standalone import succeeds under `HAS_TORCH=False, HAS_TRITON=False`.
-     (c) Standalone script execution (`python3 <module>.py`) passes all internal gradchecks.
-
-Dimension II — Forward Representation Linear Independence & CKA/VIF Orthogonality:
-   - Evaluates all 14 domain operators on the exact same input tensor `X [B, L, D]`.
-   - Computes the 14x14 pairwise absolute cosine similarity matrix, SVD rank, and Variance
-     Inflation Factor (`VIF_i`) for each operator (verifying `rank == 14` and `max VIF < 2.0`,
-     proving zero functional collinearity or redundancy).
-
-Dimension III — Analytical Backward Input-Gradient Subspace Independence:
-   - Computes exact analytical input gradients `G_i = dL_i / dX` for all 14 operators
-     on the same input `X` and upstream seed `U`.
-   - Verifies that the 14 gradient vectors span a full 14-dimensional subspace (`rank == 14`).
-
-Dimension IV — Parameter-Space Cross-Sensitivity Isolation (`||dY_i / dTheta_j||_inf == 0`):
-   - Verifies that each operator's parameter dictionary is 100% encapsulated with
-     zero shared global state or cross-talk (`||dY_i / dTheta_j||_inf == 0.00e+00` for `i != j`).
-
-Dimension V — Irreplaceable Marginal Contribution (`Delta R^2_i > 0` in 4-Fold CV):
-   - Evaluates Leave-One-Operator-Out (LOOO) marginal generalization drop `Delta R^2_i`
-     across 4 folds when each of the 14 operators is removed from the ensemble,
-     proving every single operator provides unique, irreplaceable inductive bias.
+第一维按 STANDALONE_OPERATOR_FILES 逐项核对跨族导入、临时目录导入及适用的
+自检。记录源码摘要与相对路径，区分单文件和整族导入。--check-log 仅复核隔离记录。
+第二、三维在同一份样本上测量 14 路表示和输入梯度的秩、余弦及方差膨胀因子。
+第四维测量独立求值时参数加 5 后的输出差，非对角零由该求值方式保证。
+第五维用合成目标做四折逐路删减，并对第 14 路做零权重负对照。
+以上结果不能直接推断组合架构的耦合程度或真实任务中的必要性。
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
+from importlib.util import find_spec
+import json
 import math
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -231,7 +203,8 @@ def evaluate_all_14_domain_operators_independently(
     """
     Executes each of the 14 domain operators completely independently on the exact
     same input tensor `x [B, L, D]` and upstream gradient `grad_out [B, L, D]`,
-    returning `(outputs_list, input_gradients_list)`.
+    returning `(outputs_list, input_gradients_list)`.  Because outputs are not
+    composed, off-diagonal parameter perturbations are zero by construction.
     """
     rng = np.random.default_rng(seed)
     B, L, D = x.shape
@@ -242,7 +215,7 @@ def evaluate_all_14_domain_operators_independently(
     K_ext = 4
     P_tul = 3
 
-    bump = lambda idx, val: (val + 5.0) if perturb_domain_idx == idx else val
+    bump = lambda idx, val: (val + _PERTURBATION) if perturb_domain_idx == idx else val
 
     outputs: List[np.ndarray] = []
     grad_inputs: List[np.ndarray] = []
@@ -548,8 +521,114 @@ def evaluate_all_14_domain_operators_independently(
 # Backward-compatible alias
 evaluate_all_13_domain_operators_independently = evaluate_all_14_domain_operators_independently
 
+_PERTURBATION = 5.0
+_ISOLATION_METHODS = {
+    "standalone-import", "standalone-import+self-test",
+    "family-import", "family-import+self-test",
+}
+
+# 这些入口顺序打印一至多个 JSON 对象，进程正常退出不代表残差合格。
+_SPIN_JSON_CHECKS = {
+    "lattice1d": 6, "fock": 3, "schwinger": 2, "kogut_susskind": 1, "ks_ed": 1, "ks_basis": 1,
+}
+
+
+def _check_spin_output(stdout: str, expected: int = 1) -> None:
+    """逐组验证残差，禁止空报告、漏组、跳过、非有限值和超差。"""
+    decoder = json.JSONDecoder()
+    remaining = stdout.strip()
+    count = 0
+    while remaining:
+        group, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        count += 1
+        if not isinstance(group, dict) or any(k.startswith("skipped") for k in group):
+            raise ValueError(f"隔离自检第 {count} 组格式错误或存在跳过项")
+        residuals = {k: v for k, v in group.items() if not k.endswith("_magnitude")}
+        if not residuals:
+            raise ValueError(f"隔离自检第 {count} 组缺少残差")
+        for key, value in residuals.items():
+            if type(value) not in (float, int) or not abs(value) < 1e-5:
+                raise ValueError(f"隔离自检第 {count} 组的 {key} 未通过，残差为 {value!r}")
+    if count != expected:
+        raise ValueError(f"隔离自检应返回 {expected} 组，实际返回 {count} 组")
+
+
+def _check_cli_output(stdout: str) -> None:
+    """普通脚本使用显式通过标记，任何失败项都优先于此前的通过项。"""
+    failure = re.search(
+        r"(?im)^\s*(?:\[|\()?(?:FAIL(?:ED|URE)?|ERROR)\b|"
+        r"\[(?:FAIL(?:ED|URE)?|ERROR)\b|\b0\s+passed\b|\b[1-9]\d*\s+failed\b|失败\s*[1-9]\d*\s*条",
+        stdout,
+    )
+    passed = re.search(r"(?i)\[PASS(?:\s*<\s*[\d.e+-]+)?\]|\(PASS\)|\bALL\b.*\bPASSED\b", stdout)
+    if failure or not passed:
+        raise ValueError("自检含失败项或缺少明确的通过标记")
+    # payload 模块还会输出统一汇总，必须逐条对得上。
+    totals = re.findall(r"(?m)^判据 (\d+) 条，失败 (\d+) 条\s*$", stdout)
+    if totals:
+        count = len(re.findall(r"(?m)^\[PASS\] ", stdout))
+        if count == 0 or totals != [(str(count), "0")]:
+            raise ValueError("自检条数与逐项通过记录不一致")
+
+
+def _requires_self_test(path: str) -> bool:
+    """独立于日志逐路径确定计划。缺少 SciPy 时四维格点只能导入。"""
+    if not path.startswith("spin_chirality/"):
+        return _has_cli_entry(path)
+    stem = Path(path).stem
+    if stem == "lattice4d":
+        return find_spec("scipy") is not None
+    return stem == "operator" or stem in _SPIN_JSON_CHECKS
+
+
+def _suite_revision() -> str:
+    """以相对路径和源码内容标识审计版本，包含当前工作区未提交的修改。"""
+    root = Path(_SUITE_DIR)
+    digest = hashlib.sha256()
+    for source in sorted(root.rglob("*.py"), key=lambda p: p.relative_to(root).as_posix()):
+        digest.update(source.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        digest.update(source.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def _validate_isolation_log(lines, revision: str, expected: Tuple[str, ...]) -> bool:
+    """核对全通过记录。路径顺序可变，重复、漏项、未知验证方式和跳过均不能通过。"""
+    versions = []
+    paths = []
+    tested = set()
+    for line in lines:
+        line = line.strip()
+        if line.startswith("[SOURCE SHA256] "):
+            versions.append(line.removeprefix("[SOURCE SHA256] "))
+        elif line.startswith("[ISOLATED "):
+            path, _, method = line.removeprefix("[ISOLATED PASS] ").partition(" | ")
+            if not line.startswith("[ISOLATED PASS] ") or method not in _ISOLATION_METHODS:
+                raise ValueError(f"隔离检查未通过或记录格式错误 {line}")
+            if method.startswith("family-import") != (len(_family_of(path)) > 1):
+                raise ValueError(f"隔离方式与模块所属分组不匹配 {path}")
+            paths.append(path)
+            if method.endswith("+self-test"):
+                tested.add(path)
+    if not revision or versions != [revision]:
+        raise ValueError("日志缺少唯一匹配的源码版本")
+    if len(expected) != len(set(expected)) or sorted(paths) != sorted(expected):
+        raise ValueError("隔离检查记录与清单不一致，检查重复路径、漏项或额外模块")
+    for path in expected:
+        if (path in tested) != _requires_self_test(path):
+            raise ValueError(f"隔离自检标记与执行计划不一致 {path}")
+    return True
+
+
+def verify_isolation_archive(path: Path) -> bool:
+    """只核对归档中的源码摘要、隔离路径、状态与方式，不重新运行算子。"""
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        return _validate_isolation_log(stream, _suite_revision(), STANDALONE_OPERATOR_FILES)
+
 
 def run_five_dimensional_operator_independence_verification() -> None:
+    if not __debug__:
+        raise RuntimeError("该审计使用断言，请在未启用 -O 的解释器中运行")
     print("=" * 98)
     print(
         f"COMPREHENSIVE 5-DIMENSIONAL OPERATOR INDEPENDENCE VERIFICATION SUITE "
@@ -560,12 +639,16 @@ def run_five_dimensional_operator_independence_verification() -> None:
     # ==========================================================================
     # DIMENSION I: Physical File & Runtime Isolation Independence
     # ==========================================================================
-    print("\n[Dimension I] Physical File & Runtime Isolation Audit (Zero Sibling Dependencies)")
+    print("\n[Dimension I] 跨族导入检查及单文件或整族隔离验证")
     print("-" * 98)
+    revision = _suite_revision()
+    records = [f"[SOURCE SHA256] {revision}"]
+    print(records[0], flush=True)
     _stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
     local_stems = {os.path.basename(f)[:-3] for f in STANDALONE_OPERATOR_FILES} - set(_stdlib_names)
 
     for rel_path in STANDALONE_OPERATOR_FILES:
+        method = "family-import" if len(_family_of(rel_path)) > 1 else "standalone-import"
         fpath = os.path.join(_SUITE_DIR, rel_path)
         fname = os.path.basename(rel_path)
         with open(fpath, "r", encoding="utf-8") as f:
@@ -600,24 +683,27 @@ def run_five_dimensional_operator_independence_verification() -> None:
                     if os.path.exists(_fam_src):
                         shutil.copy2(_fam_src, os.path.join(sc_dst, os.path.basename(_fam_rel)))
                 if stem == "operator":
+                    method += "+self-test"
                     _probe = (
                         "import spin_chirality.operator as op; "
                         "r21 = op._check_self_contained(); "
                         "r43 = op._check_axis_smoothness(); "
                         "r44 = op._check_strang_time_dependent(); "
                         "r45 = op._check_real_wrapper_procrustes(); "
-                        "w = max(max(abs(v) for k, v in d.items() if not k.endswith('_magnitude') and not k.startswith('skipped')) for d in (r21, r43, r44, r45)); "
-                        "assert w < 1e-5, f'worst={w}'; print('[PASS]')"
+                        "groups = (r21, r43, r44, r45); "
+                        "assert all(any(not k.endswith('_magnitude') and not k.startswith('skipped') "
+                        "for k in d) and op._audit_worst(d) < 1e-5 for d in groups), groups; "
+                        "print('[PASS]')"
                     )
                 elif stem == "lattice4d":
                     _probe = (
                         "import spin_chirality.lattice4d as l4d; "
-                        "assert (not l4d.HAS_SCIPY) or abs(l4d.free_index(4)) < 1e-12; print('[PASS]')"
+                        "assert (not l4d.HAS_SCIPY) or abs(l4d.free_index(4)) < 1e-12; "
+                        "print('[PASS] self-test' if l4d.HAS_SCIPY else '[PASS] import')"
                     )
-                elif stem in {"fock", "kogut_susskind", "ks_ed", "ks_basis", "lattice1d", "schwinger"}:
-                    _probe = (
-                        f"import runpy; runpy.run_module('spin_chirality.{stem}', run_name='__main__'); print('[PASS]')"
-                    )
+                elif stem in _SPIN_JSON_CHECKS:
+                    method += "+self-test"
+                    _probe = f"import runpy; runpy.run_module('spin_chirality.{stem}', run_name='__main__')"
                 else:
                     _probe = f"import spin_chirality.{stem}; print('[PASS]')"
                 r_imp = subprocess.run(
@@ -626,9 +712,16 @@ def run_five_dimensional_operator_independence_verification() -> None:
                     capture_output=True,
                     text=True,
                 )
-                assert r_imp.returncode == 0 and "PASS" in r_imp.stdout, (
-                    f"Isolated check failed for {rel_path}: {r_imp.stderr}"
-                )
+                assert r_imp.returncode == 0, f"隔离检查失败 {rel_path} {r_imp.stderr}"
+                if stem in _SPIN_JSON_CHECKS:
+                    try:
+                        _check_spin_output(r_imp.stdout, _SPIN_JSON_CHECKS[stem])
+                    except ValueError as exc:
+                        raise ValueError(f"{rel_path} {exc}") from exc
+                else:
+                    _check_cli_output(r_imp.stdout)
+                if stem == "lattice4d" and "[PASS] self-test" in r_imp.stdout:
+                    method += "+self-test"
             else:
                 dst = os.path.join(iso_dir, fname)
                 # 模块族（如 payload 共用 payload_core 底座）需要整族一起拷贝，
@@ -647,6 +740,7 @@ def run_five_dimensional_operator_independence_verification() -> None:
                 assert r_imp.returncode == 0, f"Isolated import failed for {rel_path}: {r_imp.stderr}"
 
                 if _has_cli_entry(rel_path):
+                    method += "+self-test"
                     # 上游的 CLI 层把判据放在显式的 --check 开关后面（默认只打印结果表），
                     # 所以这里按上游约定带上 --check，让输出含 [PASS]。
                     _args = [sys.executable, dst]
@@ -658,11 +752,17 @@ def run_five_dimensional_operator_independence_verification() -> None:
                         capture_output=True,
                         text=True,
                     )
-                    assert r_run.returncode == 0 and ("PASS" in r_run.stdout or "passed" in r_run.stdout), (
-                        f"Standalone run failed for {rel_path}: {r_run.stderr}"
-                    )
+                    if r_run.returncode != 0:
+                        raise ValueError(f"{rel_path} 自检退出码 {r_run.returncode} {r_run.stderr[-1000:]}")
+                    try:
+                        _check_cli_output(r_run.stdout)
+                    except ValueError as exc:
+                        raise ValueError(f"{rel_path} {exc}\n{r_run.stdout[-1000:]}") from exc
 
-        print(f"   [ISOLATED PASS] {rel_path:62s} | AST Sibling Deps: 0 | TempDir Run: PASS")
+        records.append(f"[ISOLATED PASS] {rel_path} | {method}")
+        print(records[-1], flush=True)
+
+    _validate_isolation_log(records, _suite_revision(), STANDALONE_OPERATOR_FILES)
 
     # ==========================================================================
     # DIMENSION II: Forward Representation Linear Independence & VIF Orthogonality
@@ -698,17 +798,17 @@ def run_five_dimensional_operator_independence_verification() -> None:
 
     for i, name in enumerate(DOMAIN_OPERATOR_NAMES):
         max_pair_cos = float(np.max(np.delete(cos_mat[i], i)))
+        assert vifs[i] < 2.0 and max_pair_cos < 0.60
         print(
             f"   Op [{name:27s}] | Max Pairwise |Cos|: {max_pair_cos:.4f} "
-            f"| VIF: {vifs[i]:5.2f} (< 2.0)  [ORTHOGONAL]"
+            f"| VIF: {vifs[i]:5.2f}  [余弦与方差膨胀因子均在阈值内]"
         )
-        assert vifs[i] < 2.0 and max_pair_cos < 0.60
 
+    assert rep_rank == M
     print(
         f"   --> Joint Nonlinear Subspace Rank: {rep_rank} / {M} (Full Rank) "
         f"| Mean Off-Diag |Cos|: {mean_off_diag_cos:.4f} | Max VIF: {float(np.max(vifs)):.2f}  [PASS]"
     )
-    assert rep_rank == M
 
     # ==========================================================================
     # DIMENSION III: Analytical Backward Input-Gradient Subspace Independence
@@ -731,15 +831,16 @@ def run_five_dimensional_operator_independence_verification() -> None:
     grad_rank = int(np.linalg.matrix_rank(G_unit, tol=1e-5))
     grad_vifs = np.diag(np.linalg.inv(G_unit.T @ G_unit))
 
-    print(f"   Joint Input-Gradient Matrix Rank  : {grad_rank} / {M}  [PASS == 14/14 Full Rank]")
-    print(f"   Mean Pairwise Gradient |Cos(Gi,Gj)|: {mean_grad_cos:.4f}  (Max Off-Diag: {max_grad_cos:.4f} < 0.80)")
-    print(f"   Max Gradient Variance Inflation   : {float(np.max(grad_vifs)):.2f}  [PASS < 5.0: Orthogonal Backprop Directions]")
     assert grad_rank == M and max_grad_cos < 0.80 and float(np.max(grad_vifs)) < 5.0
+    print(f"   输入梯度矩阵的秩 = {grad_rank} / {M}")
+    print(f"   梯度绝对余弦均值 = {mean_grad_cos:.4f}，非对角最大值 = {max_grad_cos:.4f} < 0.80")
+    print(f"   最大梯度方差膨胀因子 = {float(np.max(grad_vifs)):.2f} < 5.0")
 
     # ==========================================================================
-    # DIMENSION IV: Parameter-Space Cross-Sensitivity Isolation (`||dY_i/dTheta_j|| == 0`)
+    # DIMENSION IV: Parallel-harness parameter encapsulation.  This is not a
+    # composed-architecture cross-sensitivity proof.
     # ==========================================================================
-    print("\n[Dimension IV] 14x14 Parameter-Space Cross-Sensitivity Jacobian Audit (Zero Cross-Talk)")
+    print("\n[Dimension IV] 14x14 Parallel-Harness Parameter Encapsulation (Off-Diagonal Zero By Construction)")
     print("-" * 98)
     cross_talk_mat = np.zeros((M, M), dtype=np.float64)
     for j in range(M):
@@ -749,27 +850,28 @@ def run_five_dimensional_operator_independence_verification() -> None:
         for i in range(M):
             cross_talk_mat[i, j] = float(np.max(np.abs(outputs[i] - outs_pert[i])))
 
-    diag_self_sens = np.diag(cross_talk_mat)
+    diag_response = np.diag(cross_talk_mat)
     max_off_diag_leakage = float(np.max(cross_talk_mat[off_diag_mask]))
-    min_self_sens = float(np.min(diag_self_sens))
+    min_response = float(np.min(diag_response))
 
-    print(f"   Min Diagonal Self-Sensitivity   min_i ||dY_i / dTheta_i||_inf : {min_self_sens:.4e} > 0  [PASS: All 14 Active]")
-    print(f"   Max Off-Diagonal Cross-Talk     max_{{i!=j}} ||dY_i / dTheta_j||_inf : {max_off_diag_leakage:.2e}  [PASS == 0.00e+00]")
-    assert min_self_sens > 1e-3 and max_off_diag_leakage == 0.0
+    print(f"   参数扰动 {_PERTURBATION:+g} 后，各路最大绝对输出差的最小值 = {min_response:.4e}")
+    print(f"   独立求值时非对角最大绝对输出差 = {max_off_diag_leakage:.2e}")
+    assert np.isfinite(cross_talk_mat).all() and min_response > 1e-3 and max_off_diag_leakage == 0.0
 
     # ==========================================================================
-    # DIMENSION V: Leave-One-Operator-Out (LOOO) Marginal Generalization Audit
+    # DIMENSION V: 合成目标的四折特征恢复试验
     # ==========================================================================
-    print("\n[Dimension V] Leave-One-Operator-Out (LOOO) Unique Variance Contribution (4-Fold CV)")
+    print("\n[Dimension V] 合成目标的四折特征恢复试验（逐路删除）")
     print("-" * 98)
     N_cv = B * L
     F_3d = (F_unit * math.sqrt(F_unit.shape[0])).reshape(B, L, D, M)
     X_design = F_3d.reshape(N_cv, D, M)
 
     true_w = np.ones((M,), dtype=np.float64) / math.sqrt(M)
-    Y_target = np.einsum("ndm,m->nd", X_design, true_w) + rng.standard_normal((N_cv, D)) * 0.02
+    noise = rng.standard_normal((N_cv, D)) * 0.02
+    target = np.einsum("ndm,m->nd", X_design, true_w) + noise
 
-    def cv_r2(feature_tensor: np.ndarray) -> float:
+    def cv_r2(feature_tensor: np.ndarray, y: np.ndarray) -> float:
         n_folds = 4
         fsize = N_cv // n_folds
         r2s: List[float] = []
@@ -778,28 +880,41 @@ def run_five_dimensional_operator_independence_verification() -> None:
             va = np.arange(v0, v1)
             tr = np.concatenate([np.arange(0, v0), np.arange(v1, N_cv)])
             X_tr = feature_tensor[tr].reshape(-1, feature_tensor.shape[-1])
-            Y_tr = Y_target[tr].reshape(-1, 1)
+            Y_tr = y[tr].reshape(-1, 1)
             X_va = feature_tensor[va].reshape(-1, feature_tensor.shape[-1])
-            Y_va = Y_target[va].reshape(-1, 1)
+            Y_va = y[va].reshape(-1, 1)
             w_hat = np.linalg.solve(X_tr.T @ X_tr + 1e-4 * np.eye(X_tr.shape[-1]), X_tr.T @ Y_tr)
             pred = X_va @ w_hat
             r2s.append(1.0 - float(np.sum((Y_va - pred) ** 2) / np.sum((Y_va - np.mean(Y_va)) ** 2)))
         return float(np.mean(r2s))
 
-    r2_full = cv_r2(X_design)
-    print(f"   Full 14-Operator Ensemble Out-of-Sample 4-Fold CV R2 : {r2_full:.4f}")
+    r2_full = cv_r2(X_design, target)
+    print(f"   合成目标的完整模型四折 R2 = {r2_full:.8f}")
     for i, name in enumerate(DOMAIN_OPERATOR_NAMES):
         keep_cols = [k for k in range(M) if k != i]
-        r2_looo = cv_r2(X_design[:, :, keep_cols])
+        r2_looo = cv_r2(X_design[:, :, keep_cols], target)
         delta_r2 = r2_full - r2_looo
         print(
-            f"   LOOO Drop without [{name:27s}] | R2={r2_looo:.4f} "
-            f"| Unique Delta R2 = +{delta_r2:.4f}  [IRREPLACEABLE]"
+            f"   删除 [{name:27s}] | R2={r2_looo:.8f} "
+            f"| Delta R2 = {delta_r2:+.8f}"
         )
         assert delta_r2 > 0.020
 
+    # 仅改变合成标签第 14 路的权重，保留原始噪声、特征、其余权重和分折。
+    control_w = true_w.copy()
+    control_w[-1] = 0.0
+    control = np.einsum("ndm,m->nd", X_design, control_w) + noise
+    control_full = cv_r2(X_design, control)
+    control_reduced = cv_r2(X_design[:, :, :-1], control)
+    control_drop = control_full - control_reduced
+    print(f"   负对照（第 14 路权重为零）R2={control_full:.8f} | 删除后 R2={control_reduced:.8f} "
+          f"| Delta R2 = {control_drop:+.8e}")
+    assert abs(control_drop) < 1e-3
+
     print("=" * 98)
-    print("ALL 5 DIMENSIONS OF OPERATOR INDEPENDENCE VERIFIED SUCCESSFULLY!")
+    if _suite_revision() != revision:
+        raise RuntimeError("运行期间源码发生变化，需重新审计")
+    print("五维审计判据通过。合成目标的分数仅适用于本次特征恢复试验。")
     print("=" * 98)
 
 
@@ -816,4 +931,16 @@ __all__ = [
 
 
 if __name__ == "__main__":
-    run_five_dimensional_operator_independence_verification()
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-log", type=Path, help="仅核对隔离归档与当前源码和清单的一致性")
+    args = parser.parse_args()
+    if args.check_log is None:
+        run_five_dimensional_operator_independence_verification()
+    else:
+        try:
+            verify_isolation_archive(args.check_log)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"隔离记录与当前源码一致，共 {len(STANDALONE_OPERATOR_FILES)} 项")
