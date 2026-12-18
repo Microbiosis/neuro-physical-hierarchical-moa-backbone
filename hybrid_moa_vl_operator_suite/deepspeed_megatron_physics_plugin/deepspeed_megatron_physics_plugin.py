@@ -1276,6 +1276,7 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
         if HAS_TORCH:
             super().__init__()
         self.d_model = d_model
+        self._zero_wrapper: Optional[Any] = None
         dh = d_model // 2
 
         rng = np.random.default_rng(seed)
@@ -1298,8 +1299,7 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
         g3 = np.array(0.55, dtype=np.float64)
         g6 = np.array(0.60, dtype=np.float64)
 
-        # Unconditionally define self._params for both PyTorch and NumPy execution
-        self._params: Dict[str, np.ndarray] = {
+        params = {
             "s0_omega_raw": s0_om,
             "s0_m_gap_raw": s0_mg,
             "s0_alpha_raw": s0_al,
@@ -1317,23 +1317,24 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
         }
 
         if HAS_TORCH:
-            self.s0_omega_raw = nn.Parameter(torch.from_numpy(s0_om))
-            self.s0_m_gap_raw = nn.Parameter(torch.from_numpy(s0_mg))
-            self.s0_alpha_raw = nn.Parameter(torch.from_numpy(s0_al))
+            for name, value in params.items():
+                self.register_parameter(name, nn.Parameter(torch.from_numpy(value)))
+        else:
+            self._numpy_params = params
 
-            self.s1_omega_raw = nn.Parameter(torch.from_numpy(s1_om))
-            self.s1_gamma_raw = nn.Parameter(torch.from_numpy(s1_gm))
-            self.s1_dt_raw = nn.Parameter(torch.from_numpy(s1_dt))
-            self.s1_kappa_inh_raw = nn.Parameter(torch.from_numpy(s1_kp))
-
-            self.s3_branch_mix_raw = nn.Parameter(torch.from_numpy(s3_bm))
-            self.s6_tau_raw = nn.Parameter(torch.from_numpy(s6_tu))
-            self.s6_beta_raw = nn.Parameter(torch.from_numpy(s6_bt))
-
-            self.gate_stage0 = nn.Parameter(torch.tensor(0.50, dtype=torch.float64))
-            self.gate_stage1 = nn.Parameter(torch.tensor(0.40, dtype=torch.float64))
-            self.gate_stage3 = nn.Parameter(torch.tensor(0.55, dtype=torch.float64))
-            self.gate_stage6 = nn.Parameter(torch.tensor(0.60, dtype=torch.float64))
+    @property
+    def _params(self) -> Dict[str, np.ndarray]:
+        """取当前参数，避免模型迁移、重新载入或训练后继续读初始化数组。"""
+        if not HAS_TORCH:
+            return self._numpy_params
+        result = {}
+        for name, p in self.named_parameters(recurse=False):
+            if self._zero_wrapper is not None and p.ds_status == "PARTITIONED":
+                # 分片训练中仅取快照，保留待执行 optimizer.step() 的局部参数和梯度。
+                p = self._zero_wrapper._gather_shards(name, p)
+            # CPU 双精度保留共享视图，供有限差分自检逐元素扰动。
+            result[name] = p.detach().to(device="cpu", dtype=torch.float64).numpy()
+        return result
 
     def forward_with_boundary(
         self,
@@ -1510,6 +1511,7 @@ class DeepSpeedZeROCompatibleWrapper:
         self._all_rank_shards: Dict[str, List[Any]] = {}
 
         if HAS_TORCH and isinstance(block, nn.Module):
+            self.block._zero_wrapper = self
             self._initialize_torch_zero_metadata()
             self._register_deepspeed_zero_hooks()
         else:
@@ -1616,6 +1618,18 @@ class DeepSpeedZeROCompatibleWrapper:
         self.is_sharded = True
         return rank_slices
 
+    def _gather_shards(self, name: str, p: Any) -> Any:
+        """将各进程的分片拼成一个完整张量，不改变参数或梯度的状态。"""
+        meta = self._param_partitions[name]
+        local = p.detach().reshape(-1).contiguous()
+        if self._is_dist_active():
+            shards = [torch.empty_like(local) for _ in range(self.world_size)]
+            dist.all_gather(shards, local, group=self.dp_group)
+        else:
+            shards = [s.to(device=p.device, dtype=p.dtype) for s in self._all_rank_shards[name]]
+            shards[self.rank] = local
+        return torch.cat(shards)[:meta["numel"]].view(meta["shape"])
+
     def all_gather_parameters(self) -> None:
         """
         Reconstructs full parameter tensors across all ranks via `dist.all_gather`
@@ -1624,30 +1638,15 @@ class DeepSpeedZeROCompatibleWrapper:
         if not (HAS_TORCH and isinstance(self.block, nn.Module)):
             return
 
-        use_dist = (
-            dist is not None
-            and dist.is_initialized()
-            and dist.get_world_size(group=self.dp_group) == self.world_size
-        )
-
         for name, p in self.block.named_parameters():
             if getattr(p, "ds_status", "AVAILABLE") == "AVAILABLE" and tuple(p.shape) == p.ds_shape:
                 continue
-            meta = self._param_partitions[name]
-            chunk = meta["chunk_size"]
-            total = meta["numel"]
-            orig_shape = meta["shape"]
+            full = self._gather_shards(name, p)
 
-            if use_dist:
-                gather_list = [torch.empty(chunk, dtype=p.dtype, device=p.device) for _ in range(self.world_size)]
-                dist.all_gather(gather_list, p.ds_tensor.contiguous(), group=self.dp_group)
-                full_padded = torch.cat(gather_list, dim=0)
-            else:
-                shards = self._all_rank_shards[name]
-                shards[self.rank] = p.ds_tensor
-                full_padded = torch.cat(shards, dim=0)
-
-            p.data = full_padded[:total].view(orig_shape).contiguous()
+            # 上一步的局部梯度不能参与下一次全量反传（包括 zero_grad(False)）。
+            if p.grad is not None and p.grad is getattr(p, "ds_grad_shard", None):
+                p.grad = None
+            p.data = full
             p.ds_status = "AVAILABLE"
 
     def release_partitioned_parameters(self) -> None:
@@ -1663,10 +1662,13 @@ class DeepSpeedZeROCompatibleWrapper:
             p.data = p.ds_tensor
             p.ds_status = "PARTITIONED"
 
-    def reduce_scatter_gradients(self) -> Dict[str, Any]:
+    def reduce_scatter_gradients(self, release_params: bool = True) -> Dict[str, Any]:
         """
         Reduces full parameter gradients across DP ranks and scatters the local 1/N gradient
         shard into `p.ds_grad_shard` (using `dist.reduce_scatter_tensor` or `dist.all_reduce` + slice).
+        ZeRO-3 默认按进程求和，释放全量参数时同步把 p.grad 换成局部梯度。
+        归约后直接调用 optimizer.step()，再清梯度并执行下一次前向。
+        release_params=False 时保留全量参数和原始梯度，由调用方处理返回的分片。
         """
         grad_shards: Dict[str, Any] = {}
         if not (HAS_TORCH and isinstance(self.block, nn.Module)):
@@ -1678,6 +1680,9 @@ class DeepSpeedZeROCompatibleWrapper:
             and dist.get_world_size(group=self.dp_group) == self.world_size
         )
 
+        reduce_scatter = getattr(dist, "reduce_scatter_single", None) or getattr(
+            dist, "reduce_scatter_tensor", None
+        )
         for name, p in self.block.named_parameters():
             if p.grad is None:
                 continue
@@ -1690,23 +1695,26 @@ class DeepSpeedZeROCompatibleWrapper:
             padded_g = torch.zeros(padded_total, dtype=flat_g.dtype, device=flat_g.device)
             padded_g[:total].copy_(flat_g)
 
-            if use_dist:
-                if hasattr(dist, "reduce_scatter_tensor"):
-                    local_g = torch.empty(chunk, dtype=flat_g.dtype, device=flat_g.device)
-                    dist.reduce_scatter_tensor(local_g, padded_g, group=self.dp_group)
-                else:
-                    dist.all_reduce(padded_g, group=self.dp_group)
-                    local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
+            if use_dist and reduce_scatter is not None:
+                local_g = torch.empty(chunk, dtype=flat_g.dtype, device=flat_g.device)
+                reduce_scatter(local_g, padded_g, group=self.dp_group)
             else:
+                if use_dist:
+                    dist.all_reduce(padded_g, group=self.dp_group)
                 local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
 
             p.ds_grad_shard = local_g
             grad_shards[name] = local_g
+        if release_params and self.zero_stage >= 3:
+            self.release_partitioned_parameters()
+            for name, p in self.block.named_parameters():
+                p.grad = grad_shards.get(name)
         return grad_shards
 
     def _register_deepspeed_zero_hooks(self) -> None:
         def zero_pre_hook(module, inputs):
-            self.all_gather_parameters()
+            if inputs and isinstance(inputs[0], torch.Tensor):
+                self.all_gather_parameters()
 
         def zero_post_hook(module, inputs, outputs):
             out_requires_grad = (
@@ -1714,11 +1722,16 @@ class DeepSpeedZeROCompatibleWrapper:
                 and isinstance(outputs, torch.Tensor)
                 and outputs.requires_grad
             )
-            if not out_requires_grad:
+            if isinstance(outputs, torch.Tensor) and not out_requires_grad:
                 self.release_partitioned_parameters()
+
+        def zero_bwd_pre_hook(module, grad_output):
+            self.all_gather_parameters()
 
         self.block.register_forward_pre_hook(zero_pre_hook)
         self.block.register_forward_hook(zero_post_hook)
+        if hasattr(self.block, "register_full_backward_pre_hook"):
+            self.block.register_full_backward_pre_hook(zero_bwd_pre_hook)
 
     def _setup_numpy_zero_partitions(self) -> None:
         offset = 0
@@ -1728,17 +1741,12 @@ class DeepSpeedZeROCompatibleWrapper:
             offset += numel
 
     def forward(self, x: Any) -> Any:
-        self.all_gather_parameters()
-        out = self.block.forward(x)
-        out_requires_grad = (
-            HAS_TORCH
-            and torch.is_grad_enabled()
-            and isinstance(out, torch.Tensor)
-            and out.requires_grad
-        )
-        if not out_requires_grad:
-            self.release_partitioned_parameters()
-        return out
+        if HAS_TORCH and isinstance(self.block, nn.Module) and isinstance(x, torch.Tensor):
+            return self.block(x)
+        return self.block.forward(x)
+
+    def __call__(self, x: Any) -> Any:
+        return self.forward(x)
 
 
 # ==============================================================================
@@ -1784,6 +1792,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             and dist is not None
             and dist.is_initialized()
             and num_sp_ranks > 1
+            and dist.get_world_size(group=sp_group) == num_sp_ranks
         )
 
         if use_dist_p2p and rank > 0:
@@ -1797,7 +1806,12 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             q_in = q_in_prev
             p_in = p_in_prev
 
-        if HAS_TORCH and x_local.is_cuda and HAS_TRITON:
+        # 各段可以为空，空段也要传递边界，并参与同一组参数梯度求和。
+        ctx.param_dtypes = tuple(p.dtype for p in (
+            s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
+            s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
+        ))
+        if B and L_local and HAS_TORCH and x_local.is_cuda and HAS_TRITON:
             ctx.mode = "cuda_triton"
             y_local, q_term, p_term, (y0, y1, y3, y6), q_traj, p_traj = dispatch_triton_cuda_kernels(
                 x_local, q_in, p_in,
@@ -1890,6 +1904,16 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             else torch.zeros((B, dh), dtype=dt, device=dev)
         )
 
+        def summed_gradients(*grads):
+            if not use_dist_p2p:
+                return grads
+            # 先回传边界梯度，再对所有进程共享的参数求和，避免阻塞上一个分段。
+            values = [g.to(dtype=dtype).contiguous()
+                      for g, dtype in zip(grads, ctx.param_dtypes, strict=True)]
+            for g in values:
+                dist.all_reduce(g, op=dist.ReduceOp.SUM, group=sp_group)
+            return values
+
         # 1. Receive upstream adjoint co-state gradients from Rank (rank + 1)
         if use_dist_p2p and (rank + 1 < num_sp_ranks):
             dq_recv = torch.empty((B, dh), dtype=dt, device=dev)
@@ -1933,10 +1957,12 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             return (
                 dx_tot_t, dq_init_t, dp_init_t,
                 None, None, None,
-                d_s0_om, d_s0_mg, d_s0_al,
-                d_s1_om, d_s1_gm, d_s1_dt, d_s1_kp,
-                d_s3_bm, d_s6_tu, d_s6_bt,
-                dg0_t, dg1_t, dg3_t, dg6_t,
+                *summed_gradients(
+                    d_s0_om, d_s0_mg, d_s0_al,
+                    d_s1_om, d_s1_gm, d_s1_dt, d_s1_kp,
+                    d_s3_bm, d_s6_tu, d_s6_bt,
+                    dg0_t, dg1_t, dg3_t, dg6_t,
+                ),
             )
 
         w0, w1, w3, w6, raw_gates = ctx.gates
@@ -1982,20 +2008,22 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             None,
             None,
             None,
-            to_t(g0["omega_raw"]),
-            to_t(g0["m_gap_raw"]),
-            to_t(g0["alpha_raw"]),
-            to_t(g1["omega_raw"]),
-            to_t(g1["gamma_raw"]),
-            to_t(g1["dt_raw"]),
-            to_t(g1["kappa_inh_raw"]),
-            to_t(g3["branch_mix_raw"]),
-            to_t(g6["tau_raw"]),
-            to_t(g6["beta_raw"]),
-            to_t(np.array(dg0, dtype=np.float64)),
-            to_t(np.array(dg1, dtype=np.float64)),
-            to_t(np.array(dg3, dtype=np.float64)),
-            to_t(np.array(dg6, dtype=np.float64)),
+            *summed_gradients(
+                to_t(g0["omega_raw"]),
+                to_t(g0["m_gap_raw"]),
+                to_t(g0["alpha_raw"]),
+                to_t(g1["omega_raw"]),
+                to_t(g1["gamma_raw"]),
+                to_t(g1["dt_raw"]),
+                to_t(g1["kappa_inh_raw"]),
+                to_t(g3["branch_mix_raw"]),
+                to_t(g6["tau_raw"]),
+                to_t(g6["beta_raw"]),
+                to_t(np.array(dg0, dtype=np.float64)),
+                to_t(np.array(dg1, dtype=np.float64)),
+                to_t(np.array(dg3, dtype=np.float64)),
+                to_t(np.array(dg6, dtype=np.float64)),
+            ),
         )
 
 
@@ -2289,6 +2317,7 @@ def run_verification_suite() -> Dict[str, Any]:
     assert interior_token_influence > 1e-3, "Boundary state ignored interior tokens!"
 
     # 4. Real DeepSpeed ZeRO-3 Parameter Partitioning, AllGather & ReduceScatter Audit
+    total_original_elements = sum(p.size for p in plugin_block._params.values())
     zero_wrapper = DeepSpeedZeROCompatibleWrapper(plugin_block, zero_stage=3, num_ranks=4, rank=0)
     shards = zero_wrapper.partition_parameters_across_ranks(num_ranks=4)
     assert len(shards) == 4
@@ -2296,7 +2325,6 @@ def run_verification_suite() -> Dict[str, Any]:
         sum(int(arr.numel() if HAS_TORCH and isinstance(arr, torch.Tensor) else arr.size) for arr in s.values())
         for s in shards
     )
-    total_original_elements = sum(p.size for p in plugin_block._params.values())
     assert total_sharded_elements == total_original_elements
 
     y_zero = zero_wrapper.forward(x_input)

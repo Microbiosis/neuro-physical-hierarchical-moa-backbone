@@ -66,6 +66,7 @@ def _run_checks(rank):
             continue
         got = shard.flatten()[:end - start]
         expected = ref_sum[name][start:end]
+        torch.testing.assert_close(got, expected, rtol=0, atol=1e-12)
         worst = max(worst, float((got.double() - expected.double()).abs().max()))
         checked += 1
     print("[r%d] 3.REDUCE_SCATTER %d shards worst=%.3e %s" % (
@@ -80,16 +81,50 @@ def _run_checks(rank):
     )
     dist.all_reduce(shard_sum, op=dist.ReduceOp.SUM)
     dist.all_reduce(grad_sum, op=dist.ReduceOp.SUM)
-    ratio = float(shard_sum[0]) / max(abs(float(grad_sum[0])), 1e-12)
     if rank == 0:
-        print("  4.SUM shards=%.8f grads=%.8f ratio=%.8f" % (
-            float(shard_sum[0]), float(grad_sum[0]), ratio,
+        print("  4.SUM shards=%.8f grads=%.8f diff=%.3e" % (
+            float(shard_sum[0]), float(grad_sum[0]), float((shard_sum - grad_sum).abs().item()),
         ), flush=True)
 
     if worst >= 1e-12:
         raise RuntimeError("reduce-scatter mismatch: worst=%.3e" % worst)
-    if abs(abs(ratio) - 1.0) >= 1e-12:
-        raise RuntimeError("gradient sum mismatch: ratio=%.8f" % ratio)
+    torch.testing.assert_close(shard_sum, grad_sum, rtol=1e-12, atol=1e-12)
+
+    # 独立的全量模型使用同一批数据，梯度按进程求和。复用第一轮已归约的分片。
+    reference = m.HybridPhysicalMoABlock(d_model=d_model, seed=101)
+    opt = torch.optim.SGD(block.parameters(), lr=0.01)
+    full_opt = torch.optim.SGD(reference.parameters(), lr=0.01)
+    for step in range(2):
+        if step:
+            opt.zero_grad(set_to_none=True)
+            x = torch.randn_like(x)
+            zero3(x).sum().backward()
+            zero3.reduce_scatter_gradients()
+        full_opt.zero_grad(set_to_none=True)
+        expected_y = reference(x)
+        expected_y.sum().backward()
+        # 所有进程一起读当前参数的快照。更新前的复核不能破坏分片和已归约梯度。
+        torch.testing.assert_close(torch.from_numpy(zero3(x.numpy())), expected_y.detach(),
+                                   rtol=0, atol=1e-10)
+        for name, p in block.named_parameters():
+            if p.ds_status != "PARTITIONED" or p.grad is not p.ds_grad_shard:
+                raise RuntimeError(f"读取 {name} 后丢失局部分片或梯度")
+        for p in reference.parameters():
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+        full_opt.step()
+        opt.step()
+        for name, p in block.named_parameters():
+            valid = max(0, p.ds_numel - rank * p.numel())
+            if torch.count_nonzero(p[valid:]):
+                raise RuntimeError(f"{name} 的分片补齐位被更新")
+        zero3.all_gather_parameters()
+        max_error = 0.0
+        for name, p in block.named_parameters():
+            expected = reference.get_parameter(name)
+            torch.testing.assert_close(p, expected, rtol=0, atol=1e-12)
+            max_error = max(max_error, float((p - expected).detach().abs().max()))
+        zero3.release_partitioned_parameters()
+        print(f"[r{rank}] SGD step={step+1} worst={max_error:.3e}", flush=True)
 
 
 def _worker(rank, world_size, init_method=None):
