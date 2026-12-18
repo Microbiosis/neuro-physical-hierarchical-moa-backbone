@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from .hybrid_interleaved_operator import (
+    HybridInterleavedConfig,
+    HybridInterleavedOutput,
+    block_diag_woodbury_cayley_np,
+    causal_born_sparse_kv_np,
+    hybrid_interleaved_forward_np,
+    per_token_energy_match_np,
+    woodbury_cayley_block_apply_np,
+)
 from .schrodinger_wpdu_operators import (
     HAS_TORCH,
     BornSpikeCollapseFn,
@@ -34,6 +43,8 @@ __all__ = [
     "CayleyUnitaryLinear",
     "ComplexFormat",
     "EnergySpikeCollapseFn",
+    "HybridInterleavedConfig",
+    "HybridInterleavedOutput",
     "MultimodalSchrodingerLayer",
     "MultimodalSchrodingerWorldModel",
     "SchrodingerOutput",
@@ -48,8 +59,13 @@ __all__ = [
     "WaveParticleOutput",
     "WorldModelConfig",
     "WorldModelOutput",
+    "block_diag_woodbury_cayley_np",
+    "causal_born_sparse_kv_np",
+    "hybrid_interleaved_forward_np",
     "pack_wave",
+    "per_token_energy_match_np",
     "sinkhorn_doubly_stochastic",
     "split_wave",
     "wave_particle_duality_loss",
+    "woodbury_cayley_block_apply_np",
 ]
