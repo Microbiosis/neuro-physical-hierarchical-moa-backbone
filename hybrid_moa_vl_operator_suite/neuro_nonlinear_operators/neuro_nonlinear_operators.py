@@ -160,10 +160,12 @@ if HAS_TRITON:
             g_nmda = tl.load(GNmda_ptr + cols, mask=mask, other=0.0).to(ACC)
             alpha_mg = tl.load(AlphaMg_ptr + cols, mask=mask, other=1.0).to(ACC)
 
+            z_mg_raw = -alpha_mg * v
+            z_mg = tl.minimum(tl.maximum(z_mg_raw, tl.full((), -40.0, dtype=ACC)), tl.full((), 40.0, dtype=ACC))
             if FP64:
-                b_nmda = 1.0 / (1.0 + eta_v * tld.exp(-alpha_mg * v))
+                b_nmda = 1.0 / (1.0 + eta_v * tld.exp(z_mg))
             else:
-                b_nmda = 1.0 / (1.0 + eta_v * tl.exp(-alpha_mg * v))
+                b_nmda = 1.0 / (1.0 + eta_v * tl.exp(z_mg))
 
             i_dend = v + g_nmda * s * v * b_nmda
             denom_shunt = 1.0 + gam_v * g_shunt
@@ -224,10 +226,13 @@ if HAS_TRITON:
             g_nmda = tl.load(GNmda_ptr + cols, mask=mask, other=0.0).to(ACC)
             alpha_mg = tl.load(AlphaMg_ptr + cols, mask=mask, other=1.0).to(ACC)
 
+            z_mg_raw = -alpha_mg * v
+            z_mg = tl.minimum(tl.maximum(z_mg_raw, tl.full((), -40.0, dtype=ACC)), tl.full((), 40.0, dtype=ACC))
+            mg_active = ((z_mg_raw >= -40.0) & (z_mg_raw <= 40.0)).to(ACC)
             if FP64:
-                b_nmda = 1.0 / (1.0 + eta_v * tld.exp(-alpha_mg * v))
+                b_nmda = 1.0 / (1.0 + eta_v * tld.exp(z_mg))
             else:
-                b_nmda = 1.0 / (1.0 + eta_v * tl.exp(-alpha_mg * v))
+                b_nmda = 1.0 / (1.0 + eta_v * tl.exp(z_mg))
             i_dend = v + g_nmda * s * v * b_nmda
             inv_shunt = 1.0 / (1.0 + gam_v * g_shunt)
             v_soma = i_dend * inv_shunt
@@ -242,7 +247,7 @@ if HAS_TRITON:
             d_idend = d_vsoma * inv_shunt
             d_gshunt = -d_vsoma * v_soma * gam_v * inv_shunt
 
-            b_one_m_b = b_nmda * (1.0 - b_nmda)
+            b_one_m_b = b_nmda * (1.0 - b_nmda) * mg_active
             db_dv = alpha_mg * b_one_m_b
             db_dalpha = v * b_one_m_b
             d_s = d_idend * (g_nmda * v * b_nmda)
@@ -794,8 +799,11 @@ class NeuroNonlinearAnalyticalKernels:
         alpha_b = alpha_mg[None, None, :]
         gnmda_b = g_nmda[None, None, :]
 
-        # 1. Voltage-dependent Mg2+ unblock at NMDA channels
-        b_nmda = 1.0 / (1.0 + eta_mg * np.exp(-alpha_b * v))
+        # 1. Voltage-dependent Mg2+ unblock at NMDA channels (clamped to prevent exp overflow)
+        z_mg_raw = -alpha_b * v
+        z_mg = np.clip(z_mg_raw, -40.0, 40.0)
+        mg_active = ((z_mg_raw >= -40.0) & (z_mg_raw <= 40.0)).astype(v.dtype)
+        b_nmda = 1.0 / (1.0 + eta_mg * np.exp(z_mg))
 
         # 2. Supralinear dendritic plateau current
         i_dend = v + gnmda_b * s * v * b_nmda
@@ -819,6 +827,7 @@ class NeuroNonlinearAnalyticalKernels:
             "g_nmda": g_nmda,
             "alpha_mg": alpha_mg,
             "b_nmda": b_nmda,
+            "mg_active": mg_active,
             "inv_shunt": inv_shunt,
             "v_soma": v_soma,
             "v2": v2,
@@ -861,7 +870,7 @@ class NeuroNonlinearAnalyticalKernels:
         # 3. Gradient through Supralinear NMDA Dendritic Plateau Current
         # B_nmda = sigmoid(alpha_mg * V - ln(eta_mg)) -> dB/dV = alpha_mg * B * (1 - B)
         # dB/d(alpha_mg) = V * B * (1 - B)
-        b_one_minus_b = b_nmda * (1.0 - b_nmda)
+        b_one_minus_b = b_nmda * (1.0 - b_nmda) * cache.get("mg_active", 1.0)
         db_dv = alpha_mg * b_one_minus_b
         db_dalpha = v * b_one_minus_b
 
@@ -1033,20 +1042,33 @@ if HAS_TORCH:
                 return out
 
             ctx.used_triton = False
-            alpha_b = alpha_mg.view(1, 1, -1)
-            gnmda_b = g_nmda.view(1, 1, -1)
+            acc_dtype = torch.float64 if v.dtype == torch.float64 else torch.float32
+            ctx.in_dtypes = (v.dtype, s.dtype, g_shunt.dtype, w_adapt.dtype, g_nmda.dtype, alpha_mg.dtype)
 
-            b_nmda = torch.reciprocal(1.0 + eta_mg * torch.exp(-alpha_b * v))
-            i_dend = v + gnmda_b * s * v * b_nmda
-            inv_shunt = torch.reciprocal(1.0 + gamma_shunt * g_shunt)
+            v_a = v.to(acc_dtype)
+            s_a = s.to(acc_dtype)
+            gs_a = g_shunt.to(acc_dtype)
+            wa_a = w_adapt.to(acc_dtype)
+            gn_a = g_nmda.to(acc_dtype)
+            am_a = alpha_mg.to(acc_dtype)
+
+            alpha_b = am_a.view(1, 1, -1)
+            gnmda_b = gn_a.view(1, 1, -1)
+
+            z_mg_raw = -alpha_b * v_a
+            z_mg = z_mg_raw.clamp(-40.0, 40.0)
+            mg_active = ((z_mg_raw >= -40.0) & (z_mg_raw <= 40.0)).to(acc_dtype)
+            b_nmda = torch.reciprocal(1.0 + eta_mg * torch.exp(z_mg))
+            i_dend = v_a + gnmda_b * s_a * v_a * b_nmda
+            inv_shunt = torch.reciprocal(1.0 + gamma_shunt * gs_a)
             v_soma = i_dend * inv_shunt
 
             v2 = v_soma.pow(2)
             denom_c = kappa_sq3 + v2
-            out = v_soma - (v_soma * v2) / denom_c - fhn_beta * w_adapt
+            out = (v_soma - (v_soma * v2) / denom_c - fhn_beta * wa_a).to(v.dtype)
 
             ctx.save_for_backward(
-                v, s, g_nmda, alpha_mg, b_nmda, inv_shunt, v_soma, v2, denom_c
+                v_a, s_a, gn_a, am_a, b_nmda, mg_active, inv_shunt, v_soma, v2, denom_c
             )
             return out
 
@@ -1084,34 +1106,37 @@ if HAS_TORCH:
                 )
 
             (
-                v, s, g_nmda, alpha_mg, b_nmda, inv_shunt, v_soma, v2, denom_c
+                v_a, s_a, gn_a, am_a, b_nmda, mg_active, inv_shunt, v_soma, v2, denom_c
             ) = ctx.saved_tensors
+            dt_v, dt_s, dt_gs, dt_wa, dt_gn, dt_am = ctx.in_dtypes
             gamma_shunt = ctx.gamma_shunt
             fhn_beta = ctx.fhn_beta
             kappa_sq3 = ctx.kappa_sq3
+            go_a = grad_out.to(v_a.dtype)
 
-            gnmda_b = g_nmda.view(1, 1, -1)
-            alpha_b = alpha_mg.view(1, 1, -1)
+            gnmda_b = gn_a.view(1, 1, -1)
+            alpha_b = am_a.view(1, 1, -1)
 
             dfhn_dvsoma = 1.0 - (v2 * (3.0 * kappa_sq3 + v2)) / denom_c.pow(2)
-            d_vsoma = grad_out * dfhn_dvsoma
-            d_wadapt = -fhn_beta * grad_out
+            d_vsoma = go_a * dfhn_dvsoma
+            d_wadapt = -fhn_beta * go_a
 
             d_idend = d_vsoma * inv_shunt
             d_gshunt = -d_vsoma * v_soma * gamma_shunt * inv_shunt
 
-            b_one_minus_b = b_nmda * (1.0 - b_nmda)
+            b_one_minus_b = b_nmda * (1.0 - b_nmda) * mg_active
             db_dv = alpha_b * b_one_minus_b
-            db_dalpha = v * b_one_minus_b
+            db_dalpha = v_a * b_one_minus_b
 
-            d_s = d_idend * (gnmda_b * v * b_nmda)
-            d_v = d_idend * (1.0 + gnmda_b * s * (b_nmda + v * db_dv))
+            d_s = d_idend * (gnmda_b * v_a * b_nmda)
+            d_v = d_idend * (1.0 + gnmda_b * s_a * (b_nmda + v_a * db_dv))
 
-            d_gnmda = (d_idend * (s * v * b_nmda)).sum(dim=(0, 1))
-            d_alphamg = (d_idend * (gnmda_b * s * v * db_dalpha)).sum(dim=(0, 1))
+            d_gnmda = (d_idend * (s_a * v_a * b_nmda)).sum(dim=(0, 1))
+            d_alphamg = (d_idend * (gnmda_b * s_a * v_a * db_dalpha)).sum(dim=(0, 1))
 
             return (
-                d_v, d_s, d_gshunt, d_wadapt, d_gnmda, d_alphamg,
+                d_v.to(dt_v), d_s.to(dt_s), d_gshunt.to(dt_gs), d_wadapt.to(dt_wa),
+                d_gnmda.to(dt_gn), d_alphamg.to(dt_am),
                 None, None, None, None
             )
 
@@ -1128,7 +1153,8 @@ if HAS_TORCH:
 
         def __init__(self, config: NeuroNonlinearConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads

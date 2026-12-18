@@ -921,16 +921,20 @@ if HAS_TORCH:
                 return pr_t, pi_t
 
             ctx.used_triton = False
-            t = torch.arange(L, device=amp.device, dtype=amp.dtype).unsqueeze(1)  # [L, 1]
+            acc_dtype = torch.float64 if amp.dtype == torch.float64 else torch.float32
+            t = torch.arange(L, device=amp.device, dtype=acc_dtype).unsqueeze(1)  # [L, 1]
 
-            u_tidal = torch.zeros(L, D, device=amp.device, dtype=amp.dtype)
+            omega_a = omega.to(acc_dtype)
+            hw_a = harm_weights.to(acc_dtype)
+            hp_a = harm_phases.to(acc_dtype)
+            u_tidal = torch.zeros(L, D, device=amp.device, dtype=acc_dtype)
             for m in range(1, M + 1):
-                angle = m * t * omega.unsqueeze(0) + harm_phases[m - 1].unsqueeze(0)
-                u_tidal = u_tidal + harm_weights[m - 1].unsqueeze(0) * torch.cos(angle)
+                angle = m * t * omega_a.unsqueeze(0) + hp_a[m - 1].unsqueeze(0)
+                u_tidal = u_tidal + hw_a[m - 1].unsqueeze(0) * torch.cos(angle)
 
-            total_phi = phi0 + u_tidal.unsqueeze(0)
-            cos_p = torch.cos(total_phi)
-            sin_p = torch.sin(total_phi)
+            total_phi = phi0.to(acc_dtype) + u_tidal.unsqueeze(0)
+            cos_p = torch.cos(total_phi).to(amp.dtype)
+            sin_p = torch.sin(total_phi).to(amp.dtype)
 
             damping = torch.exp(-0.5 * (hbar_eff * sigma).pow(2))
             barrier_pos = F.relu(delta_v)
@@ -1003,17 +1007,21 @@ if HAS_TORCH:
             active_barrier = (delta_v > 0.0).to(amp.dtype)
             d_deltav = d_env * envelope * (-kappa / sqrt_b) * active_barrier
 
-            d_u_tidal = d_total_phi.sum(dim=0)  # [L, D]
-            t = torch.arange(L, device=amp.device, dtype=amp.dtype).unsqueeze(1)
-            d_harm_weights = torch.zeros_like(harm_weights)
-            d_harm_phases = torch.zeros_like(harm_phases)
-            d_omega = torch.zeros_like(omega)
+            acc_dtype = torch.float64 if amp.dtype == torch.float64 else torch.float32
+            d_u_tidal = d_total_phi.to(acc_dtype).sum(dim=0)  # [L, D]
+            t = torch.arange(L, device=amp.device, dtype=acc_dtype).unsqueeze(1)
+            omega_a = omega.to(acc_dtype)
+            hw_a = harm_weights.to(acc_dtype)
+            hp_a = harm_phases.to(acc_dtype)
+            d_harm_weights = torch.zeros_like(hw_a)
+            d_harm_phases = torch.zeros_like(hp_a)
+            d_omega = torch.zeros_like(omega_a)
 
             for m in range(1, M + 1):
-                angle = m * t * omega.unsqueeze(0) + harm_phases[m - 1].unsqueeze(0)
+                angle = m * t * omega_a.unsqueeze(0) + hp_a[m - 1].unsqueeze(0)
                 cos_a = torch.cos(angle)
                 sin_a = torch.sin(angle)
-                c_m = harm_weights[m - 1].unsqueeze(0)
+                c_m = hw_a[m - 1].unsqueeze(0)
 
                 d_harm_weights[m - 1] = (d_u_tidal * cos_a).sum(dim=0)
                 d_angle = d_u_tidal * (-c_m * sin_a)
@@ -1022,7 +1030,9 @@ if HAS_TORCH:
 
             return (
                 d_amp, d_phi0, d_sigma, d_deltav,
-                d_omega, d_harm_weights, d_harm_phases,
+                d_omega.to(omega.dtype),
+                d_harm_weights.to(harm_weights.dtype),
+                d_harm_phases.to(harm_phases.dtype),
                 None, None, None
             )
 
@@ -1039,7 +1049,8 @@ if HAS_TORCH:
 
         def __init__(self, config: QuantumTidalConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1110,13 +1121,16 @@ if HAS_TORCH:
             qkv = self.qkv_tidal(x).view(B, L, 3, self.n_heads, self.d_head)
             q, k, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]  # [B, H, L, D_head]
 
-            idx = torch.arange(L, device=x.device, dtype=x.dtype)
-            dt = (idx.unsqueeze(1) - idx.unsqueeze(0)).clamp(min=0.0)  # [L, L]
-            causal_mask = idx.unsqueeze(1) >= idx.unsqueeze(0)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            idx_i = torch.arange(L, device=x.device, dtype=torch.long)
+            dt = (idx_i.unsqueeze(1) - idx_i.unsqueeze(0)).clamp(min=0).to(acc_dtype)  # [L, L]
+            causal_mask = idx_i.unsqueeze(1) >= idx_i.unsqueeze(0)
 
-            lam = self.tidal_lambda.abs().view(1, self.n_heads, 1, 1)
-            gam = self.tidal_gamma.view(1, self.n_heads, 1, 1)
-            tidal_bias = gam / (1.0 + lam * dt.view(1, 1, L, L)).pow(self.config.tidal_decay_power)
+            lam = self.tidal_lambda.abs().to(acc_dtype).view(1, self.n_heads, 1, 1)
+            gam = self.tidal_gamma.to(acc_dtype).view(1, self.n_heads, 1, 1)
+            tidal_bias = (
+                gam / (1.0 + lam * dt.view(1, 1, L, L)).pow(self.config.tidal_decay_power)
+            ).to(x.dtype)
 
             scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_head ** -0.5) + tidal_bias
             scores = scores.masked_fill(~causal_mask.view(1, 1, L, L), float("-inf"))
@@ -1471,7 +1485,8 @@ if HAS_TORCH:
             i*hbar d(psi)/dt = (-(hbar^2 / 2) * inv_mass * d^2/dx^2 + V_tot(x, t)) * psi
 
         Promotes bf16/fp16 inputs to fp32 (and preserves fp64) across cuFFT + unitary phase
-        kicks so exact unitarity holds across all precisions and arbitrary sequence lengths L.
+        kicks.  The propagator is unitary in ideal real arithmetic; finite-precision
+        execution and the final cast back to orig_dtype can introduce norm drift.
         """
         orig_dtype = psi_re.dtype
         fft_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32

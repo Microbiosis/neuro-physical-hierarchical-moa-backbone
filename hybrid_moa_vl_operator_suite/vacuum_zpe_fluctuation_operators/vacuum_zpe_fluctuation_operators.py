@@ -1285,7 +1285,8 @@ if HAS_TORCH:
 
         def __init__(self, config: VacuumZPEFluctuationConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             D = config.d_model
             self.d_model = D
@@ -2269,6 +2270,20 @@ def measure_gaussian_quantum_optics_physics_audit(
         Omega = torch.tensor([[0.0, 1.0], [-1.0, 0.0]], device=dev, dtype=dtype)
         p2_symplectic_err = float((S_mat.T @ Omega @ S_mat - Omega).abs().max().item())
 
+        # P2b: Exercise the exact Stage-A coefficient path used by forward(),
+        # including the zero Stokes vector and the epsilon-regularized regime.
+        sx_stage = torch.tensor([0.0, 0.5, -1.2], device=dev, dtype=dtype)
+        sy_stage = torch.tensor([0.0, 0.0, 0.75], device=dev, dtype=dtype)
+        c2_stage, s2_stage = _stokes_unit_coeffs(sx_stage, sy_stage)
+        cr_stage, sr_stage = cr_v, sr_v
+        S_stage = torch.stack((
+            torch.stack((cr_stage - sr_stage * c2_stage, -sr_stage * s2_stage), dim=-1),
+            torch.stack((-sr_stage * s2_stage, cr_stage + sr_stage * c2_stage), dim=-1),
+        ), dim=-2)
+        p2_stage_a_symplectic_err = float(
+            (S_stage.transpose(-1, -2) @ Omega @ S_stage - Omega).abs().max().item()
+        )
+
         z1 = torch.zeros((1, 1, 1), device=dev, dtype=dtype)
         z0 = torch.zeros((1, 1), device=dev, dtype=dtype)
         vh = torch.full((1, 1), h2, device=dev, dtype=dtype)
@@ -2369,6 +2384,7 @@ def measure_gaussian_quantum_optics_physics_audit(
         "p1_min_heisenberg_margin": p1_min_heisenberg_margin,
         "p1_max_purity": p1_max_purity,
         "p2_symplectic_err": p2_symplectic_err,
+        "p2_stage_a_symplectic_err": p2_stage_a_symplectic_err,
         "p2_vmin_err": p2_vmin_err,
         "p2_squeezing_db": p2_squeezing_db,
         "p2_vn_entropy": p2_vn_entropy,
@@ -2651,7 +2667,7 @@ def _run_gaussian_quantum_optics_verification_sections() -> None:
     )
     print(
         f"   [P2] Pure Squeezed Vacuum (r=1.0)        : "
-        f"||S^T Omega S-Omega||={audit['p2_symplectic_err']:.2e} | V_min err={audit['p2_vmin_err']:.2e} "
+        f"||S^T Omega S-Omega||={audit['p2_symplectic_err']:.2e} | Stage-A err={audit['p2_stage_a_symplectic_err']:.2e} | V_min err={audit['p2_vmin_err']:.2e} "
         f"({audit['p2_squeezing_db']:.2f} dB below SQL) | S_vN={audit['p2_vn_entropy']:.2e}  [PASS]"
     )
     print(
@@ -2668,7 +2684,7 @@ def _run_gaussian_quantum_optics_verification_sections() -> None:
         f"SNR_sq/SNR_SQL={audit['p6_qcrb_gain']:.6f}x (err={audit['p6_qcrb_err']:.2e})  [PASS]"
     )
     assert audit["p1_min_heisenberg_margin"] >= -1e-13 and audit["p1_max_purity"] <= 1.0 + 1e-13
-    assert audit["p2_symplectic_err"] < 1e-14 and audit["p2_vmin_err"] < 1e-13 and audit["p2_vn_entropy"] < 1e-12
+    assert audit["p2_symplectic_err"] < 1e-14 and audit["p2_stage_a_symplectic_err"] < 1e-14 and audit["p2_vmin_err"] < 1e-13 and audit["p2_vn_entropy"] < 1e-12
     assert audit["p3_zpe_err"] < 1e-12 and audit["p3_thermal_err"] < 1e-12 and audit["p3_opo_err"] < 1e-12
     assert audit["p4_schwinger_slope_err"] < 1e-11 and audit["p4_entropy_high"] > audit["p4_entropy_low"] + 0.5
     assert audit["p5_casimir_zeta_rel_err"] < 1e-5

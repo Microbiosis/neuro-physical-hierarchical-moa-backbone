@@ -2551,7 +2551,8 @@ class CheckpointedAdaptiveStormerVerletOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_om, d_gam, d_dt, d_eta, d_lam, d_kap = checkpointed_adaptive_verlet_backward_numpy(dy, self._last_cache)
         return dx, {
             "omega_raw": d_om,
@@ -2636,7 +2637,8 @@ class AdaptiveCrankNicolsonIMEX2DOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_du, d_dv, d_dt, d_mu, d_eta, d_eps, d_b, d_kap = adaptive_crank_nicolson_2d_backward_numpy(
             dy, self._last_cache
         )
@@ -2704,7 +2706,8 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_om, d_mg, d_al, d_hrk, d_btol = adaptive_rk21_zpe_wave_backward_numpy(dy, self._last_cache)
         return dx, {
             "omega_raw": d_om,
@@ -2768,7 +2771,8 @@ class AdaptiveDBIGaugeMembraneOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, self._last_cache)
         return dx, {
             "tau_raw": d_tau,

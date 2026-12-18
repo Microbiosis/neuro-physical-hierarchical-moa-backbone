@@ -1293,12 +1293,13 @@ if HAS_TORCH:
             """
             dev = self.cross_modal_anchors.device if device is None else device
             dt = self.cross_modal_anchors.dtype if dtype is None else dtype
+            acc_dt = torch.float64 if dt == torch.float64 else torch.float32
             k_m1 = max(self.spatial_conv_kernel - 1, 0)
             return {
                 "conv_buf": torch.zeros((batch_size, self.d_model, k_m1), device=dev, dtype=dt),
-                "anchor_max": torch.full((batch_size, self.num_anchors), -1e30, device=dev, dtype=dt),
-                "anchor_den": torch.zeros((batch_size, self.num_anchors), device=dev, dtype=dt),
-                "anchor_num": torch.zeros((batch_size, self.num_anchors, self.d_model), device=dev, dtype=dt),
+                "anchor_max": torch.full((batch_size, self.num_anchors), -1e30, device=dev, dtype=acc_dt),
+                "anchor_den": torch.zeros((batch_size, self.num_anchors), device=dev, dtype=acc_dt),
+                "anchor_num": torch.zeros((batch_size, self.num_anchors, self.d_model), device=dev, dtype=acc_dt),
             }
 
         def _forward_causal_projected(
@@ -1330,18 +1331,20 @@ if HAS_TORCH:
             t_txt = F.silu(t_raw)
 
             scale = self.d_model ** -0.5
+            acc_dt = torch.float64 if v_raw.dtype == torch.float64 else torch.float32
             joint_kv = 0.5 * (v_vis + t_txt)
-            # Scores: [B, R, L]
-            scores_pool = torch.einsum("rd,bld->brl", self.cross_modal_anchors, joint_kv) * scale
+            # Scores: [B, R, L] in acc_dt so fp16 online softmax never hits (-inf)-(-inf)=NaN
+            scores_pool = torch.einsum("rd,bld->brl", self.cross_modal_anchors, joint_kv).to(acc_dt) * scale
+            v_vis_a = v_vis.to(acc_dt)
 
-            m_curr = state["anchor_max"]
-            d_curr = state["anchor_den"]
-            n_curr = state["anchor_num"]
+            m_curr = state["anchor_max"].to(acc_dt)
+            d_curr = state["anchor_den"].to(acc_dt)
+            n_curr = state["anchor_num"].to(acc_dt)
 
             z_seq_list: List[torch.Tensor] = []
             for t in range(L):
                 s_t = scores_pool[:, :, t]  # [B, R]
-                v_t = v_vis[:, t, :].unsqueeze(1)  # [B, 1, D]
+                v_t = v_vis_a[:, t, :].unsqueeze(1)  # [B, 1, D]
                 m_new = torch.maximum(m_curr, s_t)
                 alpha_prev = torch.exp(m_curr - m_new)
                 beta_new = torch.exp(s_t - m_new)
@@ -1353,10 +1356,10 @@ if HAS_TORCH:
             # z_seq: [B, L, R, D]
             z_seq = torch.stack(z_seq_list, dim=1)
             attn_bc = F.softmax(
-                torch.einsum("bld,blrd->blr", t_txt, z_seq) * scale,
+                torch.einsum("bld,blrd->blr", t_txt.to(acc_dt), z_seq) * scale,
                 dim=-1,
             )
-            c_align = torch.einsum("blr,blrd->bld", attn_bc, z_seq)
+            c_align = torch.einsum("blr,blrd->bld", attn_bc, z_seq).to(v_raw.dtype)
 
             fused = FusedCrossModalBilinearGateFunction.apply(
                 v_vis, t_txt, c_align,
@@ -1938,7 +1941,8 @@ if HAS_TORCH:
     class MixtureOfAttentionOp(nn.Module):
         def __init__(self, config: MoAOperatorConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.d_model = config.d_model
             self.n_heads = config.n_heads
             self.d_head = config.d_model // config.n_heads

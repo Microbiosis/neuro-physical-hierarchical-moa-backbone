@@ -1265,7 +1265,8 @@ if HAS_TORCH:
 
         def __init__(self, config: ParityBaryogenesisConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1690,7 +1691,8 @@ if HAS_TORCH:
 
         def __init__(self, config: ChiralBoltzmannConfig):
             super().__init__()
-            assert config.d_model % 4 == 0, "d_model must be divisible by 4 (4 real slots per chiral doublet)"
+            if config.d_model % 4 != 0:
+                raise ValueError("d_model must be divisible by 4 (4 real slots per chiral doublet)")
             self.config = config
             D = config.d_model
             M = D // 4

@@ -161,15 +161,17 @@ def mpo_dense(mpo, D):
 # 2. 环境、有效哈密顿量、Lanczos
 # ==============================================================================
 def _update_left(L, W, A):
-    LW = np.tensordot(L, W, axes=([0], [0]))            # (i,j,s,S,c)
-    X = np.tensordot(LW, A, axes=([0, 2], [0, 1]))      # (j,S,c,k)
+    """W[a, S_bra, s_ket, c]：与 mpo_dense / apply_mpo 保持一致的 (bra, ket) 腿序。"""
+    LW = np.tensordot(L, W, axes=([0], [0]))            # (i,j,S,s,c)
+    X = np.tensordot(LW, A, axes=([0, 3], [0, 1]))      # (j,S,c,k)
     return np.tensordot(X, A.conj(), axes=([0, 1], [0, 1]))
 
 
 def _update_right(W, A, Rn):
-    X = np.tensordot(A, Rn, axes=([2], [1]))            # (j,s,b,K)
-    Y = np.tensordot(X, A.conj(), axes=([3], [2]))      # (j,s,b,J,S)
-    return np.tensordot(W, Y, axes=([1, 2, 3], [1, 4, 2]))
+    """W[a, S_bra, s_ket, b]：与 mpo_dense / apply_mpo 保持一致的 (bra, ket) 腿序。"""
+    X = np.tensordot(A, Rn, axes=([2], [1]))            # (i,s,b,K)
+    Y = np.tensordot(X, A.conj(), axes=([3], [2]))      # (i,s,b,J,S)
+    return np.tensordot(W, Y, axes=([1, 2, 3], [4, 1, 2]))
 
 
 def left_envs(mpo, A, upto=None):
@@ -194,18 +196,19 @@ def right_envs(mpo, A, from_=0):
 
 
 def apply_heff(L, W1, W2, R, Th):
-    """两格点有效哈密顿量：
+    """两格点有效哈密顿量（W[a, bra, ket, b] 与 mpo_dense 腿序一致）：
 
-    Y[j,S,T,K] = Σ L[a,i,j] W1[a,s,S,c] W2[c,t,T,b] R[b,k,K] Θ[i,s,t,k]。
+    Y[j,S,T,K] = Σ L[a,i,j] W1[a,S,s,c] W2[c,T,t,b] R[b,k,K] Θ[i,s,t,k]。
     四步全走 BLAS matmul（比长链 einsum 快 3–5 倍）。
     """
     D = W1.shape[0]
     cl, cr = Th.shape[0], Th.shape[3]
     P1 = (L.transpose(1, 2, 0).reshape(cl * cl, D) @ W1.reshape(D, 4 * D)
-          ).reshape(cl, cl, 2, 2, D).transpose(1, 3, 0, 2, 4)
-    P2 = (P1.transpose(0, 1, 4, 2, 3).reshape(cl * 2 * D, cl * 2) @ Th.reshape(cl * 2, 2 * cr)
+          ).reshape(cl, cl, 2, 2, D)
+    P2 = (P1.transpose(1, 2, 4, 0, 3).reshape(cl * 2 * D, cl * 2) @ Th.reshape(cl * 2, 2 * cr)
           ).reshape(cl, 2, D, 2, cr)
-    P3 = np.tensordot(P2.reshape(cl, 2, D * 2, cr), W2.reshape(D * 2, 2 * D),
+    W2_ket = W2.transpose(0, 2, 1, 3).reshape(D * 2, 2 * D)
+    P3 = np.tensordot(P2.reshape(cl, 2, D * 2, cr), W2_ket,
                       axes=([2], [0])).reshape(cl, 2, cr, 2, D)
     P4 = P3.transpose(0, 1, 3, 2, 4).reshape(cl * 4, cr * D)
     return (P4 @ R.transpose(1, 0, 2).reshape(cr * D, cr)).reshape(cl, 2, 2, cr)
@@ -610,20 +613,36 @@ def one_site_all(A, ops):
 
 
 def corr_electric(C, rho, N: int, h: int = 2):
-    """⟨Ẽ_x Ẽ_0⟩_conn，Ẽ_x = (1/h)Σ_{y=x}^{x+h−1}E_y（默认 h=2 抹平交错分量）。
+    """连通电场关联（默认 h=2 抹平交错分量）。
 
-    输入 C[r] = ⟨ρ_rρ_0⟩、rho[x] = ⟨ρ_x⟩；返回长度 N−h 的数组（x = 0..N−h−1）。
+    - 输入 1D `C[r] = ⟨ρ_r ρ_0⟩` 与 `rho[x] = ⟨ρ_x⟩` 时，计算
+      `⟨Ẽ_x E_0⟩_conn = (1/h) Σ_{j=0}^{h-1} (⟨E_{x+j} E_0⟩ − ⟨E_{x+j}⟩⟨E_0⟩)`；
+    - 输入 2D `C[y, z] = ⟨ρ_y ρ_z⟩` 时，计算完整双窗平均 `⟨Ẽ_x Ẽ_0⟩_conn`。
+    常数确定性场（零涨落）下恒为 0。返回长度 N−h 的数组（x = 0..N−h−1）。
     """
-    EE = np.cumsum(C)
-    Em = np.cumsum(rho)
+    C_arr = np.asarray(C, dtype=float)
+    Em = np.cumsum(np.asarray(rho, dtype=float))
 
     def seg(a, k):
         return sum(a[k + j] for j in range(h) if k + j < N)
 
     out = np.zeros(N - h)
-    v0, m0 = seg(EE, 0), seg(Em, 0)
+    if C_arr.ndim == 2:
+        EE2 = np.cumsum(np.cumsum(C_arr, axis=0), axis=1)
+        m0 = seg(Em, 0)
+        for x in range(N - h):
+            s_ee = sum(
+                EE2[x + a, b]
+                for a in range(h) if x + a < N
+                for b in range(h) if b < N
+            )
+            out[x] = (s_ee - seg(Em, x) * m0) / (h * h)
+        return out
+
+    EE = np.cumsum(C_arr)
+    e0_mean = float(Em[0])
     for x in range(N - h):
-        out[x] = (seg(EE, x) - seg(Em, x) * m0) / h / h
+        out[x] = (seg(EE, x) - seg(Em, x) * e0_mean) / h
     return out
 
 

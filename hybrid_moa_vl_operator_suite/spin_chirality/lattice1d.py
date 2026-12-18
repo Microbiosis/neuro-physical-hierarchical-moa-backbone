@@ -101,7 +101,7 @@ def zero_modes(N: int, m0: float = 1.0, eps: float = 1.5, r: float = 1.0,
     ws = np.abs(w[order])
     tol = tol_frac * float(np.abs(w).max())
     nz = int(np.sum(ws < tol))
-    dens = np.array([np.abs(v[order[j], 0::2]) ** 2 + np.abs(v[order[j], 1::2]) ** 2
+    dens = np.array([np.abs(v[0::2, order[j]]) ** 2 + np.abs(v[1::2, order[j]]) ** 2
                      for j in range(nz)])
     bulk = float(ws[nz]) if nz < len(ws) else 0.0
     return w[order[:nz]], dens, bulk
@@ -255,22 +255,24 @@ def transmission(m: float, V0: float, E: float) -> float:
     eps_L, eps_R = float(E), float(E - V0)
     if eps_L ** 2 < m * m or eps_R ** 2 < m * m:
         raise ValueError("两侧都必须有传播态（|ε| ≥ |m|）")
-    k_L = float(np.sqrt(max(eps_L ** 2 - m * m, 0.0)))
-    k_R = float(np.sqrt(max(eps_R ** 2 - m * m, 0.0)))
-    # 旋量 (u, d) = (ε − k, m) 右行；(ε + k, m) 左行
-    u_in, d_in = eps_L - k_L, m
-    u_ref, d_ref = eps_L + k_L, m
-    u_tr, d_tr = eps_R - k_R, m
-    # 匹配：A(u_in) + B(u_ref) = C(u_tr)，对两个分量各一个方程，取 A = 1
-    #   d: d_in + B d_ref = C d_tr
-    #   u: u_in + B u_ref = C u_tr
-    # 消掉 C：u_in d_tr + B u_ref d_tr = (d_in + B d_ref) u_tr
-    denom = u_ref * d_tr - d_ref * u_tr
-    numer = d_in * u_tr - u_in * d_tr
+    if abs(V0) < 1e-300:
+        return 1.0
+    if m == 0.0:
+        return 1.0
+    # 群速度 v_g = k / ε > 0 ⇒ 右行波动量 k = sgn(ε) √(ε² − m²)（Klein 区 ε_R < −|m| 取负号）
+    sgn_L = -1.0 if eps_L < 0.0 else 1.0
+    sgn_R = -1.0 if eps_R < 0.0 else 1.0
+    k_L = sgn_L * float(np.sqrt(max(eps_L ** 2 - m * m, 0.0)))
+    k_R = sgn_R * float(np.sqrt(max(eps_R ** 2 - m * m, 0.0)))
+    # 流归一旋量：ψ_in = (1, r_L), ψ_ref = (r_L, 1) (J_ref = -J_in), ψ_tr = (1, r_R),
+    # 其中 r(ε) = m / (ε + k), |r| ≤ 1；匹配给出 R = |B|² = ((r_R − r_L) / (1 − r_L r_R))²
+    r_L = m / (eps_L + k_L)
+    r_R = m / (eps_R + k_R)
+    denom = 1.0 - r_L * r_R
     if abs(denom) < 1e-300:
-        return 1.0 if abs(numer) < 1e-300 else 0.0
-    B = numer / denom
-    return float(max(0.0, 1.0 - abs(B) ** 2))
+        return 1.0 if abs(r_R - r_L) < 1e-300 else 0.0
+    B = (r_R - r_L) / denom
+    return float(max(0.0, min(1.0, 1.0 - B * B)))
 
 
 def check_gauge(N: int = 64, m: float = 0.3, r: float = 1.0) -> dict:

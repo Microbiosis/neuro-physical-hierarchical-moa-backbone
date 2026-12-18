@@ -1102,6 +1102,23 @@ def compute_stage6_backward(
 # ==============================================================================
 # 4. Custom Autograd Function (Supports Boundary State Injection & Adjoint Return)
 # ==============================================================================
+def _to_np64(t: Any) -> np.ndarray:
+    """Convert any Torch tensor (including bfloat16/float16) safely to float64 NumPy."""
+    if HAS_TORCH and isinstance(t, torch.Tensor):
+        t_det = t.detach()
+        if t_det.dtype == torch.bfloat16:
+            t_det = t_det.float()
+        return t_det.cpu().numpy().astype(np.float64)
+    return np.asarray(t, dtype=np.float64)
+
+
+def _resolve_sp_peer_rank(sp_group: Any, local_rank: int) -> int:
+    """Translate group-local rank to global rank required by dist.isend/dist.irecv."""
+    if HAS_TORCH and dist is not None and sp_group is not None and hasattr(dist, "get_global_rank"):
+        return int(dist.get_global_rank(sp_group, int(local_rank)))
+    return int(local_rank)
+
+
 class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else object):
     """
     Autograd Function supporting both standard forward(x) and boundary-coupled
@@ -1121,24 +1138,45 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
         s6_tu: Any, s6_bt: Any,
         g_s0: Any, g_s1: Any, g_s3: Any, g_s6: Any,
     ) -> Tuple[Any, Any, Any]:
+        B, L, D = x.shape
+        dh = D // 2
+        if B == 0 or L == 0:
+            ctx.mode = "empty"
+            ctx.param_shapes_dtypes = [
+                (p.shape, p.dtype, p.device)
+                for p in (
+                    s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
+                    s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
+                )
+            ]
+            ctx.q_shape_dtype = (q_init.shape, q_init.dtype, q_init.device)
+            ctx.p_shape_dtype = (p_init.shape, p_init.dtype, p_init.device)
+            return x.clone(), q_init.clone(), p_init.clone()
+
         if HAS_TORCH and x.is_cuda and HAS_TRITON:
             ctx.mode = "cuda_triton"
-            y_tot, q_term, p_term, (y0, y1, y3, y6), q_traj, p_traj = dispatch_triton_cuda_kernels(
+            need_traj = any(ctx.needs_input_grad)
+            res = dispatch_triton_cuda_kernels(
                 x, q_init, p_init,
                 s0_om, s0_mg, s0_al,
                 s1_om, s1_gm, s1_dt, s1_kp,
                 s3_bm, s6_tu, s6_bt,
                 g_s0, g_s1, g_s3, g_s6,
-                save_traj=True,
+                save_traj=need_traj,
             )
-            ctx.save_for_backward(
-                x, q_init, p_init, q_traj, p_traj,
-                s0_om, s0_mg, s0_al,
-                s1_om, s1_gm, s1_dt, s1_kp,
-                s3_bm, s6_tu, s6_bt,
-                g_s0, g_s1, g_s3, g_s6,
-                y0, y1, y3, y6,
-            )
+            if need_traj:
+                y_tot, q_term, p_term, (y0, y1, y3, y6), q_traj, p_traj = res
+                # Snapshot detached parameter copies so mid-step ZeRO-3 release cannot trigger OOB in Triton bwd
+                ctx.save_for_backward(
+                    x, q_init, p_init, q_traj, p_traj,
+                    s0_om.detach().clone(), s0_mg.detach().clone(), s0_al.detach().clone(),
+                    s1_om.detach().clone(), s1_gm.detach().clone(), s1_dt.detach().clone(), s1_kp.detach().clone(),
+                    s3_bm.detach().clone(), s6_tu.detach().clone(), s6_bt.detach().clone(),
+                    g_s0.detach().clone(), g_s1.detach().clone(), g_s3.detach().clone(), g_s6.detach().clone(),
+                    y0, y1, y3, y6,
+                )
+            else:
+                y_tot, q_term, p_term, _ = res
             ctx.x_device = x.device
             ctx.x_dtype = x.dtype
             return y_tot, q_term, p_term
@@ -1146,22 +1184,22 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
         raw_gates = [float(g.item()) for g in [g_s0, g_s1, g_s3, g_s6]]
         w0, w1, w3, w6 = [sigmoid_np(np.array(g, dtype=np.float64)) for g in raw_gates]
         ctx.mode = "cpu_numpy"
-        x_np = x.detach().cpu().numpy().astype(np.float64)
-        q_in_np = q_init.detach().cpu().numpy().astype(np.float64)
-        p_in_np = p_init.detach().cpu().numpy().astype(np.float64)
+        x_np = _to_np64(x)
+        q_in_np = _to_np64(q_init)
+        p_in_np = _to_np64(p_init)
 
-        p_s0_om = s0_om.detach().cpu().numpy().astype(np.float64)
-        p_s0_mg = s0_mg.detach().cpu().numpy().astype(np.float64)
-        p_s0_al = s0_al.detach().cpu().numpy().astype(np.float64)
+        p_s0_om = _to_np64(s0_om)
+        p_s0_mg = _to_np64(s0_mg)
+        p_s0_al = _to_np64(s0_al)
 
-        p_s1_om = s1_om.detach().cpu().numpy().astype(np.float64)
-        p_s1_gm = s1_gm.detach().cpu().numpy().astype(np.float64)
-        p_s1_dt = s1_dt.detach().cpu().numpy().astype(np.float64)
-        p_s1_kp = s1_kp.detach().cpu().numpy().astype(np.float64)
+        p_s1_om = _to_np64(s1_om)
+        p_s1_gm = _to_np64(s1_gm)
+        p_s1_dt = _to_np64(s1_dt)
+        p_s1_kp = _to_np64(s1_kp)
 
-        p_s3_bm = s3_bm.detach().cpu().numpy().astype(np.float64)
-        p_s6_tu = s6_tu.detach().cpu().numpy().astype(np.float64)
-        p_s6_bt = s6_bt.detach().cpu().numpy().astype(np.float64)
+        p_s3_bm = _to_np64(s3_bm)
+        p_s6_tu = _to_np64(s6_tu)
+        p_s6_bt = _to_np64(s6_bt)
 
         y0, c0 = compute_stage0_forward(x_np, p_s0_om, p_s0_mg, p_s0_al)
         y1, q_term_np, p_term_np, c1 = compute_stage1_forward(
@@ -1177,6 +1215,14 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
         ctx.stage_outs = (y0, y1, y3, y6)
         ctx.x_dtype = x.dtype
         ctx.x_device = x.device
+        ctx.param_dtypes = tuple(
+            p.dtype for p in (
+                s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
+                s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
+            )
+        )
+        ctx.q_dtype = q_init.dtype
+        ctx.p_dtype = p_init.dtype
 
         dev, dt = x.device, x.dtype
         return (
@@ -1187,6 +1233,14 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
 
     @staticmethod
     def backward(ctx, dy: Any, d_q_term: Any, d_p_term: Any) -> Tuple[Any, ...]:
+        if ctx.mode == "empty":
+            qs, qd, qdev = ctx.q_shape_dtype
+            ps, pd, pdev = ctx.p_shape_dtype
+            dq = d_q_term.clone() if d_q_term is not None else torch.zeros(qs, dtype=qd, device=qdev)
+            dp = d_p_term.clone() if d_p_term is not None else torch.zeros(ps, dtype=pd, device=pdev)
+            pzeros = tuple(torch.zeros(s, dtype=d, device=dv) for s, d, dv in ctx.param_shapes_dtypes)
+            return (dy.clone(), dq, dp) + pzeros
+
         if ctx.mode == "cuda_triton":
             (
                 x, q_init, p_init, q_traj, p_traj,
@@ -1208,20 +1262,13 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
 
         w0, w1, w3, w6, raw_gates = ctx.gates
         dev, dt = ctx.x_device, ctx.x_dtype
+        p_dtypes = ctx.param_dtypes
         c0, c1, c3, c6 = ctx.caches
         y_outs_np = ctx.stage_outs
 
-        dy_np = dy.detach().cpu().numpy().astype(np.float64)
-        dq_term_np = (
-            d_q_term.detach().cpu().numpy().astype(np.float64)
-            if d_q_term is not None
-            else None
-        )
-        dp_term_np = (
-            d_p_term.detach().cpu().numpy().astype(np.float64)
-            if d_p_term is not None
-            else None
-        )
+        dy_np = _to_np64(dy)
+        dq_term_np = _to_np64(d_q_term) if d_q_term is not None else None
+        dp_term_np = _to_np64(d_p_term) if d_p_term is not None else None
 
         dx0, g0 = compute_stage0_backward(dy_np * w0, c0)
         dx1, dq_init_np, dp_init_np, g1 = compute_stage1_backward(
@@ -1238,27 +1285,27 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
         dg3 = np.sum(dy_np * y3_np) * d_sigmoid_np(np.array(raw_gates[2], dtype=np.float64))
         dg6 = np.sum(dy_np * y6_np) * d_sigmoid_np(np.array(raw_gates[3], dtype=np.float64))
 
-        def to_t(arr: np.ndarray) -> Any:
-            return torch.from_numpy(arr).to(device=dev, dtype=dt)
+        def to_t(arr: np.ndarray, target_dtype: Any) -> Any:
+            return torch.from_numpy(arr).to(device=dev, dtype=target_dtype)
 
         return (
-            to_t(dx_tot),
-            to_t(dq_init_np),
-            to_t(dp_init_np),
-            to_t(g0["omega_raw"]),
-            to_t(g0["m_gap_raw"]),
-            to_t(g0["alpha_raw"]),
-            to_t(g1["omega_raw"]),
-            to_t(g1["gamma_raw"]),
-            to_t(g1["dt_raw"]),
-            to_t(g1["kappa_inh_raw"]),
-            to_t(g3["branch_mix_raw"]),
-            to_t(g6["tau_raw"]),
-            to_t(g6["beta_raw"]),
-            to_t(np.array(dg0, dtype=np.float64)),
-            to_t(np.array(dg1, dtype=np.float64)),
-            to_t(np.array(dg3, dtype=np.float64)),
-            to_t(np.array(dg6, dtype=np.float64)),
+            to_t(dx_tot, dt),
+            to_t(dq_init_np, ctx.q_dtype),
+            to_t(dp_init_np, ctx.p_dtype),
+            to_t(g0["omega_raw"], p_dtypes[0]),
+            to_t(g0["m_gap_raw"], p_dtypes[1]),
+            to_t(g0["alpha_raw"], p_dtypes[2]),
+            to_t(g1["omega_raw"], p_dtypes[3]),
+            to_t(g1["gamma_raw"], p_dtypes[4]),
+            to_t(g1["dt_raw"], p_dtypes[5]),
+            to_t(g1["kappa_inh_raw"], p_dtypes[6]),
+            to_t(g3["branch_mix_raw"], p_dtypes[7]),
+            to_t(g6["tau_raw"], p_dtypes[8]),
+            to_t(g6["beta_raw"], p_dtypes[9]),
+            to_t(np.array(dg0, dtype=np.float64), p_dtypes[10]),
+            to_t(np.array(dg1, dtype=np.float64), p_dtypes[11]),
+            to_t(np.array(dg3, dtype=np.float64), p_dtypes[12]),
+            to_t(np.array(dg6, dtype=np.float64), p_dtypes[13]),
         )
 
 
@@ -1273,6 +1320,8 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
     """
 
     def __init__(self, d_model: int = 8, seed: int = 2026):
+        if d_model <= 0 or d_model % 2 != 0:
+            raise ValueError(f"HybridPhysicalMoABlock requires positive even d_model, got {d_model}")
         if HAS_TORCH:
             super().__init__()
         self.d_model = d_model
@@ -1350,6 +1399,9 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
         dh = D // 2
 
         if HAS_TORCH and isinstance(x, torch.Tensor):
+            zw = getattr(self, "_zero_wrapper", None)
+            if zw is not None:
+                zw.all_gather_parameters()
             if q_init is None:
                 q_init = torch.zeros((B, dh), dtype=x.dtype, device=x.device)
             if p_init is None:
@@ -1566,6 +1618,9 @@ class DeepSpeedZeROCompatibleWrapper:
         retained in memory so peak parameter storage genuinely drops to 1/N.
         """
         if num_ranks is not None and num_ranks != self.world_size:
+            # Always reconstruct full parameters first if currently partitioned so we never shard-of-a-shard
+            if HAS_TORCH and isinstance(self.block, nn.Module):
+                self.all_gather_parameters()
             self.world_size = num_ranks
             if HAS_TORCH and isinstance(self.block, nn.Module):
                 self._initialize_torch_zero_metadata()
@@ -1580,6 +1635,16 @@ class DeepSpeedZeROCompatibleWrapper:
                 meta = self._param_partitions[name]
                 total = meta["numel"]
                 chunk = meta["chunk_size"]
+                # Sync latest full p.data back into shard(s) if currently AVAILABLE
+                if getattr(p, "ds_status", "AVAILABLE") == "AVAILABLE" and tuple(p.data.shape) == meta["shape"]:
+                    flat = p.data.detach().flatten()
+                    padded = torch.zeros(meta["padded_total"], dtype=p.dtype, device=p.device)
+                    padded[:total].copy_(flat)
+                    p.ds_tensor = padded[self.rank * chunk : (self.rank + 1) * chunk].clone()
+                    if not use_dist:
+                        self._all_rank_shards[name] = [
+                            padded[r * chunk : (r + 1) * chunk].clone() for r in range(self.world_size)
+                        ]
                 if use_dist:
                     st = self.rank * chunk
                     en = min(st + chunk, total)
@@ -1651,14 +1716,31 @@ class DeepSpeedZeROCompatibleWrapper:
 
     def release_partitioned_parameters(self) -> None:
         """
-        Releases full parameter storage back to the local 1/N shard `p.ds_tensor`
+        Syncs any updated full `p.data` back into `p.ds_tensor` (preserving optimizer updates),
+        then releases full parameter storage back to the local 1/N shard `p.ds_tensor`
         and sets `ds_status = "PARTITIONED"`.
         """
         if not (HAS_TORCH and isinstance(self.block, nn.Module)):
             return
         if self.zero_stage < 3:
             return
+        use_dist = self._is_dist_active()
         for name, p in self.block.named_parameters():
+            meta = self._param_partitions[name]
+            total = meta["numel"]
+            chunk = meta["chunk_size"]
+            padded_total = meta["padded_total"]
+            if getattr(p, "ds_status", "AVAILABLE") == "AVAILABLE" and tuple(p.data.shape) == meta["shape"]:
+                flat = p.data.detach().flatten()
+                padded = torch.zeros(padded_total, dtype=p.dtype, device=p.device)
+                padded[:total].copy_(flat)
+                p.ds_tensor = padded[self.rank * chunk : (self.rank + 1) * chunk].clone()
+                if not use_dist:
+                    self._all_rank_shards[name] = [
+                        padded[r * chunk : (r + 1) * chunk].clone() for r in range(self.world_size)
+                    ]
+            else:
+                p.ds_tensor = p.ds_tensor.to(device=p.device, dtype=p.dtype)
             p.data = p.ds_tensor
             p.ds_status = "PARTITIONED"
 
@@ -1778,6 +1860,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         rank: int,
         num_sp_ranks: int,
         sp_group: Any,
+        allow_dist_p2p: bool,
         s0_om: Any, s0_mg: Any, s0_al: Any,
         s1_om: Any, s1_gm: Any, s1_dt: Any, s1_kp: Any,
         s3_bm: Any,
@@ -1787,8 +1870,9 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         B, L_local, D = x_local.shape
         dh = D // 2
 
-        use_dist_p2p = (
-            HAS_TORCH
+        use_dist_p2p = bool(
+            allow_dist_p2p
+            and HAS_TORCH
             and dist is not None
             and dist.is_initialized()
             and num_sp_ranks > 1
@@ -1798,57 +1882,68 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         if use_dist_p2p and rank > 0:
             q_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
             p_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
-            req_rq = dist.irecv(q_in, src=rank - 1, group=sp_group)
-            req_rp = dist.irecv(p_in, src=rank - 1, group=sp_group)
+            src_global = _resolve_sp_peer_rank(sp_group, rank - 1)
+            req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
+            req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
             req_rq.wait()
             req_rp.wait()
         else:
             q_in = q_in_prev
             p_in = p_in_prev
 
-        # 各段可以为空，空段也要传递边界，并参与同一组参数梯度求和。
-        ctx.param_dtypes = tuple(p.dtype for p in (
-            s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
-            s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
-        ))
-        if B and L_local and HAS_TORCH and x_local.is_cuda and HAS_TRITON:
+        if B == 0 or L_local == 0:
+            ctx.mode = "empty"
+            ctx.param_shapes_dtypes = [
+                (p.shape, p.dtype, p.device)
+                for p in (
+                    s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
+                    s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
+                )
+            ]
+            y_local, q_term, p_term = x_local.clone(), q_in.clone(), p_in.clone()
+        elif HAS_TORCH and x_local.is_cuda and HAS_TRITON:
             ctx.mode = "cuda_triton"
-            y_local, q_term, p_term, (y0, y1, y3, y6), q_traj, p_traj = dispatch_triton_cuda_kernels(
+            need_traj = any(ctx.needs_input_grad)
+            res = dispatch_triton_cuda_kernels(
                 x_local, q_in, p_in,
                 s0_om, s0_mg, s0_al,
                 s1_om, s1_gm, s1_dt, s1_kp,
                 s3_bm, s6_tu, s6_bt,
                 g_s0, g_s1, g_s3, g_s6,
-                save_traj=True,
+                save_traj=need_traj,
             )
-            ctx.save_for_backward(
-                x_local, q_in, p_in, q_traj, p_traj,
-                s0_om, s0_mg, s0_al,
-                s1_om, s1_gm, s1_dt, s1_kp,
-                s3_bm, s6_tu, s6_bt,
-                g_s0, g_s1, g_s3, g_s6,
-                y0, y1, y3, y6,
-            )
+            if need_traj:
+                y_local, q_term, p_term, (y0, y1, y3, y6), q_traj, p_traj = res
+                ctx.save_for_backward(
+                    x_local, q_in, p_in, q_traj, p_traj,
+                    s0_om.detach().clone(), s0_mg.detach().clone(), s0_al.detach().clone(),
+                    s1_om.detach().clone(), s1_gm.detach().clone(), s1_dt.detach().clone(), s1_kp.detach().clone(),
+                    s3_bm.detach().clone(), s6_tu.detach().clone(), s6_bt.detach().clone(),
+                    g_s0.detach().clone(), g_s1.detach().clone(), g_s3.detach().clone(), g_s6.detach().clone(),
+                    y0, y1, y3, y6,
+                )
+            else:
+                y_local, q_term, p_term, _ = res
         else:
             raw_gates = [float(g.item()) for g in [g_s0, g_s1, g_s3, g_s6]]
             w0, w1, w3, w6 = [sigmoid_np(np.array(g, dtype=np.float64)) for g in raw_gates]
             ctx.mode = "cpu_numpy"
-            x_np = x_local.detach().cpu().numpy().astype(np.float64)
-            q_in_np = q_in.detach().cpu().numpy().astype(np.float64)
-            p_in_np = p_in.detach().cpu().numpy().astype(np.float64)
+            x_np = _to_np64(x_local)
+            q_in_np = _to_np64(q_in)
+            p_in_np = _to_np64(p_in)
 
-            p_s0_om = s0_om.detach().cpu().numpy().astype(np.float64)
-            p_s0_mg = s0_mg.detach().cpu().numpy().astype(np.float64)
-            p_s0_al = s0_al.detach().cpu().numpy().astype(np.float64)
+            p_s0_om = _to_np64(s0_om)
+            p_s0_mg = _to_np64(s0_mg)
+            p_s0_al = _to_np64(s0_al)
 
-            p_s1_om = s1_om.detach().cpu().numpy().astype(np.float64)
-            p_s1_gm = s1_gm.detach().cpu().numpy().astype(np.float64)
-            p_s1_dt = s1_dt.detach().cpu().numpy().astype(np.float64)
-            p_s1_kp = s1_kp.detach().cpu().numpy().astype(np.float64)
+            p_s1_om = _to_np64(s1_om)
+            p_s1_gm = _to_np64(s1_gm)
+            p_s1_dt = _to_np64(s1_dt)
+            p_s1_kp = _to_np64(s1_kp)
 
-            p_s3_bm = s3_bm.detach().cpu().numpy().astype(np.float64)
-            p_s6_tu = s6_tu.detach().cpu().numpy().astype(np.float64)
-            p_s6_bt = s6_bt.detach().cpu().numpy().astype(np.float64)
+            p_s3_bm = _to_np64(s3_bm)
+            p_s6_tu = _to_np64(s6_tu)
+            p_s6_bt = _to_np64(s6_bt)
 
             y0, c0 = compute_stage0_forward(x_np, p_s0_om, p_s0_mg, p_s0_al)
             y1, q_term_np, p_term_np, c1 = compute_stage1_forward(
@@ -1861,6 +1956,12 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             ctx.caches = (c0, c1, c3, c6)
             ctx.stage_outs = (y0, y1, y3, y6)
             ctx.gates = (w0, w1, w3, w6, raw_gates)
+            ctx.param_dtypes = tuple(
+                p.dtype for p in (
+                    s0_om, s0_mg, s0_al, s1_om, s1_gm, s1_dt, s1_kp,
+                    s3_bm, s6_tu, s6_bt, g_s0, g_s1, g_s3, g_s6,
+                )
+            )
 
             dev, dt = x_local.device, x_local.dtype
             y_local = torch.from_numpy(y_tot_np).to(device=dev, dtype=dt)
@@ -1868,8 +1969,9 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             p_term = torch.from_numpy(p_term_np).to(device=dev, dtype=dt)
 
         if use_dist_p2p and (rank + 1 < num_sp_ranks):
-            req_sq = dist.isend(q_term.contiguous(), dst=rank + 1, group=sp_group)
-            req_sp = dist.isend(p_term.contiguous(), dst=rank + 1, group=sp_group)
+            dst_global = _resolve_sp_peer_rank(sp_group, rank + 1)
+            req_sq = dist.isend(q_term.contiguous(), dst=dst_global, group=sp_group)
+            req_sp = dist.isend(p_term.contiguous(), dst=dst_global, group=sp_group)
             req_sq.wait()
             req_sp.wait()
 
@@ -1904,28 +2006,24 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             else torch.zeros((B, dh), dtype=dt, device=dev)
         )
 
-        def summed_gradients(*grads):
-            if not use_dist_p2p:
-                return grads
-            # 先回传边界梯度，再对所有进程共享的参数求和，避免阻塞上一个分段。
-            values = [g.to(dtype=dtype).contiguous()
-                      for g, dtype in zip(grads, ctx.param_dtypes, strict=True)]
-            for g in values:
-                dist.all_reduce(g, op=dist.ReduceOp.SUM, group=sp_group)
-            return values
-
         # 1. Receive upstream adjoint co-state gradients from Rank (rank + 1)
         if use_dist_p2p and (rank + 1 < num_sp_ranks):
             dq_recv = torch.empty((B, dh), dtype=dt, device=dev)
             dp_recv = torch.empty((B, dh), dtype=dt, device=dev)
-            req_rq = dist.irecv(dq_recv, src=rank + 1, group=sp_group)
-            req_rp = dist.irecv(dp_recv, src=rank + 1, group=sp_group)
+            src_global = _resolve_sp_peer_rank(sp_group, rank + 1)
+            req_rq = dist.irecv(dq_recv, src=src_global, group=sp_group)
+            req_rp = dist.irecv(dp_recv, src=src_global, group=sp_group)
             req_rq.wait()
             req_rp.wait()
             dq_term_total = dq_term_total + dq_recv
             dp_term_total = dp_term_total + dp_recv
 
-        if ctx.mode == "cuda_triton":
+        if ctx.mode == "empty":
+            dx_tot_t = dy_local.clone()
+            dq_init_t = dq_term_total.contiguous()
+            dp_init_t = dp_term_total.contiguous()
+            p_grads_list = [torch.zeros(s, dtype=d, device=dv) for s, d, dv in ctx.param_shapes_dtypes]
+        elif ctx.mode == "cuda_triton":
             (
                 x_local, q_in, p_in, q_traj, p_traj,
                 s0_om, s0_mg, s0_al,
@@ -1949,81 +2047,86 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
                 g_s0, g_s1, g_s3, g_s6,
                 y0, y1, y3, y6,
             )
-            if use_dist_p2p and rank > 0:
-                req_sq = dist.isend(dq_init_t.contiguous(), dst=rank - 1, group=sp_group)
-                req_sp = dist.isend(dp_init_t.contiguous(), dst=rank - 1, group=sp_group)
-                req_sq.wait()
-                req_sp.wait()
-            return (
-                dx_tot_t, dq_init_t, dp_init_t,
-                None, None, None,
-                *summed_gradients(
-                    d_s0_om, d_s0_mg, d_s0_al,
-                    d_s1_om, d_s1_gm, d_s1_dt, d_s1_kp,
-                    d_s3_bm, d_s6_tu, d_s6_bt,
-                    dg0_t, dg1_t, dg3_t, dg6_t,
-                ),
+            p_grads_list = [
+                d_s0_om, d_s0_mg, d_s0_al,
+                d_s1_om, d_s1_gm, d_s1_dt, d_s1_kp,
+                d_s3_bm, d_s6_tu, d_s6_bt,
+                dg0_t, dg1_t, dg3_t, dg6_t,
+            ]
+        else:
+            w0, w1, w3, w6, raw_gates = ctx.gates
+            c0, c1, c3, c6 = ctx.caches
+            y_outs_np = ctx.stage_outs
+            p_dtypes = ctx.param_dtypes
+
+            dy_np = _to_np64(dy_local)
+            dq_term_np = _to_np64(dq_term_total)
+            dp_term_np = _to_np64(dp_term_total)
+
+            dx0, g0 = compute_stage0_backward(dy_np * w0, c0)
+            dx1, dq_init_np, dp_init_np, g1 = compute_stage1_backward(
+                dy_np * w1, c1, d_q_term=dq_term_np, d_p_term=dp_term_np
             )
+            dx3, g3 = compute_stage3_backward(dy_np * w3, c3)
+            dx6, g6 = compute_stage6_backward(dy_np * w6, c6)
 
-        w0, w1, w3, w6, raw_gates = ctx.gates
-        c0, c1, c3, c6 = ctx.caches
-        y_outs_np = ctx.stage_outs
+            dx_tot = dy_np + dx0 + dx1 + dx3 + dx6
 
-        dy_np = dy_local.detach().cpu().numpy().astype(np.float64)
-        dq_term_np = dq_term_total.detach().cpu().numpy().astype(np.float64)
-        dp_term_np = dp_term_total.detach().cpu().numpy().astype(np.float64)
+            y0_np, y1_np, y3_np, y6_np = y_outs_np
+            dg0 = np.sum(dy_np * y0_np) * d_sigmoid_np(np.array(raw_gates[0], dtype=np.float64))
+            dg1 = np.sum(dy_np * y1_np) * d_sigmoid_np(np.array(raw_gates[1], dtype=np.float64))
+            dg3 = np.sum(dy_np * y3_np) * d_sigmoid_np(np.array(raw_gates[2], dtype=np.float64))
+            dg6 = np.sum(dy_np * y6_np) * d_sigmoid_np(np.array(raw_gates[3], dtype=np.float64))
 
-        dx0, g0 = compute_stage0_backward(dy_np * w0, c0)
-        dx1, dq_init_np, dp_init_np, g1 = compute_stage1_backward(
-            dy_np * w1, c1, d_q_term=dq_term_np, d_p_term=dp_term_np
-        )
-        dx3, g3 = compute_stage3_backward(dy_np * w3, c3)
-        dx6, g6 = compute_stage6_backward(dy_np * w6, c6)
+            def to_t(arr: np.ndarray, target_dtype: Any) -> Any:
+                return torch.from_numpy(arr).to(device=dev, dtype=target_dtype)
 
-        dx_tot = dy_np + dx0 + dx1 + dx3 + dx6
-
-        y0_np, y1_np, y3_np, y6_np = y_outs_np
-        dg0 = np.sum(dy_np * y0_np) * d_sigmoid_np(np.array(raw_gates[0], dtype=np.float64))
-        dg1 = np.sum(dy_np * y1_np) * d_sigmoid_np(np.array(raw_gates[1], dtype=np.float64))
-        dg3 = np.sum(dy_np * y3_np) * d_sigmoid_np(np.array(raw_gates[2], dtype=np.float64))
-        dg6 = np.sum(dy_np * y6_np) * d_sigmoid_np(np.array(raw_gates[3], dtype=np.float64))
-
-        def to_t(arr: np.ndarray) -> Any:
-            return torch.from_numpy(arr).to(device=dev, dtype=dt)
-
-        dq_init_t = to_t(dq_init_np).contiguous()
-        dp_init_t = to_t(dp_init_np).contiguous()
+            dx_tot_t = to_t(dx_tot, dt)
+            dq_init_t = to_t(dq_init_np, dt).contiguous()
+            dp_init_t = to_t(dp_init_np, dt).contiguous()
+            p_grads_list = [
+                to_t(g0["omega_raw"], p_dtypes[0]),
+                to_t(g0["m_gap_raw"], p_dtypes[1]),
+                to_t(g0["alpha_raw"], p_dtypes[2]),
+                to_t(g1["omega_raw"], p_dtypes[3]),
+                to_t(g1["gamma_raw"], p_dtypes[4]),
+                to_t(g1["dt_raw"], p_dtypes[5]),
+                to_t(g1["kappa_inh_raw"], p_dtypes[6]),
+                to_t(g3["branch_mix_raw"], p_dtypes[7]),
+                to_t(g6["tau_raw"], p_dtypes[8]),
+                to_t(g6["beta_raw"], p_dtypes[9]),
+                to_t(np.array(dg0, dtype=np.float64), p_dtypes[10]),
+                to_t(np.array(dg1, dtype=np.float64), p_dtypes[11]),
+                to_t(np.array(dg3, dtype=np.float64), p_dtypes[12]),
+                to_t(np.array(dg6, dtype=np.float64), p_dtypes[13]),
+            ]
 
         # 2. Send initial adjoint co-state gradients backward to Rank (rank - 1)
         if use_dist_p2p and rank > 0:
-            req_sq = dist.isend(dq_init_t, dst=rank - 1, group=sp_group)
-            req_sp = dist.isend(dp_init_t, dst=rank - 1, group=sp_group)
+            dst_global = _resolve_sp_peer_rank(sp_group, rank - 1)
+            req_sq = dist.isend(dq_init_t.contiguous(), dst=dst_global, group=sp_group)
+            req_sp = dist.isend(dp_init_t.contiguous(), dst=dst_global, group=sp_group)
             req_sq.wait()
             req_sp.wait()
 
+        # 3. Synchronize replicated parameter gradients across all SP ranks so weights never diverge
+        if use_dist_p2p:
+            synced_p_grads = []
+            for pg in p_grads_list:
+                pg_c = pg.contiguous()
+                dist.all_reduce(pg_c, op=dist.ReduceOp.SUM, group=sp_group)
+                synced_p_grads.append(pg_c)
+            p_grads_list = synced_p_grads
+
         return (
-            to_t(dx_tot),
+            dx_tot_t,
             dq_init_t,
             dp_init_t,
             None,
             None,
             None,
-            *summed_gradients(
-                to_t(g0["omega_raw"]),
-                to_t(g0["m_gap_raw"]),
-                to_t(g0["alpha_raw"]),
-                to_t(g1["omega_raw"]),
-                to_t(g1["gamma_raw"]),
-                to_t(g1["dt_raw"]),
-                to_t(g1["kappa_inh_raw"]),
-                to_t(g3["branch_mix_raw"]),
-                to_t(g6["tau_raw"]),
-                to_t(g6["beta_raw"]),
-                to_t(np.array(dg0, dtype=np.float64)),
-                to_t(np.array(dg1, dtype=np.float64)),
-                to_t(np.array(dg3, dtype=np.float64)),
-                to_t(np.array(dg6, dtype=np.float64)),
-            ),
+            None,
+            *p_grads_list,
         )
 
 
@@ -2049,11 +2152,15 @@ class MegatronSequenceParallelPlugin:
         x_local: Any,
         rank: int,
         prev_boundary: Optional[Dict[str, Any]] = None,
+        allow_dist_p2p: bool = True,
     ) -> Tuple[Any, Dict[str, Any]]:
         B, L_local, D = x_local.shape
         dh = D // 2
 
         if HAS_TORCH and isinstance(x_local, torch.Tensor):
+            zw = getattr(self.block, "_zero_wrapper", None)
+            if zw is not None:
+                zw.all_gather_parameters()
             if prev_boundary is not None and "q_bound" in prev_boundary:
                 q_in = prev_boundary["q_bound"]
                 p_in = prev_boundary["p_bound"]
@@ -2071,6 +2178,7 @@ class MegatronSequenceParallelPlugin:
                 rank,
                 self.num_sp_ranks,
                 self.sp_group,
+                allow_dist_p2p,
                 self.block.s0_omega_raw,
                 self.block.s0_m_gap_raw,
                 self.block.s0_alpha_raw,
@@ -2108,7 +2216,8 @@ class MegatronSequenceParallelPlugin:
     ) -> Tuple[Any, List[Dict[str, Any]]]:
         """
         Splits `x_global` of shape `(B, L, D)` across `num_sp_ranks` along the sequence
-        dimension `L` and runs `forward_distributed_step` sequentially across ranks,
+        dimension `L` and runs `forward_distributed_step` sequentially across ranks
+        (in-process simulation, never issuing cross-rank P2P that would deadlock),
         chaining `(q_bound, p_bound)` differentiably from Rank `r` to Rank `r+1`.
         """
         B, L, D = x_global.shape
@@ -2122,7 +2231,9 @@ class MegatronSequenceParallelPlugin:
             curr_b = None
             for r in range(self.num_sp_ranks):
                 x_chk = x_global[:, r * L_chunk : (r + 1) * L_chunk, :]
-                y_chk, curr_b = self.forward_distributed_step(x_chk, rank=r, prev_boundary=curr_b)
+                y_chk, curr_b = self.forward_distributed_step(
+                    x_chk, rank=r, prev_boundary=curr_b, allow_dist_p2p=False
+                )
                 y_chunks.append(y_chk)
                 bounds.append(curr_b)
             return torch.cat(y_chunks, dim=1), bounds
@@ -2152,7 +2263,13 @@ class MegatronSequenceParallelPlugin:
         """
         x_np = np.asarray(x_global, dtype=np.float64)
         dy_np = np.asarray(dy_global, dtype=np.float64)
+        if x_np.shape != dy_np.shape:
+            raise ValueError(
+                f"x_global shape {x_np.shape} does not match dy_global shape {dy_np.shape}"
+            )
         B, L, D = x_np.shape
+        if L % self.num_sp_ranks != 0:
+            raise ValueError(f"Sequence length L={L} must be divisible by num_sp_ranks={self.num_sp_ranks}")
         dh = D // 2
         L_chunk = L // self.num_sp_ranks
 

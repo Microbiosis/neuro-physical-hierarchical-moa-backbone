@@ -992,7 +992,8 @@ if HAS_TORCH:
 
         def __init__(self, config: SleepSubconsciousConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             D = config.d_model
             self.d_model = D
@@ -1404,7 +1405,15 @@ if HAS_TORCH:
 
             # 4. Borbély Two-Process Homeostatic Sleep State
             self.register_buffer("sleep_pressure", torch.tensor(0.0))
-            self.sleep_cycles: int = 0
+            self.register_buffer("sleep_cycles_buf", torch.zeros((), dtype=torch.long))
+
+        @property
+        def sleep_cycles(self) -> int:
+            return int(self.sleep_cycles_buf.item())
+
+        @sleep_cycles.setter
+        def sleep_cycles(self, val: int) -> None:
+            self.sleep_cycles_buf.fill_(int(val))
 
         def dg_features(self, x: torch.Tensor) -> torch.Tensor:
             """Dentate Gyrus (DG) nonlinear pattern-separated sparse representation."""
@@ -1457,7 +1466,8 @@ if HAS_TORCH:
                 is_fp64 = self.M_fast.dtype == torch.float64
                 acc_dtype = torch.float64 if is_fp64 else torch.float32
                 tl_acc = tl.float64 if is_fp64 else tl.float32
-                m_flat = self.M_fast.contiguous().view(-1)
+                m_buf = self.M_fast.detach().contiguous().clone()
+                m_flat = m_buf.view(-1)
                 h_flat = hebb_grad.contiguous().view(-1)
                 o_flat = oja_term.contiguous().view(-1)
                 scalars = torch.tensor(
@@ -1472,8 +1482,7 @@ if HAS_TORCH:
                     m_flat, h_flat, o_flat, scalars, pot_e,
                     n_elems, BLOCK_N=block_n, ACC=tl_acc,
                 )
-                if m_flat.data_ptr() != self.M_fast.data_ptr():
-                    self.M_fast.copy_(m_flat.view_as(self.M_fast))
+                self.M_fast.copy_(m_buf)
                 return float(pot_e.item()), True
 
             dm = eta_fast * hebb_grad - lambda_oja * oja_term
@@ -1495,7 +1504,8 @@ if HAS_TORCH:
                 is_fp64 = self.M_fast.dtype == torch.float64
                 acc_dtype = torch.float64 if is_fp64 else torch.float32
                 tl_acc = tl.float64 if is_fp64 else tl.float32
-                m_flat = self.M_fast.contiguous().view(-1)
+                m_buf = self.M_fast.detach().contiguous().clone()
+                m_flat = m_buf.view(-1)
                 scalars = torch.tensor(
                     [float(g_sleep), float(lambda_shy), float(eps_glymph), float(residual_keep)],
                     device=self.M_fast.device,
@@ -1509,8 +1519,7 @@ if HAS_TORCH:
                     m_flat, scalars, pre_e, post_e,
                     n_elems, BLOCK_N=block_n, ACC=tl_acc,
                 )
-                if m_flat.data_ptr() != self.M_fast.data_ptr():
-                    self.M_fast.copy_(m_flat.view_as(self.M_fast))
+                self.M_fast.copy_(m_buf)
                 self.b_fast.mul_(residual_keep)
                 return float(pre_e.item()), float(post_e.item()), True
 

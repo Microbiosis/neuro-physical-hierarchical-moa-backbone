@@ -1064,7 +1064,8 @@ if HAS_TORCH:
 
         def __init__(self, config: SupermembraneSpacetimeConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1113,14 +1114,15 @@ if HAS_TORCH:
             q, k, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]  # [B, H, L, D_head]
             z_depth = F.softplus(self.z_depth_proj(x)).transpose(1, 2) + 0.1  # [B, H, L]
 
-            idx = torch.arange(L, device=x.device, dtype=x.dtype)
-            dt_sq = (idx.unsqueeze(1) - idx.unsqueeze(0)).pow(2).view(1, 1, L, L)
-            causal_mask = (idx.unsqueeze(1) >= idx.unsqueeze(0)).view(1, 1, L, L)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            idx_i = torch.arange(L, device=x.device, dtype=torch.long)
+            dt_sq = (idx_i.unsqueeze(1) - idx_i.unsqueeze(0)).to(acc_dtype).pow(2).view(1, 1, L, L)
+            causal_mask = (idx_i.unsqueeze(1) >= idx_i.unsqueeze(0)).view(1, 1, L, L)
 
-            z_t = z_depth.unsqueeze(-1)
-            z_tau = z_depth.unsqueeze(-2)
+            z_t = z_depth.to(acc_dtype).unsqueeze(-1)
+            z_tau = z_depth.to(acc_dtype).unsqueeze(-2)
             xi = (dt_sq + (z_t - z_tau).pow(2)) / (2.0 * z_t * z_tau + 1e-6)
-            d_ads = torch.log1p(xi)
+            d_ads = torch.log1p(xi).to(x.dtype)
 
             scores = (
                 torch.matmul(q, k.transpose(-2, -1)) * (self.d_head ** -0.5)

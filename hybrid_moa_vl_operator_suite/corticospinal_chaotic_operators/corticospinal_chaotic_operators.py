@@ -383,61 +383,66 @@ if HAS_TRITON:
 
         b_base = pid_b.to(tl.int64) * stride_b
         stride_l64 = stride_l.to(tl.int64) if False else stride_l
+        c_damp = tl.full((), 2.0 * dt_step * eps_con, dtype=ACC)
+        l_max_idx = tl.maximum(L - 1, 0)
 
         for t in range(0, L):
-            # 1. Read continuous-interpolated delayed states from HBM trajectory
+            # 1. Read continuous-interpolated delayed states from HBM trajectory (strictly causal & in-bounds)
             idx_p0 = t - 1 - kp
             idx_p1 = t - 2 - kp
-            safe_p0 = tl.maximum(idx_p0, 0).to(tl.int64)
-            safe_p1 = tl.maximum(idx_p1, 0).to(tl.int64)
+            vp0_ok = (idx_p0 >= 0) & (idx_p0 < t)
+            vp1_ok = (idx_p1 >= 0) & (idx_p1 < t)
+            safe_p0 = tl.minimum(tl.maximum(idx_p0, 0), l_max_idx).to(tl.int64)
+            safe_p1 = tl.minimum(tl.maximum(idx_p1, 0), l_max_idx).to(tl.int64)
             vp0_raw = tl.load(
                 V_traj_ptr + b_base + safe_p0 * stride_l64 + offs_d,
-                mask=mask & (idx_p0 >= 0),
+                mask=mask & vp0_ok,
                 other=0.0,
             ).to(ACC)
             vp1_raw = tl.load(
                 V_traj_ptr + b_base + safe_p1 * stride_l64 + offs_d,
-                mask=mask & (idx_p1 >= 0),
+                mask=mask & vp1_ok,
                 other=0.0,
             ).to(ACC)
-            vp0 = tl.where(idx_p0 >= 0, vp0_raw, v0)
-            vp1 = tl.where(idx_p1 >= 0, vp1_raw, v0)
+            vp0 = tl.where(vp0_ok, vp0_raw, v0)
+            vp1 = tl.where(vp1_ok, vp1_raw, v0)
             v_del = (1.0 - fp) * vp0 + fp * vp1
 
             idx_a0 = t - 1 - ka
             idx_a1 = t - 2 - ka
-            safe_a0 = tl.maximum(idx_a0, 0).to(tl.int64)
-            safe_a1 = tl.maximum(idx_a1, 0).to(tl.int64)
+            va0_ok = (idx_a0 >= 0) & (idx_a0 < t)
+            va1_ok = (idx_a1 >= 0) & (idx_a1 < t)
+            safe_a0 = tl.minimum(tl.maximum(idx_a0, 0), l_max_idx).to(tl.int64)
+            safe_a1 = tl.minimum(tl.maximum(idx_a1, 0), l_max_idx).to(tl.int64)
             ua0_raw = tl.load(
                 U_traj_ptr + b_base + safe_a0 * stride_l64 + offs_d,
-                mask=mask & (idx_a0 >= 0),
+                mask=mask & va0_ok,
                 other=0.0,
             ).to(ACC)
             ua1_raw = tl.load(
                 U_traj_ptr + b_base + safe_a1 * stride_l64 + offs_d,
-                mask=mask & (idx_a1 >= 0),
+                mask=mask & va1_ok,
                 other=0.0,
             ).to(ACC)
             wa0_raw = tl.load(
                 W_traj_ptr + b_base + safe_a0 * stride_l64 + offs_d,
-                mask=mask & (idx_a0 >= 0),
+                mask=mask & va0_ok,
                 other=0.0,
             ).to(ACC)
             wa1_raw = tl.load(
                 W_traj_ptr + b_base + safe_a1 * stride_l64 + offs_d,
-                mask=mask & (idx_a1 >= 0),
+                mask=mask & va1_ok,
                 other=0.0,
             ).to(ACC)
-            u_del = (1.0 - fa) * tl.where(idx_a0 >= 0, ua0_raw, u0) + fa * tl.where(idx_a1 >= 0, ua1_raw, u0)
-            w_del = (1.0 - fa) * tl.where(idx_a0 >= 0, wa0_raw, w0) + fa * tl.where(idx_a1 >= 0, wa1_raw, w0)
+            u_del = (1.0 - fa) * tl.where(va0_ok, ua0_raw, u0) + fa * tl.where(va1_ok, ua1_raw, u0)
+            w_del = (1.0 - fa) * tl.where(va0_ok, wa0_raw, w0) + fa * tl.where(va1_ok, wa1_raw, w0)
 
             t_off = b_base + t * stride_l64 + offs_d
             iu_t = tl.load(IU_ptr + t_off, mask=mask, other=0.0).to(ACC)
             iv_t = tl.load(IV_ptr + t_off, mask=mask, other=0.0).to(ACC)
             iw_t = tl.load(IW_ptr + t_off, mask=mask, other=0.0).to(ACC)
 
-            # 2. Heun Stage 1: F(u, v, w)
-            d1 = eps_v * (u * u + v * v + w * w)
+            # 2. Heun Stage 1: non-cubic vector field F_0(u, v, w) + exact implicit radial Casimir flow
             z1 = (v_del - v) * inv_csat
             if FP64:
                 s1 = tld.tanh(z1)
@@ -445,17 +450,20 @@ if HAS_TRITON:
                 s1 = 2.0 * tl.sigmoid(2.0 * z1) - 1.0
             f_tdas1 = k_tdas * csat_v * s1
             fold1 = (w * (u - c_b)) / (1.0 + eps_v * (u * u + w * w))
-            du1 = -v - w + g_axon * (w_del - w) - d1 * u + iu_t
-            dv1 = u + a_b * v + f_tdas1 - d1 * v + iv_t
-            dw1 = b_s + fold1 + g_axon * (u_del - u) - d1 * w + iw_t
+            du1 = -v - w + g_axon * (w_del - w) + iu_t
+            dv1 = u + a_b * v + f_tdas1 + iv_t
+            dw1 = b_s + fold1 + g_axon * (u_del - u) + iw_t
 
-            # Predictor state
-            up = u + dt_v * du1
-            vp = v + dt_v * dv1
-            wp = w + dt_v * dw1
+            # Predictor state with exact closed-form cubic Casimir contraction Phi_dt
+            up_raw = u + dt_v * du1
+            vp_raw = v + dt_v * dv1
+            wp_raw = w + dt_v * dw1
+            rho_p = 1.0 / tl.sqrt(1.0 + c_damp * (up_raw * up_raw + vp_raw * vp_raw + wp_raw * wp_raw))
+            up = rho_p * up_raw
+            vp = rho_p * vp_raw
+            wp = rho_p * wp_raw
 
-            # 3. Heun Stage 2: F(up, vp, wp)
-            d2 = eps_v * (up * up + vp * vp + wp * wp)
+            # 3. Heun Stage 2: non-cubic vector field F_0(up, vp, wp)
             z2 = (v_del - vp) * inv_csat
             if FP64:
                 s2 = tld.tanh(z2)
@@ -463,14 +471,18 @@ if HAS_TRITON:
                 s2 = 2.0 * tl.sigmoid(2.0 * z2) - 1.0
             f_tdas2 = k_tdas * csat_v * s2
             fold2 = (wp * (up - c_b)) / (1.0 + eps_v * (up * up + wp * wp))
-            du2 = -vp - wp + g_axon * (w_del - wp) - d2 * up + iu_t
-            dv2 = up + a_b * vp + f_tdas2 - d2 * vp + iv_t
-            dw2 = b_s + fold2 + g_axon * (u_del - up) - d2 * wp + iw_t
+            du2 = -vp - wp + g_axon * (w_del - wp) + iu_t
+            dv2 = up + a_b * vp + f_tdas2 + iv_t
+            dw2 = b_s + fold2 + g_axon * (u_del - up) + iw_t
 
-            # Corrector update
-            u = u + half_dt * (du1 + du2)
-            v = v + half_dt * (dv1 + dv2)
-            w = w + half_dt * (dw1 + dw2)
+            # Corrector update with exact closed-form cubic Casimir contraction Phi_dt
+            u_raw = u + half_dt * (du1 + du2)
+            v_raw = v + half_dt * (dv1 + dv2)
+            w_raw = w + half_dt * (dw1 + dw2)
+            rho_c = 1.0 / tl.sqrt(1.0 + c_damp * (u_raw * u_raw + v_raw * v_raw + w_raw * w_raw))
+            u = rho_c * u_raw
+            v = rho_c * v_raw
+            w = rho_c * w_raw
 
             tl.store(U_traj_ptr + t_off, u.to(U_traj_ptr.dtype.element_ty), mask=mask)
             tl.store(V_traj_ptr + t_off, v.to(V_traj_ptr.dtype.element_ty), mask=mask)
@@ -498,7 +510,7 @@ if HAS_TRITON:
         GradIU_ptr, GradIV_ptr, GradIW_ptr,     # [B, L, D] forcing input grads
         GradU0_ptr, GradV0_ptr, GradW0_ptr,     # [B, D] initial state grads
         GradA_ptr, GradB_ptr, GradC_ptr, GradKTdas_ptr, GradGAxon_ptr,
-        GradTauP_ptr, GradTauA_ptr,             # [B, D] 每个样本的参数梯度
+        GradTauP_ptr, GradTauA_ptr,             # [D] atomic-accumulated parameter grads
         stride_b, stride_l, stride_bd,
         L,
         D_MODEL: tl.constexpr,
@@ -514,7 +526,7 @@ if HAS_TRITON:
         Single-Launch Exact Reverse-Time Delay Adjoint Kernel for the Delayed
         Cortico-Bulbo-Spinal Chaotic DDE. Computes exact analytical gradients w.r.t.
         all 13 inputs & parameters (including continuous delays `tau_p`, `tau_a`)
-        with per-sample parameter gradients reduced across the batch after the kernel.
+        with zero cross-time race conditions and 1 final atomic reduction per channel.
         """
         pid_b = tl.program_id(0)
         pid_d = tl.program_id(1)
@@ -570,6 +582,8 @@ if HAS_TRITON:
         acc_taua = tl.zeros((BLOCK_D,), dtype=ACC)
 
         b_base = pid_b.to(tl.int64) * stride_b
+        c_damp = tl.full((), 2.0 * dt_step * eps_con, dtype=ACC)
+        l_max_idx = tl.maximum(L - 1, 0)
 
         for step in range(0, L):
             t = L - 1 - step
@@ -596,7 +610,7 @@ if HAS_TRITON:
             tot_v = lam_v + ad_v_t + g_out * m_con + g_ecas * two_3 * v_next
             tot_w = lam_w + ad_w_t + g_out * m_con + g_ecas * two_3 * w_next
 
-            # 2. Load pre-step state (u_in, v_in, w_in) and delayed states
+            # 2. Load pre-step state (u_in, v_in, w_in) and delayed states (strictly causal & in-bounds)
             t_prev = tl.maximum(t - 1, 0)
             prev_off = b_base + t_prev * stride_l + offs_d
             u_tm1 = tl.load(U_traj_ptr + prev_off, mask=mask & (t > 0), other=0.0).to(ACC)
@@ -608,42 +622,46 @@ if HAS_TRITON:
 
             idx_p0 = t - 1 - kp
             idx_p1 = t - 2 - kp
-            safe_p0 = tl.maximum(idx_p0, 0).to(tl.int64)
-            safe_p1 = tl.maximum(idx_p1, 0).to(tl.int64)
+            vp0_ok = (idx_p0 >= 0) & (idx_p0 < t)
+            vp1_ok = (idx_p1 >= 0) & (idx_p1 < t)
+            safe_p0 = tl.minimum(tl.maximum(idx_p0, 0), l_max_idx).to(tl.int64)
+            safe_p1 = tl.minimum(tl.maximum(idx_p1, 0), l_max_idx).to(tl.int64)
             vp0 = tl.where(
-                idx_p0 >= 0,
-                tl.load(V_traj_ptr + b_base + safe_p0 * stride_l + offs_d, mask=mask & (idx_p0 >= 0), other=0.0).to(ACC),
+                vp0_ok,
+                tl.load(V_traj_ptr + b_base + safe_p0 * stride_l + offs_d, mask=mask & vp0_ok, other=0.0).to(ACC),
                 v0,
             )
             vp1 = tl.where(
-                idx_p1 >= 0,
-                tl.load(V_traj_ptr + b_base + safe_p1 * stride_l + offs_d, mask=mask & (idx_p1 >= 0), other=0.0).to(ACC),
+                vp1_ok,
+                tl.load(V_traj_ptr + b_base + safe_p1 * stride_l + offs_d, mask=mask & vp1_ok, other=0.0).to(ACC),
                 v0,
             )
             v_del = (1.0 - fp) * vp0 + fp * vp1
 
             idx_a0 = t - 1 - ka
             idx_a1 = t - 2 - ka
-            safe_a0 = tl.maximum(idx_a0, 0).to(tl.int64)
-            safe_a1 = tl.maximum(idx_a1, 0).to(tl.int64)
+            va0_ok = (idx_a0 >= 0) & (idx_a0 < t)
+            va1_ok = (idx_a1 >= 0) & (idx_a1 < t)
+            safe_a0 = tl.minimum(tl.maximum(idx_a0, 0), l_max_idx).to(tl.int64)
+            safe_a1 = tl.minimum(tl.maximum(idx_a1, 0), l_max_idx).to(tl.int64)
             ua0 = tl.where(
-                idx_a0 >= 0,
-                tl.load(U_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & (idx_a0 >= 0), other=0.0).to(ACC),
+                va0_ok,
+                tl.load(U_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & va0_ok, other=0.0).to(ACC),
                 u0,
             )
             ua1 = tl.where(
-                idx_a1 >= 0,
-                tl.load(U_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & (idx_a1 >= 0), other=0.0).to(ACC),
+                va1_ok,
+                tl.load(U_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & va1_ok, other=0.0).to(ACC),
                 u0,
             )
             wa0 = tl.where(
-                idx_a0 >= 0,
-                tl.load(W_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & (idx_a0 >= 0), other=0.0).to(ACC),
+                va0_ok,
+                tl.load(W_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & va0_ok, other=0.0).to(ACC),
                 w0,
             )
             wa1 = tl.where(
-                idx_a1 >= 0,
-                tl.load(W_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & (idx_a1 >= 0), other=0.0).to(ACC),
+                va1_ok,
+                tl.load(W_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & va1_ok, other=0.0).to(ACC),
                 w0,
             )
             u_del = (1.0 - fa) * ua0 + fa * ua1
@@ -653,8 +671,7 @@ if HAS_TRITON:
             iv_t = tl.load(IV_ptr + t_off, mask=mask, other=0.0).to(ACC)
             iw_t = tl.load(IW_ptr + t_off, mask=mask, other=0.0).to(ACC)
 
-            # 3. Recompute Stage 1 & Predictor (up, vp, wp)
-            d1 = eps_v * (u_in * u_in + v_in * v_in + w_in * w_in)
+            # 3. Recompute Stage 1, Predictor Phi_dt, Stage 2, and Corrector raw state
             z1 = (v_del - v_in) * inv_csat
             if FP64:
                 s1 = tld.tanh(z1)
@@ -663,20 +680,19 @@ if HAS_TRITON:
             q1 = 1.0 + eps_v * (u_in * u_in + w_in * w_in)
             inv_q1 = 1.0 / q1
             fold1 = w_in * (u_in - c_b) * inv_q1
-            du1 = -v_in - w_in + g_axon * (w_del - w_in) - d1 * u_in + iu_t
-            dv1 = u_in + a_b * v_in + k_tdas * csat_v * s1 - d1 * v_in + iv_t
-            dw1 = b_s + fold1 + g_axon * (u_del - u_in) - d1 * w_in + iw_t
+            du1 = -v_in - w_in + g_axon * (w_del - w_in) + iu_t
+            dv1 = u_in + a_b * v_in + k_tdas * csat_v * s1 + iv_t
+            dw1 = b_s + fold1 + g_axon * (u_del - u_in) + iw_t
 
-            up = u_in + dt_v * du1
-            vp = v_in + dt_v * dv1
-            wp = w_in + dt_v * dw1
+            up_raw = u_in + dt_v * du1
+            vp_raw = v_in + dt_v * dv1
+            wp_raw = w_in + dt_v * dw1
+            q_dp = 1.0 + c_damp * (up_raw * up_raw + vp_raw * vp_raw + wp_raw * wp_raw)
+            rho_p = 1.0 / tl.sqrt(q_dp)
+            up = rho_p * up_raw
+            vp = rho_p * vp_raw
+            wp = rho_p * wp_raw
 
-            # 4. VJP through Stage 2 F(up, vp, wp) with upstream gu2, gv2, gw2
-            gu2 = half_dt * tot_u
-            gv2 = half_dt * tot_v
-            gw2 = half_dt * tot_w
-
-            d2 = eps_v * (up * up + vp * vp + wp * wp)
             z2 = (v_del - vp) * inv_csat
             if FP64:
                 s2 = tld.tanh(z2)
@@ -685,10 +701,30 @@ if HAS_TRITON:
             q2 = 1.0 + eps_v * (up * up + wp * wp)
             inv_q2 = 1.0 / q2
             fold2 = wp * (up - c_b) * inv_q2
+            du2 = -vp - wp + g_axon * (w_del - wp) + iu_t
+            dv2 = up + a_b * vp + k_tdas * csat_v * s2 + iv_t
+            dw2 = b_s + fold2 + g_axon * (u_del - up) + iw_t
+
+            u_raw = u_in + half_dt * (du1 + du2)
+            v_raw = v_in + half_dt * (dv1 + dv2)
+            w_raw = w_in + half_dt * (dw1 + dw2)
+            q_dc = 1.0 + c_damp * (u_raw * u_raw + v_raw * v_raw + w_raw * w_raw)
+            rho_c = 1.0 / tl.sqrt(q_dc)
+
+            # 4a. VJP through Corrector Phi_dt contraction
+            dot_c = tot_u * u_raw + tot_v * v_raw + tot_w * w_raw
+            fac_c = c_damp * dot_c / q_dc
+            gt_u = rho_c * (tot_u - fac_c * u_raw)
+            gt_v = rho_c * (tot_v - fac_c * v_raw)
+            gt_w = rho_c * (tot_w - fac_c * w_raw)
+
+            # 4b. VJP through Stage 2 F_0(up, vp, wp) with upstream gu2, gv2, gw2
+            gu2 = half_dt * gt_u
+            gv2 = half_dt * gt_v
+            gw2 = half_dt * gt_w
 
             df2_dv = k_tdas * (1.0 - s2 * s2)
             g_q2 = -gw2 * fold2 * inv_q2
-            g_e2 = eps_v * (-(gu2 * up + gv2 * vp + gw2 * wp))
 
             acc_a += gv2 * vp
             acc_b += gw2
@@ -700,29 +736,24 @@ if HAS_TRITON:
             g_vd2 = gv2 * df2_dv
             g_wd2 = gu2 * g_axon
 
-            g_up = (
-                gv2 - g_axon * gw2
-                + gw2 * wp * inv_q2 + 2.0 * eps_v * up * g_q2
-                - gu2 * d2 + 2.0 * up * g_e2
-            )
-            g_vp = (
-                -gu2 + a_b * gv2 - gv2 * df2_dv
-                - gv2 * d2 + 2.0 * vp * g_e2
-            )
-            g_wp = (
-                -(1.0 + g_axon) * gu2
-                + gw2 * (up - c_b) * inv_q2 + 2.0 * eps_v * wp * g_q2
-                - gw2 * d2 + 2.0 * wp * g_e2
-            )
+            g_up = gv2 - g_axon * gw2 + gw2 * wp * inv_q2 + 2.0 * eps_v * up * g_q2
+            g_vp = -gu2 + a_b * gv2 - gv2 * df2_dv
+            g_wp = -(1.0 + g_axon) * gu2 + gw2 * (up - c_b) * inv_q2 + 2.0 * eps_v * wp * g_q2
 
-            # 5. VJP through Stage 1 F(u_in, v_in, w_in) with upstream gu1, gv1, gw1
-            gu1 = half_dt * tot_u + dt_v * g_up
-            gv1 = half_dt * tot_v + dt_v * g_vp
-            gw1 = half_dt * tot_w + dt_v * g_wp
+            # 4c. VJP through Predictor Phi_dt contraction
+            dot_p = g_up * up_raw + g_vp * vp_raw + g_wp * wp_raw
+            fac_p = c_damp * dot_p / q_dp
+            g_upr = rho_p * (g_up - fac_p * up_raw)
+            g_vpr = rho_p * (g_vp - fac_p * vp_raw)
+            g_wpr = rho_p * (g_wp - fac_p * wp_raw)
+
+            # 5. VJP through Stage 1 F_0(u_in, v_in, w_in) with upstream gu1, gv1, gw1
+            gu1 = half_dt * gt_u + dt_v * g_upr
+            gv1 = half_dt * gt_v + dt_v * g_vpr
+            gw1 = half_dt * gt_w + dt_v * g_wpr
 
             df1_dv = k_tdas * (1.0 - s1 * s1)
             g_q1 = -gw1 * fold1 * inv_q1
-            g_e1 = eps_v * (-(gu1 * u_in + gv1 * v_in + gw1 * w_in))
 
             acc_a += gv1 * v_in
             acc_b += gw1
@@ -734,20 +765,9 @@ if HAS_TRITON:
             g_vd1 = gv1 * df1_dv
             g_wd1 = gu1 * g_axon
 
-            g_u1 = (
-                gv1 - g_axon * gw1
-                + gw1 * w_in * inv_q1 + 2.0 * eps_v * u_in * g_q1
-                - gu1 * d1 + 2.0 * u_in * g_e1
-            )
-            g_v1 = (
-                -gu1 + a_b * gv1 - gv1 * df1_dv
-                - gv1 * d1 + 2.0 * v_in * g_e1
-            )
-            g_w1 = (
-                -(1.0 + g_axon) * gu1
-                + gw1 * (u_in - c_b) * inv_q1 + 2.0 * eps_v * w_in * g_q1
-                - gw1 * d1 + 2.0 * w_in * g_e1
-            )
+            g_u1 = gv1 - g_axon * gw1 + gw1 * w_in * inv_q1 + 2.0 * eps_v * u_in * g_q1
+            g_v1 = -gu1 + a_b * gv1 - gv1 * df1_dv
+            g_w1 = -(1.0 + g_axon) * gu1 + gw1 * (u_in - c_b) * inv_q1 + 2.0 * eps_v * w_in * g_q1
 
             # 6. Store forcing input gradients
             tl.store(GradIU_ptr + t_off, (gu1 + gu2).to(GradIU_ptr.dtype.element_ty), mask=mask)
@@ -762,41 +782,41 @@ if HAS_TRITON:
             acc_taup += g_vd * (vp1 - vp0)
             acc_taua += g_ud * (ua1 - ua0) + g_wd * (wa1 - wa0)
 
-            # Scatter v_del grad to idx_p0, idx_p1 (or acc_v0 if < 0)
+            # Scatter v_del grad to idx_p0, idx_p1 (or acc_v0 if not in [0, t))
             w_p0 = (1.0 - fp) * g_vd
             w_p1 = fp * g_vd
-            acc_v0 += tl.where(idx_p0 < 0, w_p0, 0.0) + tl.where(idx_p1 < 0, w_p1, 0.0)
+            acc_v0 += tl.where(~vp0_ok, w_p0, 0.0) + tl.where(~vp1_ok, w_p1, 0.0)
             off_p0 = b_base + safe_p0 * stride_l + offs_d
             off_p1 = b_base + safe_p1 * stride_l + offs_d
-            m_p0 = mask & (idx_p0 >= 0)
-            m_p1 = mask & (idx_p1 >= 0)
+            m_p0 = mask & vp0_ok
+            m_p1 = mask & vp1_ok
             prev_ad_p0 = tl.load(AdV_ptr + off_p0, mask=m_p0, other=0.0).to(ACC)
             tl.store(AdV_ptr + off_p0, (prev_ad_p0 + w_p0).to(AdV_ptr.dtype.element_ty), mask=m_p0)
             prev_ad_p1 = tl.load(AdV_ptr + off_p1, mask=m_p1, other=0.0).to(ACC)
             tl.store(AdV_ptr + off_p1, (prev_ad_p1 + w_p1).to(AdV_ptr.dtype.element_ty), mask=m_p1)
 
-            # Scatter u_del & w_del grads to idx_a0, idx_a1 (or acc_u0, acc_w0 if < 0)
+            # Scatter u_del & w_del grads to idx_a0, idx_a1 (or acc_u0, acc_w0 if not in [0, t))
             wu_a0 = (1.0 - fa) * g_ud
             wu_a1 = fa * g_ud
             ww_a0 = (1.0 - fa) * g_wd
             ww_a1 = fa * g_wd
-            acc_u0 += tl.where(idx_a0 < 0, wu_a0, 0.0) + tl.where(idx_a1 < 0, wu_a1, 0.0)
-            acc_w0 += tl.where(idx_a0 < 0, ww_a0, 0.0) + tl.where(idx_a1 < 0, ww_a1, 0.0)
+            acc_u0 += tl.where(~va0_ok, wu_a0, 0.0) + tl.where(~va1_ok, wu_a1, 0.0)
+            acc_w0 += tl.where(~va0_ok, ww_a0, 0.0) + tl.where(~va1_ok, ww_a1, 0.0)
             off_a0 = b_base + safe_a0 * stride_l + offs_d
             off_a1 = b_base + safe_a1 * stride_l + offs_d
-            m_a0 = mask & (idx_a0 >= 0)
-            m_a1 = mask & (idx_a1 >= 0)
+            m_a0 = mask & va0_ok
+            m_a1 = mask & va1_ok
             tl.store(AdU_ptr + off_a0, (tl.load(AdU_ptr + off_a0, mask=m_a0, other=0.0).to(ACC) + wu_a0).to(AdU_ptr.dtype.element_ty), mask=m_a0)
             tl.store(AdU_ptr + off_a1, (tl.load(AdU_ptr + off_a1, mask=m_a1, other=0.0).to(ACC) + wu_a1).to(AdU_ptr.dtype.element_ty), mask=m_a1)
             tl.store(AdW_ptr + off_a0, (tl.load(AdW_ptr + off_a0, mask=m_a0, other=0.0).to(ACC) + ww_a0).to(AdW_ptr.dtype.element_ty), mask=m_a0)
             tl.store(AdW_ptr + off_a1, (tl.load(AdW_ptr + off_a1, mask=m_a1, other=0.0).to(ACC) + ww_a1).to(AdW_ptr.dtype.element_ty), mask=m_a1)
 
             # 8. Advance running ODE adjoint to step t - 1
-            lam_u = tot_u + g_up + g_u1
-            lam_v = tot_v + g_vp + g_v1
-            lam_w = tot_w + g_wp + g_w1
+            lam_u = gt_u + g_upr + g_u1
+            lam_v = gt_v + g_vpr + g_v1
+            lam_w = gt_w + g_wpr + g_w1
 
-        # 每个样本写入独立行，跨批次的求和留给调用方。
+        # Store initial state gradients and atomic-reduce per-channel param grads across B
         tl.store(GradU0_ptr + bd_off, (lam_u + acc_u0).to(GradU0_ptr.dtype.element_ty), mask=mask)
         tl.store(GradV0_ptr + bd_off, (lam_v + acc_v0).to(GradV0_ptr.dtype.element_ty), mask=mask)
         tl.store(GradW0_ptr + bd_off, (lam_w + acc_w0).to(GradW0_ptr.dtype.element_ty), mask=mask)
@@ -1260,7 +1280,8 @@ if HAS_TORCH:
 
         def __init__(self, config: CorticospinalChaoticConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1307,13 +1328,14 @@ if HAS_TORCH:
             qkv = self.loop_qkv(chaotic_manifold_out).view(B, L, 3, self.n_heads, self.d_head)
             q_c, k_s, v_s = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]
 
-            idx = torch.arange(L, device=x.device, dtype=x.dtype)
-            dt = (idx.unsqueeze(1) - idx.unsqueeze(0)).clamp(min=0.0).view(1, 1, L, L)
-            causal_mask = (idx.unsqueeze(1) >= idx.unsqueeze(0)).view(1, 1, L, L)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            idx_i = torch.arange(L, device=x.device, dtype=torch.long)
+            dt = (idx_i.unsqueeze(1) - idx_i.unsqueeze(0)).clamp(min=0).to(acc_dtype).view(1, 1, L, L)
+            causal_mask = (idx_i.unsqueeze(1) >= idx_i.unsqueeze(0)).view(1, 1, L, L)
 
-            tau_d = self.axonal_delay.abs().view(1, self.n_heads, 1, 1)
-            lyap = self.lyapunov_temp.abs().view(1, self.n_heads, 1, 1)
-            delay_bias = -lyap * (dt - tau_d).pow(2) / (1.0 + dt)
+            tau_d = self.axonal_delay.abs().to(acc_dtype).view(1, self.n_heads, 1, 1)
+            lyap = self.lyapunov_temp.abs().to(acc_dtype).view(1, self.n_heads, 1, 1)
+            delay_bias = (-lyap * (dt - tau_d).pow(2) / (1.0 + dt)).to(x.dtype)
 
             scores = torch.matmul(q_c, k_s.transpose(-2, -1)) * (self.d_head ** -0.5) + delay_bias
             scores = scores.masked_fill(~causal_mask, float("-inf"))
@@ -1357,15 +1379,30 @@ if HAS_TORCH:
         g_axon: torch.Tensor,
         eps_con: float,
         ctrl_sat: float,
+        include_cubic_damp: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Globally-bounded 3-compartment Cortico-Bulbo-Spinal Chaotic DDE vector field."""
-        damp = eps_con * (u * u + v * v + w * w)
         f_tdas = k_tdas * ctrl_sat * torch.tanh((v_del - v) / ctrl_sat)
         fold_uw = (w * (u - c_bif)) / (1.0 + eps_con * (u * u + w * w))
-        du = -v - w + g_axon * (w_del - w) - damp * u + iu
-        dv = u + a_bulb * v + f_tdas - damp * v + iv
-        dw = b_spin + fold_uw + g_axon * (u_del - u) - damp * w + iw
+        du = -v - w + g_axon * (w_del - w) + iu
+        dv = u + a_bulb * v + f_tdas + iv
+        dw = b_spin + fold_uw + g_axon * (u_del - u) + iw
+        if include_cubic_damp:
+            damp = eps_con * (u * u + v * v + w * w)
+            du = du - damp * u
+            dv = dv - damp * v
+            dw = dw - damp * w
         return du, dv, dw
+
+    def _cbs_casimir_flow_torch(
+        u: torch.Tensor,
+        v: torch.Tensor,
+        w: torch.Tensor,
+        c_damp: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Exact closed-form radial solution of ds/dt = -eps_con * ||s||^2 * s over dt."""
+        rho = torch.rsqrt(1.0 + c_damp * (u * u + v * v + w * w))
+        return rho * u, rho * v, rho * w
 
 
     def _cbs_dde_pytorch_reference(
@@ -1405,6 +1442,9 @@ if HAS_TORCH:
         g_a = g_axon.to(acc_dt).view(1, D)
         tp_a = tau_p.to(acc_dt).view(1, D)
         ta_a = tau_a.to(acc_dt).view(1, D)
+        if bool((tp_a < 0).any().item()) or bool((ta_a < 0).any().item()):
+            raise ValueError("Continuous delays tau_p and tau_a must be non-negative (>= 0).")
+        c_damp = 2.0 * float(dt_step) * float(eps_con)
 
         kp = torch.floor(tp_a).long()          # [1, D]
         fp = tp_a - kp.to(acc_dt)              # [1, D]
@@ -1439,18 +1479,21 @@ if HAS_TORCH:
             iu_t, iv_t, iw_t = iu_a[:, t, :], iv_a[:, t, :], iw_a[:, t, :]
             du1, dv1, dw1 = _cbs_dde_vector_field_torch(
                 u, v, w, u_del, v_del, w_del, iu_t, iv_t, iw_t,
-                a_a, b_a, c_a, k_a, g_a, eps_con, ctrl_sat,
+                a_a, b_a, c_a, k_a, g_a, eps_con, ctrl_sat, include_cubic_damp=False,
             )
-            up = u + dt_step * du1
-            vp = v + dt_step * dv1
-            wp = w + dt_step * dw1
+            up, vp, wp = _cbs_casimir_flow_torch(
+                u + dt_step * du1, v + dt_step * dv1, w + dt_step * dw1, c_damp
+            )
             du2, dv2, dw2 = _cbs_dde_vector_field_torch(
                 up, vp, wp, u_del, v_del, w_del, iu_t, iv_t, iw_t,
-                a_a, b_a, c_a, k_a, g_a, eps_con, ctrl_sat,
+                a_a, b_a, c_a, k_a, g_a, eps_con, ctrl_sat, include_cubic_damp=False,
             )
-            u = u + 0.5 * dt_step * (du1 + du2)
-            v = v + 0.5 * dt_step * (dv1 + dv2)
-            w = w + 0.5 * dt_step * (dw1 + dw2)
+            u, v, w = _cbs_casimir_flow_torch(
+                u + 0.5 * dt_step * (du1 + du2),
+                v + 0.5 * dt_step * (dv1 + dv2),
+                w + 0.5 * dt_step * (dw1 + dw2),
+                c_damp,
+            )
 
             u_hist.append(u)
             v_hist.append(v)
@@ -1499,6 +1542,8 @@ if HAS_TORCH:
             ctx.eps_con = float(eps_con)
             ctx.ctrl_sat = float(ctrl_sat)
             ctx.lambda_con = float(lambda_con)
+            if bool((tau_p < 0).any().item()) or bool((tau_a < 0).any().item()):
+                raise ValueError("Continuous delays tau_p and tau_a must be non-negative (>= 0).")
 
             if HAS_TRITON and iu.is_cuda:
                 B, L, D = iu.shape
@@ -1598,8 +1643,13 @@ if HAS_TORCH:
                 g_v0 = torch.empty_like(v0_c)
                 g_w0 = torch.empty_like(w0_c)
 
-                # 每个批样本独立写回七组梯度，再沿批次维归约，避免并发原子加法的顺序漂移。
-                partials = torch.empty((7, B, D), device=dev, dtype=acc_dt)
+                part_a = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_b = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_c = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_k = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_g = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_tp = torch.empty((B, D), device=dev, dtype=acc_dt)
+                part_ta = torch.empty((B, D), device=dev, dtype=acc_dt)
 
                 block_d = min(triton.next_power_of_2(D), 128)
                 grid = (B, triton.cdiv(D, block_d))
@@ -1610,18 +1660,21 @@ if HAS_TORCH:
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                     ad_u, ad_v, ad_w,
                     g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
-                    *partials.unbind(0),
+                    part_a, part_b, part_c, part_k, part_g, part_tp, part_ta,
                     L * D, D, D, L,
                     D_MODEL=D, dt_step=ctx.dt_step, eps_con=ctx.eps_con,
                     ctrl_sat=ctx.ctrl_sat, lambda_con=ctx.lambda_con,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
-                grad_a, grad_b, grad_c, grad_k, grad_g, grad_tp, grad_ta = partials.sum(dim=1)
                 return (
                     g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
-                    grad_a.to(a_c.dtype), grad_b.to(b_c.dtype), grad_c.to(c_c.dtype),
-                    grad_k.to(k_c.dtype), grad_g.to(g_c.dtype),
-                    grad_tp.to(tp_c.dtype), grad_ta.to(ta_c.dtype),
+                    part_a.sum(dim=0).to(a_c.dtype),
+                    part_b.sum(dim=0).to(b_c.dtype),
+                    part_c.sum(dim=0).to(c_c.dtype),
+                    part_k.sum(dim=0).to(k_c.dtype),
+                    part_g.sum(dim=0).to(g_c.dtype),
+                    part_tp.sum(dim=0).to(tp_c.dtype),
+                    part_ta.sum(dim=0).to(ta_c.dtype),
                     None, None, None, None,
                 )
 

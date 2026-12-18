@@ -755,7 +755,8 @@ class SpinalCordAnalyticalKernels:
             cache: Intermediate spinal pathway states for exact analytical backward
         """
         B, L, D = x_abeta.shape
-        assert D % 2 == 0, "d_model D must be even to form Flexor-Extensor pairs."
+        if D % 2 != 0:
+            raise ValueError("d_model D must be even to form Flexor-Extensor pairs.")
         D_half = D // 2
 
         kap_b = kappa_pad[None, None, :]     # [1, 1, D]
@@ -1037,9 +1038,10 @@ if HAS_TORCH:
             denom_rc = 1.0 + lam_b * r_sq
             m_renshaw = r_reflex / denom_rc
 
-            t_seg = torch.arange(L, device=x_abeta.device, dtype=x_abeta.dtype).view(1, L, 1)
-            phase = t_seg * omega_cpg.view(1, 1, D_half)
-            cpg_wave = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1)
+            acc_dtype = torch.float64 if x_abeta.dtype == torch.float64 else torch.float32
+            t_seg = torch.arange(L, device=x_abeta.device, dtype=acc_dtype).view(1, L, 1)
+            phase = t_seg * omega_cpg.to(acc_dtype).view(1, 1, D_half)
+            cpg_wave = torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1).to(x_abeta.dtype)
 
             out = m_renshaw + alp_b * cpg_wave
 
@@ -1105,13 +1107,14 @@ if HAS_TORCH:
             alp_b = alpha_cpg.view(1, 1, D)
 
             d_alpha_cpg = (grad_out * cpg_wave).sum(dim=(0, 1))
-            grad_cpg = grad_out * alp_b
-            t_seg = torch.arange(L, device=x_abeta.device, dtype=x_abeta.dtype).view(1, L, 1)
+            acc_dtype = torch.float64 if x_abeta.dtype == torch.float64 else torch.float32
+            grad_cpg = (grad_out * alp_b).to(acc_dtype)
+            t_seg = torch.arange(L, device=x_abeta.device, dtype=acc_dtype).view(1, L, 1)
             d_phase = (
                 grad_cpg[:, :, :D_half] * torch.cos(phase)
                 - grad_cpg[:, :, D_half:] * torch.sin(phase)
             )
-            d_omega_cpg = (d_phase * t_seg).sum(dim=(0, 1))
+            d_omega_cpg = (d_phase * t_seg).sum(dim=(0, 1)).to(x_abeta.dtype)
 
             d_lambda_rc = (grad_out * (-r_reflex * r_sq / denom_rc.pow(2))).sum(dim=(0, 1))
             d_r = grad_out * (1.0 - lam_b * r_sq) / denom_rc.pow(2)
@@ -1152,7 +1155,8 @@ if HAS_TORCH:
 
         def __init__(self, config: SpinalCordPathwayConfig):
             super().__init__()
-            assert config.d_model % 2 == 0 and config.d_model % config.n_heads == 0
+            if config.d_model % 2 != 0 or config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.d_half = config.d_model // 2
@@ -1209,13 +1213,14 @@ if HAS_TORCH:
             qkv = self.tract_qkv(ventral_reflex).view(B, L, 3, self.n_heads, self.d_head)
             q, k, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]
 
-            idx = torch.arange(L, device=x.device, dtype=x.dtype)
-            dt = (idx.unsqueeze(1) - idx.unsqueeze(0)).clamp(min=0.0).view(1, 1, L, L)
-            causal_mask = (idx.unsqueeze(1) >= idx.unsqueeze(0)).view(1, 1, L, L)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            idx_i = torch.arange(L, device=x.device, dtype=torch.long)
+            dt = (idx_i.unsqueeze(1) - idx_i.unsqueeze(0)).clamp(min=0).to(acc_dtype).view(1, 1, L, L)
+            causal_mask = (idx_i.unsqueeze(1) >= idx_i.unsqueeze(0)).view(1, 1, L, L)
 
-            dec = self.conduction_decay.abs().view(1, self.n_heads, 1, 1)
-            vel = self.phase_velocity.view(1, self.n_heads, 1, 1)
-            tract_bias = torch.exp(-dec * dt) * torch.cos(vel * dt)
+            dec = self.conduction_decay.abs().to(acc_dtype).view(1, self.n_heads, 1, 1)
+            vel = self.phase_velocity.to(acc_dtype).view(1, self.n_heads, 1, 1)
+            tract_bias = (torch.exp(-dec * dt) * torch.cos(vel * dt)).to(x.dtype)
 
             scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_head ** -0.5) + tract_bias
             scores = scores.masked_fill(~causal_mask, float("-inf"))

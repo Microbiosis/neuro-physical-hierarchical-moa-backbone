@@ -60,6 +60,25 @@ try:
 except ImportError:
     HAS_NUMBA = False
 
+def _kernel_fallback_allowed() -> bool:
+    """Kernel failures are fatal unless fallback is explicitly enabled."""
+    return os.environ.get("MOA_ALLOW_KERNEL_FALLBACK", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+def _warn_kernel_fallback(kernel_name: str, exc: Exception, fallback: str) -> str:
+    reason = f"{kernel_name}: {type(exc).__name__}: {exc}"
+    warnings.warn(
+        f"{reason}; falling back to {fallback}",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return reason
+
+def _set_kernel_diagnostics(tensor, backend: str, fallback_reason: str = "") -> None:
+    """Attach local dispatch metadata without changing autograd return signatures."""
+    tensor._moa_backend = backend
+    tensor._moa_fallback_reason = fallback_reason
 
 # ==============================================================================
 # 1. Operator Configuration
@@ -1114,33 +1133,49 @@ if HAS_TORCH:
                     )
                     ctx.save_for_backward(yb_c, ub_c, zp_c, eta_c, lam_c, alp_c)
                     ctx.used_triton = True
+                    ctx.fallback_reason = ""
+                    _set_kernel_diagnostics(out, "triton")
                     return out
                 except Exception as _triton_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "fused_local_self_mod_weight_fwd_kernel failed; "
-                        f"falling back to the NumPy/Torch Path-A reference: "
-                        f"{type(_triton_exc).__name__}: {_triton_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    ctx.fallback_reason = _warn_kernel_fallback(
+                        "fused_local_self_mod_weight_fwd_kernel",
+                        _triton_exc,
+                        "the NumPy/Torch Path-A reference",
                     )
 
             ctx.used_triton = False
-            eta_b = eta.unsqueeze(0).unsqueeze(0)
-            lam_b = lambda_oja.view(1, 1, -1, 1)
-            alp_b = alpha_mod.unsqueeze(0).unsqueeze(0)
+            acc_dtype = torch.float64 if y_base.dtype == torch.float64 else torch.float32
+            ctx.in_dtypes = (
+                y_base.dtype, u_basis.dtype, z_proj.dtype,
+                eta.dtype, lambda_oja.dtype, alpha_mod.dtype,
+            )
+            yb_a = y_base.to(acc_dtype)
+            ub_a = u_basis.to(acc_dtype)
+            zp_a = z_proj.to(acc_dtype)
+            eta_a = eta.to(acc_dtype)
+            lam_a = lambda_oja.to(acc_dtype)
+            alp_a = alpha_mod.to(acc_dtype)
 
-            ez = eta_b * z_proj
+            eta_b = eta_a.unsqueeze(0).unsqueeze(0)
+            lam_b = lam_a.view(1, 1, -1, 1)
+            alp_b = alp_a.unsqueeze(0).unsqueeze(0)
+
+            ez = eta_b * zp_a
             denom = 1.0 + ez.pow(2)
             psi = ez / denom
 
-            y_plastic = torch.einsum("blgdr,blgr->blgd", u_basis, psi)
-            e_loc = z_proj.pow(2).mean(dim=-1, keepdim=True)
+            y_plastic = torch.einsum("blgdr,blgr->blgd", ub_a, psi)
+            e_loc = zp_a.pow(2).mean(dim=-1, keepdim=True)
             oja_scale = 1.0 / (1.0 + lam_b * e_loc)
-            out = oja_scale * y_base + alp_b * y_plastic
+            out = (oja_scale * yb_a + alp_b * y_plastic).to(y_base.dtype)
 
             ctx.save_for_backward(
-                y_base, u_basis, z_proj, eta, lambda_oja, alpha_mod,
+                yb_a, ub_a, zp_a, eta_a, lam_a, alp_a,
                 ez, denom, psi, y_plastic, e_loc, oja_scale
             )
+            _set_kernel_diagnostics(out, "eager", getattr(ctx, "fallback_reason", ""))
             return out
 
         @staticmethod
@@ -1192,13 +1227,25 @@ if HAS_TORCH:
                         d_alpha_mod.to(alp_c.dtype),
                     )
                 except Exception as _triton_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "fused_local_self_mod_weight_bwd_kernel failed; "
-                        f"falling back to the analytical backward: "
-                        f"{type(_triton_exc).__name__}: {_triton_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    _warn_kernel_fallback(
+                        "fused_local_self_mod_weight_bwd_kernel",
+                        _triton_exc,
+                        "the analytical backward",
                     )
-                    y_base, u_basis, z_proj, eta, lambda_oja, alpha_mod = ctx.saved_tensors
+                    y_base_r, u_basis_r, z_proj_r, eta_r, lambda_oja_r, alpha_mod_r = ctx.saved_tensors
+                    in_dtypes = (
+                        y_base_r.dtype, u_basis_r.dtype, z_proj_r.dtype,
+                        eta_r.dtype, lambda_oja_r.dtype, alpha_mod_r.dtype,
+                    )
+                    acc_dt = torch.float64 if y_base_r.dtype == torch.float64 else torch.float32
+                    y_base = y_base_r.to(acc_dt)
+                    u_basis = u_basis_r.to(acc_dt)
+                    z_proj = z_proj_r.to(acc_dt)
+                    eta = eta_r.to(acc_dt)
+                    lambda_oja = lambda_oja_r.to(acc_dt)
+                    alpha_mod = alpha_mod_r.to(acc_dt)
                     eta_b = eta.unsqueeze(0).unsqueeze(0)
                     lam_b = lambda_oja.view(1, 1, -1, 1)
                     alp_b = alpha_mod.unsqueeze(0).unsqueeze(0)
@@ -1215,20 +1262,22 @@ if HAS_TORCH:
                     y_base, u_basis, z_proj, eta, lambda_oja, alpha_mod,
                     ez, denom, psi, y_plastic, e_loc, oja_scale
                 ) = ctx.saved_tensors
+                in_dtypes = ctx.in_dtypes
                 eta_b = eta.unsqueeze(0).unsqueeze(0)
                 lam_b = lambda_oja.view(1, 1, -1, 1)
                 alp_b = alpha_mod.unsqueeze(0).unsqueeze(0)
 
+            go_a = grad_out.to(y_base.dtype)
             R = z_proj.shape[-1]
-            d_ybase = grad_out * oja_scale
-            d_alpha_mod = (grad_out * y_plastic).sum(dim=(0, 1))
+            d_ybase = go_a * oja_scale
+            d_alpha_mod = (go_a * y_plastic).sum(dim=(0, 1))
 
-            dot_dout_ybase = (grad_out * y_base).sum(dim=-1, keepdim=True)
+            dot_dout_ybase = (go_a * y_base).sum(dim=-1, keepdim=True)
             oja_sq = oja_scale.pow(2)
             d_lambda_oja = (-dot_dout_ybase * e_loc * oja_sq).sum(dim=(0, 1, 3))
             d_eloc = -dot_dout_ybase * lam_b * oja_sq
 
-            dy_plastic = grad_out * alp_b
+            dy_plastic = go_a * alp_b
             d_ubasis = torch.einsum("blgd,blgr->blgdr", dy_plastic, psi)
             d_psi = torch.einsum("blgd,blgdr->blgr", dy_plastic, u_basis)
 
@@ -1238,7 +1287,14 @@ if HAS_TORCH:
             d_eta = (d_ez * z_proj).sum(dim=(0, 1))
             d_zproj = d_ez * eta_b + d_eloc * (2.0 * z_proj / R)
 
-            return d_ybase, d_ubasis, d_zproj, d_eta, d_lambda_oja, d_alpha_mod
+            return (
+                d_ybase.to(in_dtypes[0]),
+                d_ubasis.to(in_dtypes[1]),
+                d_zproj.to(in_dtypes[2]),
+                d_eta.to(in_dtypes[3]),
+                d_lambda_oja.to(in_dtypes[4]),
+                d_alpha_mod.to(in_dtypes[5]),
+            )
 
 
     class PersistentDeltaOjaSRAMFunction(torch.autograd.Function):
@@ -1263,14 +1319,7 @@ if HAS_TORCH:
             beta_oja: float,
         ) -> Tuple[torch.Tensor, torch.Tensor]:
             B, L, G, D_g = q.shape
-            need_grad = bool(
-                q.requires_grad
-                or k.requires_grad
-                or v.requires_grad
-                or w_base.requires_grad
-                or eta_gate.requires_grad
-                or gamma_forget.requires_grad
-            )
+            need_grad = any(ctx.needs_input_grad)
             ctx.beta_oja = beta_oja
             ctx.w_init_ndim = w_base.ndim
             acc_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
@@ -1324,13 +1373,16 @@ if HAS_TORCH:
                     if need_grad:
                         ctx.save_for_backward(q_c, k_c, v_c, eta_c, gam_c, w_hist)
                     ctx.used_triton = True
+                    ctx.fallback_reason = ""
+                    _set_kernel_diagnostics(y_out, "triton")
                     return y_out, w_final
                 except Exception as _triton_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "persistent_delta_oja_sram_fused_fwd_kernel failed; "
-                        f"falling back to the explicit PyTorch Path-B loop: "
-                        f"{type(_triton_exc).__name__}: {_triton_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    ctx.fallback_reason = _warn_kernel_fallback(
+                        "persistent_delta_oja_sram_fused_fwd_kernel",
+                        _triton_exc,
+                        "the explicit PyTorch Path-B loop",
                     )
 
             if HAS_NUMBA and not q.is_cuda and q.dtype in (torch.float32, torch.float64):
@@ -1359,12 +1411,16 @@ if HAS_TORCH:
                         )
                     ctx.used_triton = False
                     ctx.used_numba = True
+                    ctx.fallback_reason = ""
+                    _set_kernel_diagnostics(y_out, "numba")
                     return y_out, w_fast
                 except Exception as _numba_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "numba CPU kernel failed; falling back to the explicit "
-                        f"PyTorch step loop: {type(_numba_exc).__name__}: {_numba_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    ctx.fallback_reason = _warn_kernel_fallback(
+                        "numba CPU forward kernel",
+                        _numba_exc,
+                        "the explicit PyTorch step loop",
                     )
 
             ctx.used_triton = False
@@ -1405,6 +1461,7 @@ if HAS_TORCH:
             if need_grad and w_hist_list is not None:
                 w_hist = torch.stack(w_hist_list, dim=1)
                 ctx.save_for_backward(q, k, v, eta_gate, gamma_forget, w_hist)
+            _set_kernel_diagnostics(y_out, "eager", getattr(ctx, "fallback_reason", ""))
             return y_out, w_fast.to(q.dtype)
 
         @staticmethod
@@ -1465,11 +1522,12 @@ if HAS_TORCH:
                         None,
                     )
                 except Exception as _triton_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "persistent_delta_oja_sram_fused_bwd_kernel failed; "
-                        f"falling back to the explicit reverse-time loop "
-                        f"(~256x slower): {type(_triton_exc).__name__}: {_triton_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    _warn_kernel_fallback(
+                        "persistent_delta_oja_sram_fused_bwd_kernel",
+                        _triton_exc,
+                        "the explicit reverse-time loop (~256x slower)",
                     )
 
             if getattr(ctx, "used_numba", False) and HAS_NUMBA and not q.is_cuda:
@@ -1507,10 +1565,12 @@ if HAS_TORCH:
                         None,
                     )
                 except Exception as _numba_exc:  # noqa: BLE001
-                    warnings.warn(
-                        "numba CPU backward kernel failed; falling back to the explicit "
-                        f"reverse-time loop: {type(_numba_exc).__name__}: {_numba_exc}",
-                        RuntimeWarning, stacklevel=2,
+                    if not _kernel_fallback_allowed():
+                        raise
+                    _warn_kernel_fallback(
+                        "numba CPU backward kernel",
+                        _numba_exc,
+                        "the explicit reverse-time loop",
                     )
 
             # Analytical explicit reverse-time backward in acc_dtype
@@ -1601,7 +1661,8 @@ if HAS_TORCH:
 
         def __init__(self, config: LocalSelfModConfig):
             super().__init__()
-            assert config.d_model % config.num_local_groups == 0
+            if config.d_model % config.num_local_groups != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.G = config.num_local_groups
@@ -1689,9 +1750,12 @@ if HAS_TORCH:
                 * (self.D_g ** -0.5)
             ).contiguous()
 
-            y_inst = FusedLocalSelfModWeightFunction.apply(
+            y_inst_raw = FusedLocalSelfModWeightFunction.apply(
                 y_base, u_basis, z_proj, self.eta, self.lambda_oja, self.alpha_mod
-            ).reshape(B, L, D)
+            )
+            inst_backend = getattr(y_inst_raw, "_moa_backend", "eager")
+            inst_fallback_reason = getattr(y_inst_raw, "_moa_fallback_reason", "")
+            y_inst = y_inst_raw.reshape(B, L, D)
 
             # Path B: Persistent SRAM Token-Fused Recurrent Delta-Oja Plasticity
             qkv = (
@@ -1723,7 +1787,21 @@ if HAS_TORCH:
                 mean_oja = float(
                     (1.0 / (1.0 + self.lambda_oja.detach().view(1, 1, -1, 1) * z_proj.detach().pow(2).mean(dim=-1, keepdim=True))).mean().item()
                 )
-            diag = {"rms_fast_weight_drift": drift, "mean_oja_homeostasis_scale": mean_oja}
+            rec_backend = getattr(y_rec_4d, "_moa_backend", "eager")
+            rec_fallback_reason = getattr(y_rec_4d, "_moa_fallback_reason", "")
+            fallback_reasons = [
+                reason for reason in (inst_fallback_reason, rec_fallback_reason) if reason
+            ]
+            diag = {
+                "backend": "eager" if fallback_reasons else rec_backend,
+                "fallback_reason": "; ".join(fallback_reasons),
+                "instantaneous_backend": inst_backend,
+                "recurrent_backend": rec_backend,
+                "instantaneous_fallback_reason": inst_fallback_reason,
+                "recurrent_fallback_reason": rec_fallback_reason,
+                "rms_fast_weight_drift": drift,
+                "mean_oja_homeostasis_scale": mean_oja,
+            }
             if return_state:
                 return out, w_fast, diag
             return out, diag
@@ -1732,7 +1810,7 @@ if HAS_TORCH:
             self,
             x_t: torch.Tensor,
             state: Optional[torch.Tensor] = None,
-        ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+        ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
             """
             Single-token incremental autoregressive decoding step.
             Accepts `x_t` of shape `[B, D]` or `[B, 1, D]`, updates the per-batch

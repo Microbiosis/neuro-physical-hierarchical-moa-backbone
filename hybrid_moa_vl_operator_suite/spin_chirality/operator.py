@@ -1335,15 +1335,15 @@ def _wilson_2d_kernel(L: int, nflux: int, m: float = 0.0, r: float = 1.0) -> np.
             A[b, b] += (m + 2 * r) * I2
             U1 = np.exp(-1j * th * y)                                   # +x 链接
             b2 = slice(2 * site(x + 1, y), 2 * site(x + 1, y) + 2)
-            A[b, b2] += S1 / 2 * U1 - r / 2 * I2
+            A[b, b2] += (S1 / 2 - r / 2 * I2) * U1
             b2 = slice(2 * site(x - 1, y), 2 * site(x - 1, y) + 2)
-            A[b, b2] += -S1 / 2 * np.conj(U1) - r / 2 * I2
+            A[b, b2] += (-S1 / 2 - r / 2 * I2) * np.conj(U1)
             U2 = np.exp(1j * 2.0 * np.pi * nflux * x / L) if y == L - 1 else 1.0   # +y 链接（Dirac 弦在缝上）
             b2 = slice(2 * site(x, y + 1), 2 * site(x, y + 1) + 2)
-            A[b, b2] += S2 / 2 * U2 - r / 2 * I2
+            A[b, b2] += (S2 / 2 - r / 2 * I2) * U2
             U2_back = np.conj(np.exp(1j * 2.0 * np.pi * nflux * x / L)) if y == 0 else 1.0
             b2 = slice(2 * site(x, y - 1), 2 * site(x, y - 1) + 2)
-            A[b, b2] += -S2 / 2 * U2_back - r / 2 * I2
+            A[b, b2] += (-S2 / 2 - r / 2 * I2) * U2_back
     return A - np.eye(2 * L * L)
 
 

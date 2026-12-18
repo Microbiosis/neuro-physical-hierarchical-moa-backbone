@@ -196,7 +196,7 @@ class NBSCOperator(_NBSC_MODULE_BASE):
         target_index = [index[t] for t in target]
         target_neurons = sorted(set(target_index))
         target_slots = {neuron: slot for slot, neuron in enumerate(target_neurons)}
-        offsets = list(accumulate((delay_steps + 1 for delay_steps in ticks), initial=0))
+        offsets = list(accumulate(ticks, initial=0))
         self.history_length = offsets[-1]
         self.refractory_steps = round(.003 / step_s)
         self.register_buffer("source", torch.tensor(source_index), persistent=False)
@@ -449,7 +449,10 @@ class NBSCOperator(_NBSC_MODULE_BASE):
         speed_impulse = (inertia + h * damping) * (drift_velocity - free_velocity)
         proposed_angle = state.angle + h * drift_velocity
         angle = proposed_angle.clamp(-1.2, 1.2)
-        arrested_velocity = torch.where(proposed_angle.abs() >= 1.2, drift_velocity, 0.)
+        hitting_stop = ((proposed_angle >= 1.2) & (drift_velocity > 0.)) | (
+            (proposed_angle <= -1.2) & (drift_velocity < 0.)
+        )
+        arrested_velocity = torch.where(hitting_stop, drift_velocity, 0.)
         stop_impulse = -inertia * arrested_velocity
         joint_velocity = drift_velocity - arrested_velocity
 

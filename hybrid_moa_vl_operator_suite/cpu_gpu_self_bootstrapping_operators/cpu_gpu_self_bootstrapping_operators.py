@@ -253,7 +253,7 @@ class SelfBootstrappingCompilerEngine:
       and `0.00e+00` numerical identity across Stage 1 and Stage 2.
     """
 
-    _BOOTSTRAPPED_CACHE: Optional[Dict[str, object]] = None
+    _BOOTSTRAPPED_CACHE: Dict[Tuple[float, ...], Dict[str, object]] = {}
 
     @staticmethod
     def detect_host_cpu_isa() -> str:
@@ -616,6 +616,7 @@ void c_cpu_gpu_bootstrap_backward(
         c_source: str,
         stage_id: int,
         build_dir: str,
+        hyperparams: Optional[Tuple[float, float, float, float, float, float, float]] = None,
     ) -> BootstrapStageArtifact:
         """
         Compiles `c_source` into a native `.so` shared library using `/usr/bin/gcc -O3 -shared -fPIC`
@@ -834,20 +835,25 @@ void c_cpu_gpu_bootstrap_backward(
           except (subprocess.SubprocessError, OSError):
             pass
 
-        ast_fwd = cls.synthesize_and_compile_python_ast_kernel()
+        hp = (
+            hyperparams
+            if hyperparams is not None
+            else (0.35, 0.30, 0.25, 0.20, 0.30, 0.15, 0.40)
+        )
+        ast_fwd = cls.synthesize_and_compile_python_ast_kernel(*hp)
         return BootstrapStageArtifact(
             stage_id=stage_id,
             host_isa_detected=host_isa_desc,
             source_sha256=src_hash,
-            binary_sha256=src_hash,
+            binary_sha256="",
             compiler_used="python_ast_bytecode_compiler",
             native_so_path=None,
             forward_callable=ast_fwd,
-            backward_callable=lambda go, x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb: (
+            backward_callable=lambda go, x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, _hp=hp: (
                 CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_backward(
                     go,
                     CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_forward(
-                        x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb
+                        x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, *_hp
                     )[1],
                 )
             ),
@@ -876,8 +882,17 @@ void c_cpu_gpu_bootstrap_backward(
           `max_abs_diff(Stage1, Stage2) == 0.00e+00`) and registers Stage 2 as the active
           self-executing native kernel.
         """
-        if cls._BOOTSTRAPPED_CACHE is not None:
-            return cls._BOOTSTRAPPED_CACHE
+        cache_key = (
+            float(gamma_flush),
+            float(gamma_barrier),
+            float(gamma_rvwmo),
+            float(eps_rvv),
+            float(gamma_warp),
+            float(eps_roof),
+            float(lambda_boot),
+        )
+        if cache_key in cls._BOOTSTRAPPED_CACHE:
+            return cls._BOOTSTRAPPED_CACHE[cache_key]
 
         build_dir = tempfile.mkdtemp(prefix="self_bootstrap_tri_isa_")
         cls._LAST_BUILD_DIR = build_dir
@@ -924,7 +939,9 @@ void c_cpu_gpu_bootstrap_backward(
             gamma_flush, gamma_barrier, gamma_rvwmo, eps_rvv, gamma_warp, eps_roof, lambda_boot,
             stage_tag="BOOTSTRAP_TRI_ISA_FIXED_POINT_IR_V2",
         )
-        stage1_art = cls.compile_c99_shared_library(c_src_stage1, stage_id=1, build_dir=build_dir)
+        stage1_art = cls.compile_c99_shared_library(
+            c_src_stage1, stage_id=1, build_dir=build_dir, hyperparams=cache_key
+        )
         y_stage1 = stage1_art.forward_callable(
             x8_cal, xa_cal, xv_cal, pg_cal, ci_cal,
             th8_cal, kp8_cal, kpa_cal, w_isa_cal, ar_cal, bs_cal, eb_cal
@@ -936,13 +953,16 @@ void c_cpu_gpu_bootstrap_backward(
 
         # Stage 1 validates itself and emits & compiles Stage 2 Self-Hosted Binary
         diff_s0_s1 = float(np.max(np.abs(y_stage0 - y_stage1)))
-        assert diff_s0_s1 < 1e-14, f"Stage 1 bootstrap drift: {diff_s0_s1}"
+        if not (diff_s0_s1 < 1e-14):
+            raise RuntimeError(f"Stage 1 bootstrap drift: {diff_s0_s1}")
 
         c_src_stage2 = cls.synthesize_c99_native_source(
             gamma_flush, gamma_barrier, gamma_rvwmo, eps_rvv, gamma_warp, eps_roof, lambda_boot,
             stage_tag="BOOTSTRAP_TRI_ISA_FIXED_POINT_IR_V2",
         )
-        stage2_art = cls.compile_c99_shared_library(c_src_stage2, stage_id=2, build_dir=build_dir)
+        stage2_art = cls.compile_c99_shared_library(
+            c_src_stage2, stage_id=2, build_dir=build_dir, hyperparams=cache_key
+        )
         y_stage2 = stage2_art.forward_callable(
             x8_cal, xa_cal, xv_cal, pg_cal, ci_cal,
             th8_cal, kp8_cal, kpa_cal, w_isa_cal, ar_cal, bs_cal, eb_cal
@@ -958,20 +978,29 @@ void c_cpu_gpu_bootstrap_backward(
             float(np.max(np.abs(g_stage0[k] - g_stage2[k]))) for k in g_stage0
         )
 
-        cls._BOOTSTRAPPED_CACHE = {
+        is_native_binary = bool(stage1_art.native_so_path and stage2_art.native_so_path)
+        is_ast_fallback = not stage1_art.native_so_path and not stage2_art.native_so_path
+        source_fixed_point_match = stage1_art.source_sha256 == stage2_art.source_sha256
+        entry = {
             "stage1": stage1_art,
             "stage2": stage2_art,
             "ast_forward": ast_fwd,
             "host_isa_detected": stage2_art.host_isa_detected,
-            "source_fixed_point_match": (stage1_art.source_sha256 == stage2_art.source_sha256),
-            "binary_fixed_point_match": (stage1_art.binary_sha256 == stage2_art.binary_sha256),
+            "is_native_binary": is_native_binary,
+            "source_fixed_point_match": source_fixed_point_match,
+            "binary_fixed_point_match": (
+                is_native_binary
+                and stage1_art.binary_sha256 == stage2_art.binary_sha256
+            ),
+            "ast_fixed_point_match": is_ast_fallback and source_fixed_point_match,
             "stage1_to_stage2_fwd_diff": diff_s1_s2_fwd,
             "stage1_to_stage2_bwd_diff": diff_s1_s2_bwd,
             "stage0_to_stage2_fwd_diff": float(np.max(np.abs(y_stage0 - y_stage2))),
             "stage0_to_stage2_bwd_diff": diff_s0_s2_bwd,
             "stage0_to_ast_fwd_diff": float(np.max(np.abs(y_stage0 - y_ast))),
         }
-        return cls._BOOTSTRAPPED_CACHE
+        cls._BOOTSTRAPPED_CACHE[cache_key] = entry
+        return entry
 
 
 # ==============================================================================
@@ -2419,7 +2448,8 @@ if HAS_TORCH:
 
         def __init__(self, config: CPUGPUSelfBootstrappingConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             D = config.d_model
             self.d_model = D
@@ -2508,7 +2538,12 @@ if HAS_TORCH:
                     "mean_riscv_vsetvli_lmul": float(l_vsetvli.mean().item()),
                     "mean_gpu_roofline_utilization": float(w_roof.mean().item()),
                     "bootstrap_fixed_point_verified": float(
-                        1.0 if self.bootstrap_report["binary_fixed_point_match"] else 0.0
+                        1.0
+                        if (
+                            self.bootstrap_report["is_native_binary"]
+                            and self.bootstrap_report["binary_fixed_point_match"]
+                        )
+                        else 0.0
                     ),
                 }
             return out, diagnostics
@@ -2830,27 +2865,51 @@ def run_cpu_gpu_self_bootstrapping_verification_suite() -> None:
     boot_info = SelfBootstrappingCompilerEngine.execute_three_stage_self_bootstrap()
     s1: BootstrapStageArtifact = boot_info["stage1"]  # type: ignore
     s2: BootstrapStageArtifact = boot_info["stage2"]  # type: ignore
+    native_binary = bool(boot_info["is_native_binary"])
+    gradcheck_backend = "Native (.so)" if native_binary else "AST Fallback"
+    gradcheck_label = "Native Bootstrapped" if native_binary else "AST-Fallback Bootstrapped"
+    quad_stage2_backend = "Native .so" if native_binary else "AST fallback"
+    quad_stage2_short = ".so" if native_binary else "AST-fallback"
 
     print(f"   Host CPU Architecture Detected      : {boot_info['host_isa_detected']}")
     print(f"   Compiler Toolchain Used             : {s2.compiler_used}")
     print(f"   Stage-1 Synthesized Source SHA256   : {s1.source_sha256[:32]}...")
     print(f"   Stage-2 Bootstrapped Source SHA256  : {s2.source_sha256[:32]}...  [Match={boot_info['source_fixed_point_match']}]")
-    print(f"   Stage-1 Native Binary (.so) SHA256  : {s1.binary_sha256[:32]}...")
-    print(f"   Stage-2 Native Binary (.so) SHA256  : {s2.binary_sha256[:32]}...  [Match={boot_info['binary_fixed_point_match']}]")
-    print(f"   |Stage-0 Seed - Stage-2 Native .so| : Fwd={boot_info['stage0_to_stage2_fwd_diff']:.2e} | Bwd={boot_info['stage0_to_stage2_bwd_diff']:.2e}  [PASS < 1e-14]")
-    print(f"   |Stage-1 .so  - Stage-2 .so (Fixed)|: Fwd={boot_info['stage1_to_stage2_fwd_diff']:.2e} | Bwd={boot_info['stage1_to_stage2_bwd_diff']:.2e}  [PASS == 0.00e+00]")
-    print(f"   |Stage-0 Seed - Compiled AST Code|  : Fwd={boot_info['stage0_to_ast_fwd_diff']:.2e}  [PASS == 0.00e+00]")
-    assert (
-        boot_info["source_fixed_point_match"]
-        and boot_info["binary_fixed_point_match"]
-        and boot_info["stage1_to_stage2_fwd_diff"] == 0.0
-        and boot_info["stage1_to_stage2_bwd_diff"] == 0.0
-        and boot_info["stage0_to_stage2_fwd_diff"] < 1e-14
-        and boot_info["stage0_to_stage2_bwd_diff"] < 1e-14
-    )
+    if native_binary:
+        print(f"   Stage-1 Native Binary (.so) SHA256  : {s1.binary_sha256[:32]}...")
+        print(f"   Stage-2 Native Binary (.so) SHA256  : {s2.binary_sha256[:32]}...  [Match={boot_info['binary_fixed_point_match']}]")
+        print(f"   |Stage-0 Seed - Stage-2 Native .so| : Fwd={boot_info['stage0_to_stage2_fwd_diff']:.2e} | Bwd={boot_info['stage0_to_stage2_bwd_diff']:.2e}  [PASS < 1e-14]")
+        print(f"   |Stage-1 .so  - Stage-2 .so (Fixed)|: Fwd={boot_info['stage1_to_stage2_fwd_diff']:.2e} | Bwd={boot_info['stage1_to_stage2_bwd_diff']:.2e}  [PASS == 0.00e+00]")
+        print(f"   |Stage-0 Seed - Compiled AST Code|  : Fwd={boot_info['stage0_to_ast_fwd_diff']:.2e}  [PASS == 0.00e+00]")
+        assert (
+            boot_info["source_fixed_point_match"]
+            and boot_info["binary_fixed_point_match"]
+            and boot_info["stage1_to_stage2_fwd_diff"] == 0.0
+            and boot_info["stage1_to_stage2_bwd_diff"] == 0.0
+            and boot_info["stage0_to_stage2_fwd_diff"] < 1e-14
+            and boot_info["stage0_to_stage2_bwd_diff"] < 1e-14
+        )
+    else:
+        ast_fixed_point_ok = (
+            boot_info["ast_fixed_point_match"]
+            and boot_info["stage0_to_ast_fwd_diff"] < 1e-14
+        )
+        print("   Native Binary (.so) Audit          : [SKIP] AST fallback active; no native binary was produced")
+        print(f"   AST Fixed-Point Match              : {boot_info['ast_fixed_point_match']}")
+        print(
+            f"   |Stage-0 Seed - Compiled AST Code|  : Fwd={boot_info['stage0_to_ast_fwd_diff']:.2e}  "
+            f"[{'PASS < 1e-14' if ast_fixed_point_ok else 'FAIL >= 1e-14'}]"
+        )
+        assert (
+            ast_fixed_point_ok
+            and boot_info["stage1_to_stage2_fwd_diff"] == 0.0
+            and boot_info["stage1_to_stage2_bwd_diff"] == 0.0
+            and boot_info["stage0_to_stage2_fwd_diff"] < 1e-14
+            and boot_info["stage0_to_stage2_bwd_diff"] < 1e-14
+        )
 
     # 2. 12-Parameter-Group (14-Variable) Self-Compiled Native C99 Backward vs. Finite-Difference Gradcheck
-    print("\n[2] 12-Variable Tri-ISA CPU + SIMT GPU Self-Compiled Native (.so) vs. Finite-Difference Gradcheck")
+    print(f"\n[2] 12-Variable Tri-ISA CPU + SIMT GPU Self-Compiled {gradcheck_backend} vs. Finite-Difference Gradcheck")
     print("-" * 100)
     B, L, D = 2, 4, 5
     x_x86 = rng.standard_normal((B, L, D)).astype(np.float64) * 0.65
@@ -2907,7 +2966,7 @@ def run_cpu_gpu_self_bootstrapping_verification_suite() -> None:
             arr[idx] = orig
             g_num[idx] = (lp - lm) / (2.0 * eps)
         rel_err = np.linalg.norm(g_nat - g_num) / (np.linalg.norm(g_nat) + np.linalg.norm(g_num) + 1e-15)
-        print(f"   Native Bootstrapped Gradcheck dL/d({name:18s}) | Relative L2 Error: {rel_err:.3e}  [PASS < 1e-8]")
+        print(f"   {gradcheck_label} Gradcheck dL/d({name:18s}) | Relative L2 Error: {rel_err:.3e}  [PASS < 1e-8]")
         assert rel_err < 1e-8
 
     # 3. 5-Variable Gradcheck for Tri-ISA I-Cache & GPU Warp-Scheduler Co-Attention
@@ -2949,7 +3008,7 @@ def run_cpu_gpu_self_bootstrapping_verification_suite() -> None:
         assert rel_err < 1e-8
 
     # 4. Quad-Backend Equivalence & Architectural Diagnostics (3 CPU ISAs vs. SIMT GPU)
-    print("\n[4] Quad-Backend Equivalence (NP / AST / Native .so / Triton Tile) & Tri-ISA CPU vs. GPU Audit")
+    print(f"\n[4] Quad-Backend Equivalence (NP / AST / {quad_stage2_backend} / Triton Tile) & Tri-ISA CPU vs. GPU Audit")
     print("-" * 100)
     B_b, L_b, D_b = 4, 32, 64
     x8_b = rng.standard_normal((B_b, L_b, D_b)) * 0.8
@@ -2998,7 +3057,7 @@ def run_cpu_gpu_self_bootstrapping_verification_suite() -> None:
     arch_mat = np.stack([u8_flat, ua_flat, uv_flat, ug_flat], axis=0)
     arch_rank = int(np.linalg.matrix_rank(arch_mat))
 
-    print(f"   Quad-Backend Max Abs Diff (NP/AST/.so/Triton): {max_quad_diff:.2e}  [PASS < 1e-14]")
+    print(f"   Quad-Backend Max Abs Diff (NP/AST/{quad_stage2_short}/Triton): {max_quad_diff:.2e}  [PASS < 1e-14]")
     print(f"   4-Sub-Architecture Subspace Rank (3 CPU+1 GPU): {arch_rank}/4 (Full Rank)  [PASS]")
     print(f"   CPU ISA 1 [x86-64 CISC/TSO/ROB] Gate & Roll  : G_x86={float(np.mean(cache_b['g_x86'])):.4f} | R_tso={float(np.mean(cache_b['r_tso'])):.4f}")
     print(f"   CPU ISA 2 [ARM64 RISC/LDAR-STLR/SVE] Pred/Bar: P_sve={float(np.mean(cache_b['p_sve'])):.4f} | B_ldar={float(np.mean(cache_b['b_ldar'])):.4f}")

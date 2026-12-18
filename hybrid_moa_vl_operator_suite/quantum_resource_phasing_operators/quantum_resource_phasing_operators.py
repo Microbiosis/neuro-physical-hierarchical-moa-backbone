@@ -29,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Literal, Optional, Tuple
 import math
+import sys
 import numpy as np
 
 try:
@@ -129,6 +130,13 @@ if HAS_TRITON:
     @triton.jit
     def _qrp_sin(x, IS_FP64: tl.constexpr):
         return tld.sin(x) if IS_FP64 else tl.sin(x)
+
+    @triton.jit
+    def _qrp_sinc(x, IS_FP64: tl.constexpr):
+        # sin(x)/x with the exact removable-singularity value sinc(0)=1.
+        safe_x = tl.where(x == 0.0, 1.0, x)
+        value = _qrp_sin(safe_x, IS_FP64) / safe_x
+        return tl.where(x == 0.0, 1.0, value)
 
     @triton.jit
     def _qrp_sqrt(x, IS_FP64: tl.constexpr):
@@ -357,21 +365,13 @@ if HAS_TRITON:
             gp_r = tl.load(GpRaw_ptr + offs, mask=mask, other=0.0).to(ACC) + gp_bias
             zeq_r = tl.load(ZeqRaw_ptr + offs, mask=mask, other=0.0).to(ACC)
 
-            # Singularity-free Rodrigues coefficients alpha(s), beta(s) for s = ||v||^2
+            # Exact Rodrigues coefficients in singularity-free sinc form:
+            # alpha = sin(theta)/theta, beta = (1-cos(theta))/theta^2
+            #         = 0.5 * sinc(theta/2)^2, theta = sqrt(||v||^2).
             s = vx * vx + vy * vy + vz * vz
-            small = s < 1.0e-4
-            s_safe = tl.where(small, 1.0, s)
-            th = _qrp_sqrt(s_safe, IS_FP64)
-            alpha = tl.where(
-                small,
-                1.0 - s * (1.0 / 6.0) + s * s * (1.0 / 120.0) - s * s * s * (1.0 / 5040.0),
-                _qrp_sin(th, IS_FP64) / th,
-            )
-            beta = tl.where(
-                small,
-                0.5 - s * (1.0 / 24.0) + s * s * (1.0 / 720.0) - s * s * s * (1.0 / 40320.0),
-                (1.0 - _qrp_cos(th, IS_FP64)) / s_safe,
-            )
+            th = _qrp_sqrt(s, IS_FP64)
+            alpha = _qrp_sinc(th, IS_FP64)
+            beta = 0.5 * _qrp_sinc(0.5 * th, IS_FP64) * _qrp_sinc(0.5 * th, IS_FP64)
 
             # 1) First half-unitary U(dt/2): r1 = R(v) r
             ax1 = vy * rz - vz * ry
@@ -424,8 +424,9 @@ if HAS_TRITON:
         IS_FP64: tl.constexpr,
     ):
         """
-        Zero-atomic exact discrete adjoint for Strang-split CPTP Lindblad-Bloch scan.
-        Recomputes intermediate r1, r2 in SRAM registers from saved (Rx, Ry, Rz) with zero extra HBM buffers.
+        Zero-atomic discrete adjoint for Strang-split CPTP Lindblad-Bloch scan.
+        Recomputes intermediate r1, r2 in SRAM registers from saved (Rx, Ry, Rz)
+        with zero extra HBM buffers; derivative limits use stable series near zero.
         """
         b = tl.program_id(0)
         m_blk = tl.program_id(1)
@@ -478,22 +479,16 @@ if HAS_TRITON:
             gp_r = tl.load(GpRaw_ptr + offs, mask=mask, other=0.0).to(ACC) + gp_bias
             zeq_r = tl.load(ZeqRaw_ptr + offs, mask=mask, other=0.0).to(ACC)
 
-            # Exact singularity-free alpha(s), beta(s), alpha'(s), beta'(s)
+            # Recompute the same exact sinc-form coefficients as the forward scan.
+            # Derivatives use their removable-singularity series near zero to avoid
+            # catastrophic cancellation in (cos(theta)-alpha)/(2*s).
             s = vx * vx + vy * vy + vz * vz
             small = s < 1.0e-4
-            s_safe = tl.where(small, 1.0, s)
-            th = _qrp_sqrt(s_safe, IS_FP64)
+            s_safe = tl.where(s == 0.0, 1.0, s)
+            th = _qrp_sqrt(s, IS_FP64)
             c_th = _qrp_cos(th, IS_FP64)
-            alpha = tl.where(
-                small,
-                1.0 - s * (1.0 / 6.0) + s * s * (1.0 / 120.0) - s * s * s * (1.0 / 5040.0),
-                _qrp_sin(th, IS_FP64) / th,
-            )
-            beta = tl.where(
-                small,
-                0.5 - s * (1.0 / 24.0) + s * s * (1.0 / 720.0) - s * s * s * (1.0 / 40320.0),
-                (1.0 - c_th) / s_safe,
-            )
+            alpha = _qrp_sinc(th, IS_FP64)
+            beta = 0.5 * _qrp_sinc(0.5 * th, IS_FP64) * _qrp_sinc(0.5 * th, IS_FP64)
             dalpha = tl.where(
                 small,
                 -(1.0 / 6.0) + s * (1.0 / 60.0) - s * s * (1.0 / 1680.0) + s * s * s * (1.0 / 90720.0),
@@ -1140,16 +1135,20 @@ if HAS_TORCH:
             )
             q, k, v = [part.transpose(1, 2) for part in qkv.unbind(dim=2)]
 
-            indices = torch.arange(seq_len, device=x.device)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            indices = torch.arange(seq_len, device=x.device, dtype=torch.long)
             dt = indices[:, None] - indices[None, :]
             effective_dt = dt.clamp(min=0) if self.config.mixing_mode == "causal" else dt.abs()
-            effective_dt = effective_dt.to(x.dtype)
-            pair_lambda = F.softplus(self.pair_lambda).view(1, self.n_heads, 1, 1)
-            pair_gamma = F.softplus(self.pair_gamma).view(1, self.n_heads, 1, 1)
-            pair_bias = pair_gamma / torch.sqrt(
-                self.config.pair_distance_delta
-                + pair_lambda * effective_dt.view(1, 1, seq_len, seq_len) ** 2
-            )
+            effective_dt = effective_dt.to(acc_dtype)
+            pair_lambda = F.softplus(self.pair_lambda.to(acc_dtype)).view(1, self.n_heads, 1, 1)
+            pair_gamma = F.softplus(self.pair_gamma.to(acc_dtype)).view(1, self.n_heads, 1, 1)
+            pair_bias = (
+                pair_gamma
+                / torch.sqrt(
+                    self.config.pair_distance_delta
+                    + pair_lambda * effective_dt.view(1, 1, seq_len, seq_len) ** 2
+                )
+            ).to(x.dtype)
 
             token_reliability = reliability.mean(dim=-1)
 
@@ -1475,7 +1474,10 @@ if HAS_TORCH:
             rx, ry, rz = self.evolve_bloch(
                 wx, wy, wz, g1_raw, gp_raw, zeq_raw, use_triton=use_triton
             )
-            coherence_l1 = torch.sqrt(rx * rx + ry * ry + 1.0e-12)
+            acc_dtype = torch.float64 if rx.dtype == torch.float64 else torch.float32
+            coherence_l1 = torch.sqrt(
+                rx.to(acc_dtype).pow(2) + ry.to(acc_dtype).pow(2) + 1.0e-12
+            ).to(rx.dtype)
             obs = torch.cat([rx, ry, rz, coherence_l1], dim=-1)
             out = self.out_norm(x + self.out_proj(obs))
 
@@ -1551,8 +1553,13 @@ def simulate_triton_quantum_resource_kernel(
     return out_real, out_imag, metrics
 
 
-def run_quantum_resource_phasing_verification_suite() -> None:
-    """Run finite-difference, extreme-underflow stress, tile-parity, and pairwise attention checks."""
+def run_quantum_resource_phasing_verification_suite(strict: bool = True) -> None:
+    """Run all checks; strict mode requires PyTorch, while lenient mode allows a NumPy-only subset."""
+    if strict and not HAS_TORCH:
+        raise ImportError(
+            "PyTorch is required for the full quantum resource phasing verification suite; "
+            "use strict=False or --allow-skip for NumPy-only checks."
+        )
     rng = np.random.default_rng(20261105)
     print("=" * 84)
     print("1. NumPy analytical backward vs. central finite differences (including grad_reliability)")
@@ -1835,7 +1842,9 @@ def run_quantum_resource_phasing_verification_suite() -> None:
         assert bench["full_lindblad"]["test_mse"] < 0.20 * bench["legacy"]["test_mse"]
         assert bench["full_lindblad"]["test_mse"] < 0.25 * bench["incoherent_io"]["test_mse"]
     else:
-        print("   PyTorch unavailable: skipped torch checks; NumPy path remains usable.")
+        print("   PyTorch unavailable: skipped Torch checks; NumPy path remains usable.")
+        print("\nPartial verification passed: NumPy checks completed; Torch checks skipped.")
+        return
 
     print("\nAll quantum resource phasing operator checks passed.")
 
@@ -2287,6 +2296,39 @@ if not HAS_TORCH:
 
 
 
+_USAGE = (
+    "usage: python -m hybrid_moa_vl_operator_suite.quantum_resource_phasing_operators."
+    "quantum_resource_phasing_operators [--allow-skip]"
+)
+
+
+def main(argv=None) -> int:
+    """Run strict verification by default, or explicitly allow skipped Torch checks."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    allow_skip = False
+    for arg in args:
+        if arg == "--allow-skip":
+            allow_skip = True
+        elif arg in ("-h", "--help"):
+            print(_USAGE)
+            print("--allow-skip  Run the NumPy subset and report skipped Torch checks.")
+            return 0
+        else:
+            print(_USAGE, file=sys.stderr)
+            print(
+                f"quantum_resource_phasing_operators: error: unrecognized arguments: {arg}",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        run_quantum_resource_phasing_verification_suite(strict=not allow_skip)
+    except ImportError as exc:
+        print(f"quantum_resource_phasing_operators: error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 __all__ = [
     _k
     for _k, _v in list(globals().items())
@@ -2299,4 +2341,4 @@ __all__ = [
 
 
 if __name__ == "__main__":
-    run_quantum_resource_phasing_verification_suite()
+    raise SystemExit(main())

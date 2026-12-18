@@ -2566,7 +2566,8 @@ class StormerVerletSymplecticMegakernelOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_om, d_gam, d_dt, d_lam, d_kap = stormer_verlet_symplectic_backward_numpy(dy, self._last_cache)
         return dx, {
             "omega_raw": d_om,
@@ -2645,7 +2646,8 @@ class CrankNicolsonIMEX2DMegakernelOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_du, d_dv, d_dt, d_mu, d_eps, d_b, d_kap = crank_nicolson_imex_2d_backward_numpy(dy, self._last_cache)
         return dx, {
             "du_raw": d_du,
@@ -2706,7 +2708,8 @@ class RungeKuttaMidpointZPEWaveOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_om, d_mg, d_al, d_hrk = rk2_midpoint_zpe_wave_backward_numpy(dy, self._last_cache)
         return dx, {
             "omega_raw": d_om,
@@ -2769,7 +2772,8 @@ class DBIRelativisticVerletGaugeOp:
         return y
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        assert self._last_cache is not None
+        if self._last_cache is None:
+            raise RuntimeError
         dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, self._last_cache)
         return dx, {
             "tau_raw": d_tau,

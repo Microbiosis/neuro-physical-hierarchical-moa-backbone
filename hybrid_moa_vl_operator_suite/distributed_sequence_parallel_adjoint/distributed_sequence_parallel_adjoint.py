@@ -1752,6 +1752,7 @@ class DistributedSequenceParallelEngine:
         self.oja_beta_raw = rng.normal(0.60, 0.25, size=(num_groups,)).astype(np.float64)
 
         self._last_forward_caches: List[Dict[str, Any]] = []
+        self._last_forward_input_shape: Optional[Tuple[int, int, int]] = None
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -1801,8 +1802,12 @@ class DistributedSequenceParallelEngine:
             mod = self.to_torch(device=x.device, dtype=x.dtype)
             return mod(x, return_boundaries=True)
         x64 = np.asarray(x, dtype=np.float64)
+        self._last_forward_caches = []
+        self._last_forward_input_shape = None
         B, L, D = x64.shape
-        assert L % self.num_ranks == 0, f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
+        if L % self.num_ranks != 0:
+            raise ValueError(f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}")
+        self._last_forward_input_shape = x64.shape
         L_chunk = L // self.num_ranks
 
         u_global = x64[:, :, : self.dh]
@@ -1810,7 +1815,6 @@ class DistributedSequenceParallelEngine:
 
         y_chunks = []
         boundary_history = []
-        self._last_forward_caches = []
 
         # Initial boundary state on Rank 0
         curr_bound = LocalPhysicalBoundaryState(
@@ -1854,8 +1858,30 @@ class DistributedSequenceParallelEngine:
         Sweeps Rank N_ranks - 1 down to Rank 0, accumulating all physical gradients.
         """
         dy64 = np.asarray(dy, dtype=np.float64)
+        if dy64.ndim != 3:
+            raise ValueError(f"dy must have shape (B, L, D), got {dy64.shape}")
         B, L, D = dy64.shape
+        if L % self.num_ranks != 0:
+            raise ValueError(f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}")
+        if self._last_forward_input_shape is None or len(self._last_forward_caches) != self.num_ranks:
+            raise ValueError("backward() requires a successful NumPy forward() with complete caches")
+        if dy64.shape != self._last_forward_input_shape:
+            raise ValueError(
+                f"dy shape {dy64.shape} does not match forward input shape {self._last_forward_input_shape}"
+            )
+
         L_chunk = L // self.num_ranks
+        expected_chunk_shape = (B, L_chunk, self.dh)
+        for r, cache in enumerate(self._last_forward_caches):
+            u_chunk = cache.get("u_chunk")
+            v_chunk = cache.get("v_chunk")
+            if (
+                u_chunk is None
+                or v_chunk is None
+                or u_chunk.shape != expected_chunk_shape
+                or v_chunk.shape != expected_chunk_shape
+            ):
+                raise ValueError(f"forward cache for rank {r} is inconsistent with dy shape {dy64.shape}")
 
         # Initialize incoming adjoint co-states at terminal Rank (N_ranks - 1)
         curr_adj = LocalAdjointCoState(

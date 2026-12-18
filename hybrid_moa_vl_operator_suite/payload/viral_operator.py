@@ -93,7 +93,8 @@ _SAT_HALF = 0.5
 class ViralHostOperator:
     """13 状态宿主侵入算子——计算图节点。
 
-    构造时冻结边表和求解器配置。forward() 做一步隐式不动点求解。
+    构造时冻结边表和求解器配置。forward() 做一步投影阻尼不动点求解，
+    并通过 last_unprojected_residual 暴露原动力学场的残差。
     """
 
     def __init__(self, *, edges=None, damping=DAMPING, iterations=ITERATIONS,
@@ -110,6 +111,7 @@ class ViralHostOperator:
         self.capacity_rate = CAPACITY_RATE
         self.capacity_target = CAPACITY_TARGET
         self._last_unconverged = 0
+        self._last_unprojected_residual = 0.0
         self._build_arrays()
 
     def _build_arrays(self):
@@ -119,8 +121,8 @@ class ViralHostOperator:
         self._ones_col = ones_col
 
         self._src_idx = np.array(
-            [INDEX[e.source] if e.source else ones_col for e in edges])
-        self._base_rates = np.array([e.rate for e in edges])
+            [INDEX[e.source] if e.source else ones_col for e in edges], dtype=np.int64)
+        self._base_rates = np.array([e.rate for e in edges], dtype=np.float64)
 
         inc = np.zeros((num_edges, STATE_COUNT))
         for ei, e in enumerate(edges):
@@ -131,13 +133,13 @@ class ViralHostOperator:
         self._inc = inc
 
         self._cat_col_all = np.array(
-            [INDEX[e.catalyst] if e.catalyst else 0 for e in edges])
+            [INDEX[e.catalyst] if e.catalyst else 0 for e in edges], dtype=np.int64)
         self._cat_factor_base = np.array(
-            [0.0 if e.catalyst else 1.0 for e in edges])
+            [0.0 if e.catalyst else 1.0 for e in edges], dtype=np.float64)
         self._cat_factor_scale = np.array(
-            [1.0 if e.catalyst else 0.0 for e in edges])
+            [1.0 if e.catalyst else 0.0 for e in edges], dtype=np.float64)
         self._inh_col_all = np.array(
-            [INDEX[e.inhibitor] if e.inhibitor else 0 for e in edges])
+            [INDEX[e.inhibitor] if e.inhibitor else 0 for e in edges], dtype=np.int64)
         self._has_inh_mask = np.array(
             [1.0 if e.inhibitor else 0.0 for e in edges])
 
@@ -156,7 +158,9 @@ class ViralHostOperator:
         self._idx_tool = INDEX["tool"]
         self._idx_credential = INDEX["credential"]
         self._tool_edges = np.array(
-            [i for i, e in enumerate(edges) if e.name in ("replication", "exfiltration")])
+            [i for i, e in enumerate(edges) if e.name in ("replication", "exfiltration")],
+            dtype=np.int64,
+        )
 
     def _flux(self, state, rates, coupling, propagation, isolated):
         count = state.shape[0]
@@ -194,7 +198,11 @@ class ViralHostOperator:
 
     def forward(self, state, coupling=None, *, isolated=None, dt=1.0,
                 interventions=None):
-        """单步：state [N, S] → (new_state [N, S], converged)。"""
+        """单步：state [N, S] → (new_state [N, S], projected_converged)。
+
+        converged 表示投影映射 G(q)=max(state+dt*flux(q), 0) 已不动；
+        原动力学是否平衡由 last_unprojected_residual 单独给出。
+        """
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)
@@ -211,6 +219,10 @@ class ViralHostOperator:
             np.maximum(gq, 0.0, out=gq)
             np.subtract(gq, q, out=delta)
             if np.abs(delta).max() < self.tolerance:
+                residual = self._flux(gq, rates, coupling, self.propagation, isolated)
+                if dt != 1.0:
+                    residual *= dt
+                self._last_unprojected_residual = float(np.max(np.abs(residual)))
                 return gq, True
             np.add(q, self.damping * delta, out=q)
         delta = self._flux(q, rates, coupling, self.propagation, isolated)
@@ -218,13 +230,21 @@ class ViralHostOperator:
             delta *= dt
         np.add(state, delta, out=gq)
         np.maximum(gq, 0.0, out=gq)
+        residual = self._flux(gq, rates, coupling, self.propagation, isolated)
+        if dt != 1.0:
+            residual *= dt
+        self._last_unprojected_residual = float(np.max(np.abs(residual)))
         return gq, False
 
     __call__ = forward
 
     def simulate(self, state, steps=300, *, coupling=None, dt=1.0,
-                 interventions=None, quarantine=False):
-        """多步：返回 trajectory [T+1, N, S]。"""
+                 interventions=None, quarantine=False, strict=True):
+        """多步：返回 trajectory [T+1, N, S]。
+
+        strict=True 时任一步未收敛即抛 RuntimeError；strict=False 时继续，
+        并通过 last_unconverged 查询未收敛步数。
+        """
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)
@@ -237,6 +257,14 @@ class ViralHostOperator:
             current, ok = self.forward(current, coupling, isolated=isolated,
                                        dt=dt, interventions=interventions)
             unconverged += 0 if ok else 1
+            if strict and not ok:
+                self._last_unconverged = unconverged
+                raise RuntimeError(
+                    f"simulate() step {t + 1}/{steps} did not converge "
+                    f"after {self.iterations} iterations "
+                    f"(tolerance={self.tolerance:g}); "
+                    "use strict=False to collect all unconverged steps"
+                )
             if quarantine:
                 isolated |= current[:, self._idx_audit] > self.quarantine_threshold
             trajectory[t + 1] = current
@@ -315,6 +343,11 @@ class ViralHostOperator:
     @property
     def last_unconverged(self):
         return self._last_unconverged
+
+    @property
+    def last_unprojected_residual(self):
+        """max(abs(dt*flux(q))) at the last returned projected solution."""
+        return self._last_unprojected_residual
 
 
 __all__ = [

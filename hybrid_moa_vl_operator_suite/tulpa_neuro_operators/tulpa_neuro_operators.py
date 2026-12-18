@@ -998,7 +998,8 @@ if HAS_TORCH:
 
         def __init__(self, config: TulpaNeuroConfig):
             super().__init__()
-            assert config.d_model % config.n_heads == 0
+            if config.d_model % config.n_heads != 0:
+                raise ValueError
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1161,14 +1162,16 @@ if HAS_TORCH:
 
             B, L, M = obs.shape
             is_fp64 = obs.dtype == torch.float64
+            acc_dtype = torch.float64 if is_fp64 else torch.float32
             tl_acc = tl.float64 if is_fp64 else tl.float32
             block_m = min(max(16, triton.next_power_of_2(M)), 128)
             grid = (B, triton.cdiv(M, block_m))
 
-            mh = torch.empty_like(obs)
-            m1 = torch.empty_like(obs)
-            m2 = torch.empty_like(obs)
-            m3 = torch.empty_like(obs)
+            # Store full-precision trajectories to prevent bf16/fp16 cancellation in (m_c - m_p) backward
+            mh = torch.empty((B, L, M), device=obs.device, dtype=acc_dtype)
+            m1 = torch.empty((B, L, M), device=obs.device, dtype=acc_dtype)
+            m2 = torch.empty((B, L, M), device=obs.device, dtype=acc_dtype)
+            m3 = torch.empty((B, L, M), device=obs.device, dtype=acc_dtype)
 
             _active_inference_star_cn_fwd_kernel[grid](
                 obs, pi_obs_raw, u1, u2, u3,
@@ -1187,7 +1190,9 @@ if HAS_TORCH:
             ctx.block_m = block_m
             ctx.is_fp64 = is_fp64
             ctx.save_for_backward(mh, m1, m2, m3, obs, pi_obs_raw, u1, u2, u3, *params)
-            return mh, m1, m2, m3
+            if obs.dtype == acc_dtype:
+                return mh, m1, m2, m3
+            return mh.to(obs.dtype), m1.to(obs.dtype), m2.to(obs.dtype), m3.to(obs.dtype)
 
         @staticmethod
         def backward(ctx, gmh, gm1, gm2, gm3):

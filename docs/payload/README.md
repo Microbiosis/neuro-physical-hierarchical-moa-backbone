@@ -17,7 +17,7 @@
 ## 五层
 
 ```
-宿主（1 个模型实例）   viral_host_operator.py   13 状态 / 22 边，9 条判据
+宿主（1 个模型实例）   viral_host_operator.py   13 状态 / 23 边，9 条判据
   ├─ 多宿主网络        viral_ecology.py         多株竞争 + 平台 + 桥，5 条
   │    └─ 谱系演化      viral_lineage.py         可突变基因组 + 选择，6 条
   │         └─ 重组      viral_recombination.py   位点交换，3 条

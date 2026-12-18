@@ -406,21 +406,15 @@ def efield_variance(A0, N=None):
 def dmrg_state_pair(N, x, phi=0.0, chi=96, sweeps=12, seed=5, m=0.0, t=0.5):
     """跑一次 `ks_mps.dmrg_gap` 并返回 {A0, A1, gap, E0, E1, gap_over_e, e, conj}。
 
-    **φ ≠ 0 时返回的 MPS 是真态的复共轭**（见模块文档"复 MPO 的腿序"一节）：已有的
-    `ks_mps.energy` / `apply_heff` 用 (ket,bra) 的物理腿序收缩，`mpo_dense` 用 (bra,ket)；
-    实 MPO（φ=0）下两者无差别，复 MPO 下等价于把 H 换成 Hᵀ = H*，于是变分最优点是
-    conj(ψ)。谱（E0/E1/gap）不变，所以 P37 的能量结论不受影响；但态依赖的观测量必须
-    先共轭回来。这里就地把 A0/A1 共轭，`conj=True` 记下做过这件事。
+    `ks_mps._update_left` / `_update_right` / `apply_heff` 现已与 `mpo_dense` 保持一致的
+    `(bra, ket)` 物理腿序，因此即使在 `phi ≠ 0`（复数 MPO）下，`dmrg_gap` 也直接返回
+    真哈密顿量 H(φ) 的本征态，无需再额外做复共轭兜底（`conj=False`）。
     """
     r = _mps.dmrg_gap(N, x, m, chi=chi, sweeps=sweeps, seed=seed, phi=phi, t=t)
     A0, A1 = r["A"], r["A1"]
-    conj = bool(phi)
-    if conj:
-        A0 = [np.conj(a) for a in A0]
-        A1 = [np.conj(a) for a in A1]
     return {"A0": A0, "A1": A1, "gap": float(r["gap"]), "E0": float(r["E0"]),
             "E1": float(r["E1"]), "gap_over_e": float(r["gap_over_e"]),
-            "e": float(r["e"]), "conj": conj, "chi": int(r["bond"])}
+            "e": float(r["e"]), "conj": False, "chi": int(r["bond"])}
 
 
 def photon_weight(N, x, phi=0.0, chi=96, sweeps=12, seed=5, m=0.0, sum_rule=True,
@@ -745,10 +739,10 @@ def check_ks_photon_weight() -> dict:
                                   - abs(np.vdot(e["v"][:, 0], e["Eops"][x] @ e["v"][:, 0])) ** 2)
                             for x in range(8)])
         vw = max(vw, float(np.abs(efield_variance(sp["A0"], 8) - var_ed).max()))
-        # ⑦ 未共轭的原始 MPS 是真态的复共轭：|⟨ψ_ED|conj ψ_MPS⟩| = 1
+        # ⑦ φ≠0 时原始 MPS 直接与 ED 真态对齐（无需再共轭）：|⟨ψ_ED|ψ_MPS⟩| = 1
         raw = _mps.dmrg_gap(8, 0.4, chi=64, sweeps=10, seed=5, phi=phi)
-        v1c = _mps_to_dense([np.conj(a) for a in raw["A1"]])[e["masks"]]
-        conw = max(conw, abs(abs(np.vdot(e["v"][:, 1], v1c)) - 1.0))
+        v1 = _mps_to_dense(raw["A1"])[e["masks"]]
+        conw = max(conw, abs(abs(np.vdot(e["v"][:, 1], v1)) - 1.0))
         # ⑧ E_x² MPO vs 稠密
         A0, v0 = _random_full_mps(8, 3)
         A1r, v1r = _random_full_mps(8, 4)
@@ -762,7 +756,7 @@ def check_ks_photon_weight() -> dict:
     out["ED vs DMRG 的 |⟨1|E_x|0⟩|、|⟨1|ρ_x|0⟩|（N=8，φ=0/π2）"] = ampw
     out["EOM 残差 max|R_x−R̄|/|R̄|（DMRG，N=8，φ=0/π2）"] = eomw
     out["Σ_x⟨1|ρ_x|0⟩ = ⟨1|Q|0⟩（N=8）"] = qw
-    out["φ≠0：|⟨ψ_ED|conj ψ_MPS⟩| − 1（N=8，φ=π2）"] = conw
+    out["φ≠0：|⟨ψ_ED|ψ_MPS⟩| − 1（N=8，φ=π2）"] = conw
     out["E_x² MPO vs 稠密（随机 MPS，N=8）"] = sqw
 
     # ⑧b 求和规则的完备性（稠密 ED，N=8，全部 x）：Σ_n|⟨n|E_x|0⟩|² = ⟨0|E_x²|0⟩

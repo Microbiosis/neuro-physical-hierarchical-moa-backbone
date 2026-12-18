@@ -78,12 +78,14 @@ LAST_UNCONVERGED = 0
 
 
 def simulate(state, steps=300, dt=1.0, *, interventions=None, propagation=PROPAGATION,
-             coupling=None, quarantine=False):
-    trajectory = _DEFAULT.simulate(state, steps, coupling=coupling, dt=dt,
-                                   interventions=interventions, quarantine=quarantine)
+             coupling=None, quarantine=False, strict=True):
     global LAST_UNCONVERGED
-    LAST_UNCONVERGED = _DEFAULT.last_unconverged
-    return trajectory
+    try:
+        return _DEFAULT.simulate(state, steps, coupling=coupling, dt=dt,
+                                 interventions=interventions, quarantine=quarantine,
+                                 strict=strict)
+    finally:
+        LAST_UNCONVERGED = _DEFAULT.last_unconverged
 
 
 def _seed(count=1, host=0, amount=0.05):

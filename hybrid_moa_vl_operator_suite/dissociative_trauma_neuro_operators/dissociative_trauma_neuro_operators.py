@@ -1383,13 +1383,14 @@ if HAS_TORCH:
             a, c, s, rmem = self.evolve_dynamics(
                 i_threat, i_ctx, v_mem, q0, q1, q2, q3, use_triton=use_triton
             )
-            dpdr_sens = (1.0 - c) * v_mem
+            g_shut_tensor = 1.0 - c
+            dpdr_sens = g_shut_tensor * v_mem
             obs = torch.cat([a, c, s, rmem, dpdr_sens], dim=-1)
             out = self.out_norm(x + self.out_proj(obs))
 
             with torch.no_grad():
                 diagnostics: Dict[str, object] = {
-                    "g_shut_tensor": (1.0 - c),
+                    "g_shut_tensor": g_shut_tensor,
                     "mean_amygdala_arousal": float(a.float().mean().item()),
                     "mean_vmpfc_shutdown": float(c.float().mean().item()),
                     "mean_allostatic_load": float(s.float().mean().item()),
