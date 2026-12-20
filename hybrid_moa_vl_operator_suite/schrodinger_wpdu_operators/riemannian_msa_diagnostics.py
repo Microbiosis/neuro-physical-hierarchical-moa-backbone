@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from scipy import linalg as scipy_linalg
 
 from .snn_lnn_hybrid_operator import (
     event_triggered_lnn_step_np,
@@ -269,7 +268,11 @@ def spectral_ratio_distance_np(
         eye = np.eye(g1.shape[0], dtype=np.float64)
         g1 = g1 + ridge * eye
         g2 = g2 + ridge * eye
-    eigvals = scipy_linalg.eigvalsh(g1, g2)
+    # g2 = L Lᵀ，用两次求解得到 L⁻¹ g1 L⁻ᵀ，避免显式求逆和强制依赖 SciPy。
+    lower = np.linalg.cholesky(g2)
+    left = np.linalg.solve(lower, g1)
+    symmetric = np.linalg.solve(lower, left.T).T
+    eigvals = np.linalg.eigvalsh(0.5 * (symmetric + symmetric.T))
     l_min = float(np.min(eigvals))
     l_max = float(np.max(eigvals))
     if l_min <= 0.0 or l_max <= 0.0:
@@ -608,12 +611,18 @@ if HAS_TORCH:
             point: torch.Tensor,
         ) -> torch.Tensor:
             """Compute exact autograd pullback metric ``J(p)^T J(p)``."""
+            if point.is_complex() or not point.is_floating_point() or not point.numel():
+                raise ValueError("拉回度量的定义域应为非空实浮点向量。")
             p = point.detach().reshape(-1).requires_grad_(True)
-            jac = torch.autograd.functional.jacobian(
-                lambda x: fn(x).reshape(-1),
-                p,
-                vectorize=True,
-            )
+
+            def coordinates(x: torch.Tensor) -> torch.Tensor:
+                y = fn(x)
+                # 对实参数的复输出，Re(J* J) 等于实部与虚部两个 Gram 矩阵之和。
+                if y.is_complex():
+                    y = torch.view_as_real(y.resolve_conj())
+                return y.reshape(-1)
+
+            jac = torch.autograd.functional.jacobian(coordinates, p, vectorize=True)
             gram = jac.T @ jac
             gram = 0.5 * (gram + gram.T)
             if self.spd_ridge > 0.0:

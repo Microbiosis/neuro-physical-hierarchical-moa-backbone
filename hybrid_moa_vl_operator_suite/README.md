@@ -1,14 +1,14 @@
-# 46-Module Interdisciplinary Hybrid MoA & Self-Bootstrapping Operator Suite
+# 51-Module Interdisciplinary Hybrid MoA & Self-Bootstrapping Operator Suite
 
 本算子包为 **13 域 7 阶段（14 核心算子、4 大层级 Stratum I–IV）跨学科深度学习底层混合架构与自举编译算子库（Vision-Language, Quantum-Resource Phasing & Tri-ISA CPU / SIMT GPU Self-Bootstrapping Edition）**。
-- 46 个实现模块中，22 个支持单文件隔离导入，另外 24 个分属 `spin_chirality/` 和 `payload/`，分别随所属模块族导入。另有 `audit/` 提供审计入口。详见[模块清单](../docs/OPERATOR_MAP.md)。
-- 支持整包导入 `import hybrid_moa_vl_operator_suite` 或按 `hybrid_moa_vl_operator_suite.<subpkg>.<module>` 导入。本次启用 PyTorch 时有 430 个公开导出。
+- 51 个实现模块中，22 个支持单文件隔离导入，另外 29 个分属 `spin_chirality/`、`payload/` 和 `schrodinger_wpdu_operators/`，分别随所属模块族导入。另有 `audit/` 提供审计入口。详见[模块清单](../docs/OPERATOR_MAP.md)。
+- 支持整包导入 `import hybrid_moa_vl_operator_suite` 或按 `hybrid_moa_vl_operator_suite.<subpkg>.<module>` 导入。本次启用 PyTorch 时有 520 个公开导出。
 - 167 个 `@triton.jit` 定义中，116 个有显式启动点，49 个仅作为辅助函数直接调用，2 个未见调用。硬件运行与精度检查见[验证矩阵](../docs/VERIFICATION_MATRIX.md)。
 - 12 个领域算子块和 5 个基础设施模块包含 Triton 融合核。时滞算子的七组参数梯度按样本写回后求和，重复训练结果见[复验记录](../docs/OPERATOR_VERIFICATION_GAPS.md#control)。
 
-## 1. 模块映射表（46 个算子/内核模块 + 1 个审计 + 26 个 `__init__.py` + 1 个 `__main__.py` = 74 个 `.py`，65,478 行）
+## 1. 模块映射表（51 个算子/内核模块 + 1 个审计 + 27 个 `__init__.py` + 1 个 `__main__.py` = 80 个 `.py`，70,494 行）
 
-构成：15 个领域算子 + 5 个基础设施 + 26 个扩展/独立模块（LLM / `spin_chirality/` 自旋手性 P1–P45 完整 15 模块族 / `payload/` 载荷算子 9 件套 / NBSC-Ω）
+构成：15 个领域算子 + 5 个基础设施 + 31 个扩展/独立模块（LLM / `spin_chirality/` 自旋手性 P1–P45 完整 15 模块族 / `payload/` 载荷算子 9 件套 / NBSC-Ω / 薛定谔波粒对偶 5 个模块）
 
 | 架构层级与阶段 | 序号 | 模块路径 | 配置类 (`Config`) | 解析/模拟内核 (`Kernels`) | 核心神经网络算子 (`nn.Module`) | 融合 Autograd / Triton 内核 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -27,7 +27,7 @@
 | **Stratum III：硅基三指令集 CPU + SIMT GPU 自举与隐式不动点**<br>Stage IV | 13 | `cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py` | `CPUGPUSelfBootstrappingConfig`, `ImplicitFixedPointRooflineConfig` | `CPUGPUSelfBootstrappingAnalyticalKernels`, `SelfBootstrappingCompilerEngine`, `HardwareRooflineDispatcher` | `CPUGPUSelfBootstrappingOp`, **`ImplicitFixedPointRooflineBlock`** | `FusedCPUGPUSelfBootstrappingFunction`, `FusedImplicitFixedPointIFTFunction`（8 核全接线） |
 | **Stratum IV：多吸引子主动推理与慢波睡眠持续学习**<br>Stage V | 14 | `tulpa_neuro_operators/tulpa_neuro_operators.py` | `TulpaNeuroConfig`, `ActiveInferenceMultiAgentConfig` | `TulpaAnalyticalKernels` | `TulpaNeuroCognitiveOp`, **`ActiveInferenceMultiAgentBlock`** | `FusedTulpaCorollaryAgencyDialogueFunction`, `FusedActiveInferenceStarCNFunction`（9 核全接线） |
 | Stage VI | 15 | `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | `SleepSubconsciousConfig`, `WakeSleepCLSConfig` | `SleepSubconsciousAnalyticalKernels` | `SleepSubconsciousNeuroOp`, **`WakeSleepConsolidationOp`** (`HippocampalCA3Engram`, `NeocorticalDreamGenerator`) | `FusedSleepSubconsciousSHYSWRPGOFunction`（4 核全接线） |
-| 5D Independence Audit | 16 | `audit/operator_independence_verification.py` | - | `evaluate_all_14_domain_operators_independently` | `verify_isolation_archive` | 46 模块隔离及 14 路算子的表示、梯度、扰动和合成目标验证 |
+| 5D Independence Audit | 16 | `audit/operator_independence_verification.py` | - | `evaluate_all_14_domain_operators_independently` | `verify_isolation_archive` | 51 模块隔离及 14 路算子的表示、梯度、扰动和合成目标验证 |
 | 扩展：物理波动力学 | 17 | `physical_wave_dynamics_operators/physical_wave_dynamics_operators.py` | `PhysicalWaveDynamicsConfig` | - | `SchwingerZPEWavePacketModule`, `SymplecticDampedHarmonicModule`, `ReactionDiffusionField2DModule`, `DBIGaugeMembraneDampingModule`, `UnifiedPhysicalWaveDynamicsModule`（+ 旧分析类） | 12 个 `@triton.jit`（12/12 全接线） |
 | 扩展：高阶 PDE/ODE | 18 | `high_order_pde_ode_megakernels/high_order_pde_ode_megakernels.py` | - | - | `StormerVerletSymplecticModule`, `CrankNicolsonIMEX2DModule`, `RungeKuttaMidpointZPEWaveModule`, `DBIRelativisticVerletGaugeModule`, `UnifiedHighOrderPhysicsMegakernelModule` | 12 个 `@triton.jit`（12/12 全接线）+ Roofline 分析器 |
 | 扩展：检查点伴随 | 19 | `adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py` | - | - | `CheckpointedAdaptiveStormerVerletModule`, `AdaptiveCrankNicolsonIMEX2DModule`, `AdaptiveEmbeddedRK21ZPEWaveModule`, `AdaptiveDBIGaugeMembraneModule` | 12 个 `@triton.jit`（12/12 全接线），$O(\sqrt{L}\cdot D)$ 分段检查点 |
@@ -59,6 +59,12 @@
 | 扩展：载荷算子 · viral_channels | 45 | `payload/viral_channels.py` | - | - | - | 扇出/口径 → 临界成功率，4 条判据 |
 | 扩展：载荷算子 · payload_survival | 46 | `payload/payload_survival.py` | - | - | - | 切块→检索→截断，4 条判据 |
 | 独立模型：NBSC-Ω | 47 | `nbsc_omega_operator/nbsc_omega_operator.py` | - | - | `NBSCOperator`, `NBSCState`, `NBSCOutput` | 42 神经元 / 202 延迟边 / 858 参数，脉冲 + 肌骨 |
+| 薛定谔波粒对偶 | 48 | `schrodinger_wpdu_operators/schrodinger_wpdu_operators.py` | `SchrodingerWPDUConfig` | `wave_particle_duality_loss` | `SchrodingerWPDUBlock` | 波函数演化、精确非零通道归一化与图文重建。图像高宽必须为分块边长的整数倍 |
+| 混合交插 | 49 | `schrodinger_wpdu_operators/hybrid_interleaved_operator.py` | `HybridInterleavedConfig` | `hybrid_interleaved_forward_np` | `HybridInterleavedBlock` | 按因果前缀能量选候选，同分优先较早位置。门控读出以独立块为单位约束能量 |
+| 四阶段协同 | 50 | `schrodinger_wpdu_operators/compositional_synergy_operator.py` | `CompositionalSynergyConfig` | `compositional_synergy_step_np` | `CompositionalSynergyBlock` | 幺正演化、双随机混合、四种耗散模式和逐位置读出。随机轨迹的分支选择不参与求导 |
+| 脉冲与液态网络 | 51 | `schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py` | `SNNLNNHybridConfig` | `snn_lnn_hybrid_rollout_np` | `SNNLNNHybridBlock` | 硬门静默样本跳过稠密投影，输出每个时间前缀的能量不超过对应输入 |
+| 拉回度量诊断 | 52 | `schrodinger_wpdu_operators/riemannian_msa_diagnostics.py` | `MSADiagnosticConfig` | `pullback_metric_np` | `PullbackMSADiagnostic` | 对实输入的复输出同时计入实部和虚部，广义特征值仅依赖 NumPy |
+
 每个单算子子目录可整体拷到空目录直接 import / 运行内置验证套件；14 个领域算子之间零交叉耦合
 （AST 兄弟导入数为 0，五维审计实测），可按需自行组合，无强制编排层。
 
@@ -69,7 +75,7 @@
 
 ## 3. 五维审计结果
 
-1. **隔离导入**　[日志](../docs/operator_independence_2026-12-18.log)覆盖 46 个唯一路径，37 个执行自检，9 个仅导入。可在审计脚本后加 `--check-log <日志路径>`，复核版本和记录。
+1. **隔离导入**　[日志](../docs/operator_independence_2026-12-20.log)覆盖 51 个唯一路径，42 个执行自检，9 个仅导入。可在审计脚本后加 `--check-log <日志路径>`，复核版本和记录。
 2. **前向表示**　14 路样本矩阵的秩为 14，非对角绝对余弦均值为 0.0762，最大方差膨胀因子为 1.74。
 3. **输入梯度**　14 路梯度矩阵的秩为 14，最大方差膨胀因子为 1.91。满秩不能推出各列两两正交。
 4. **固定扰动**　各路参数分别加 5 后，最大绝对输出差的最小值为 `8.1562e-02`。非对角差为 0 源于各路独立求值。此处未估计组合模型的局部导数。

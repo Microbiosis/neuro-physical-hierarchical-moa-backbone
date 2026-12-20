@@ -1,6 +1,6 @@
 # 算子清单与区分
 
-本包共 **46 个算子/内核模块**（外加 1 个五维审计文件、26 个 `__init__.py` 与 1 个 `__main__.py`，组织为 25 个子包，合计 74 个 `.py`，**65,478 行**），包导出 **430 个符号**，内含 **167 个 `@triton.jit` 定义**。各条目的实际变更与验收方式见[算子问题清单](OPERATOR_ISSUES.md)。
+本包共 **51 个算子/内核模块**（外加 1 个五维审计文件、27 个 `__init__.py` 与 1 个 `__main__.py`，组织为 26 个子包，合计 80 个 `.py`，**70,494 行**），包导出 **520 个符号**，内含 **167 个 `@triton.jit` 定义**。各条目的实际变更与验收方式见[算子问题清单](OPERATOR_ISSUES.md)。
 
 编排层 `unified_hybrid_moa_architecture.py` 已于 2026-11-10 删除，**各算子/族按独立子目录组织，跨族零依赖**，可单模块（或 `payload/`、`spin_chirality/` 整族）拷出独立运行，也可通过包顶层或规范子包路径自行组合。
 
@@ -137,6 +137,19 @@
 
 ---
 
+<a id="wpdu"></a>
+## 薛定谔波粒对偶算子族（5 个模块）
+
+这五个模块按子包隔离，每个模块都有单独的数值自检。下表列出主要入口。
+
+| 文件 | 行数 | 参考计算 | 训练或诊断入口 | 适用范围 |
+|---|---:|---|---|---|
+| `schrodinger_wpdu_operators/schrodinger_wpdu_operators.py` | 1,178 | `wave_particle_duality_loss` | `SchrodingerWPDUBlock` | 波函数演化、精确非零通道归一化与图文重建。图像高宽必须为分块边长的整数倍 |
+| `schrodinger_wpdu_operators/hybrid_interleaved_operator.py` | 538 | `hybrid_interleaved_forward_np` | `HybridInterleavedBlock` | 按因果前缀能量选候选，同分优先较早位置。门控读出以独立块为单位约束能量 |
+| `schrodinger_wpdu_operators/compositional_synergy_operator.py` | 1,182 | `compositional_synergy_step_np` | `CompositionalSynergyBlock` | 幺正演化、双随机混合、四种耗散模式和逐位置读出。随机轨迹的分支选择不参与求导 |
+| `schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py` | 664 | `snn_lnn_hybrid_rollout_np` | `SNNLNNHybridBlock` | 硬门静默样本跳过稠密投影，输出每个时间前缀的能量不超过对应输入 |
+| `schrodinger_wpdu_operators/riemannian_msa_diagnostics.py` | 651 | `pullback_metric_np` | `PullbackMSADiagnostic` | 对实输入的复输出同时计入实部和虚部，广义特征值仅依赖 NumPy |
+
 ## 三个正交分类维度
 
 ### 1. 是否可微 / 是否可训练
@@ -185,4 +198,4 @@
 - **E 1 个 + Triton 验证器 1 个**：`moa_operators`（块稀疏 FlashAttention + 跨模态 VL 融合）与 `moa_triton_kernels`。
 - **基础设施 5 个 + 扩展模型 16 个**：5 个基础设施模块全部具备可微 `nn.Module` 与实装 Triton 核；16 个扩展模型覆盖完整 LLM 层次与自旋手性 P1–P45 格点规范验证层。
 
-> 审计口径：`audit/operator_independence_verification.py` 的 **Dimension I 文件隔离覆盖全部 46 个算子/内核模块**（审计脚本自身不在其列表内，且 `spin_chirality/` 15 模块与 `payload/` 9 件套各自按整族拷贝），**第二至第五维在 14 路算子上测量表示、梯度、固定扰动和合成目标恢复**（扩展模型与基础设施不参与，因为它们没有统一的参数化接口）。
+> 审计口径：`audit/operator_independence_verification.py` 的 **Dimension I 文件隔离覆盖全部 51 个算子/内核模块**（审计脚本自身不在其列表内，且 `spin_chirality/` 15 个模块、`payload/` 9 个模块和 `schrodinger_wpdu_operators/` 5 个模块各自按整族拷贝），**第二至第五维在 14 路算子上测量表示、梯度、固定扰动和合成目标恢复**（扩展模型与基础设施不参与，因为它们没有统一的参数化接口）。

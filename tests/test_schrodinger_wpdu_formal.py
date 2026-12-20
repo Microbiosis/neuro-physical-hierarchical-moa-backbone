@@ -225,6 +225,14 @@ def verify_theorem_5_duality_audit_and_exact_proof() -> None:
     )
 
 
+# 保留原有调用入口，同时由 pytest 收集这五项检查。
+test_theorem_1_strang_unitarity_and_bch = verify_theorem_1_strang_unitarity_and_bch
+test_theorem_2_cayley_unitarity = verify_theorem_2_cayley_unitarity
+test_theorem_3_birkhoff_closure_and_spectral_bound = verify_theorem_3_birkhoff_closure_and_spectral_bound
+test_theorem_4_reparam_and_surrogate_lipschitz = verify_theorem_4_reparam_and_surrogate_lipschitz
+test_theorem_5_duality_audit_and_exact_proof = verify_theorem_5_duality_audit_and_exact_proof
+
+
 if __name__ == "__main__":
     verify_theorem_1_strang_unitarity_and_bch()
     verify_theorem_2_cayley_unitarity()

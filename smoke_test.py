@@ -6,7 +6,7 @@ automatically when torch is missing. No GPU and no Triton install required.
 
 Checks, in order:
 
-  1. the package imports cleanly without sys.path side effects and all 46 operator
+  1. the package imports cleanly without sys.path side effects and all 51 operator
      modules load under their canonical names
   2. numpy analytical kernels
        - branch RMSNorm forward/backward (+ finite-difference gradient check)
@@ -42,7 +42,15 @@ import numpy as np
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 PKG = "hybrid_moa_vl_operator_suite"
+WPDU_MODULES = (
+    "schrodinger_wpdu_operators.schrodinger_wpdu_operators",
+    "schrodinger_wpdu_operators.hybrid_interleaved_operator",
+    "schrodinger_wpdu_operators.compositional_synergy_operator",
+    "schrodinger_wpdu_operators.snn_lnn_hybrid_operator",
+    "schrodinger_wpdu_operators.riemannian_msa_diagnostics",
+)
 SUBMODULES = [
+    *WPDU_MODULES,
     "moa_operators.moa_operators",
     "moa_triton_kernels.moa_triton_kernels",
     "quantum_tidal_operators.quantum_tidal_operators",
@@ -90,7 +98,7 @@ SUBMODULES = [
     "payload.viral_spatial",
     "payload.viral_channels",
 ]
-# 全部算子模块（编排层已于 2026-11-10 删除，按子包目录组织的全部 46 个算子/内核模块）
+# 全部算子模块（编排层已于 2026-11-10 删除，按子包目录组织的全部 51 个算子/内核模块）
 STANDALONE = list(SUBMODULES)
 
 RESULTS: list[tuple[str, bool, str]] = []
@@ -226,15 +234,16 @@ def test_no_silent_skips():
 
 
 def test_module_isolation():
-    """46 个算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
+    """51 个算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
 
-    payload（9 件套）与 spin_chirality（15 个算子/格点/KS 子模块）各自是一族，隔离时整族拷贝。
+    payload、spin_chirality、schrodinger_wpdu_operators 分别按模块族拷贝。
     """
     import shutil
 
     pkg_dir = os.path.dirname(importlib.import_module(PKG).__file__)
     bad = []
     families = [
+        WPDU_MODULES,
         (
             "spin_chirality.operator",
             "spin_chirality.lattice4d",
@@ -268,14 +277,14 @@ def test_module_isolation():
     for mod_path in STANDALONE:
         subpkg, stem = mod_path.split(".", 1)
         fam = next((f for f in families if mod_path in f), (mod_path,))
-        if subpkg == "spin_chirality":
+        if subpkg in ("spin_chirality", "schrodinger_wpdu_operators"):
             if fam in tested_families:
                 continue
             tested_families.add(fam)
             with tempfile.TemporaryDirectory() as td:
-                sc_dst = os.path.join(td, "spin_chirality")
+                sc_dst = os.path.join(td, subpkg)
                 os.makedirs(sc_dst, exist_ok=True)
-                sc_src_dir = os.path.join(pkg_dir, "spin_chirality")
+                sc_src_dir = os.path.join(pkg_dir, subpkg)
                 for extra in ("__init__.py", "__main__.py", "py.typed"):
                     p_extra = os.path.join(sc_src_dir, extra)
                     if os.path.exists(p_extra):
@@ -291,7 +300,7 @@ def test_module_isolation():
                 )
                 if r.returncode != 0:
                     tail = r.stderr.strip().splitlines()[-1] if r.stderr else "fail"
-                    bad.append(f"spin_chirality: {tail}")
+                    bad.append(f"{subpkg}: {tail}")
             continue
         with tempfile.TemporaryDirectory() as td:
             for m in fam:

@@ -16,8 +16,8 @@ Implements the formally verified three-solution architecture from
    ``r_tilde_i = min(1, ||psi_i|| / (||r_i|| + eps)) * r_i`` eliminates
    ``l^2`` broadcast amplification without future norm leakage.
 3. **Convex Residual Gating**:
-   ``psi_out = (1 - gamma) * u + gamma * r_tilde`` with ``gamma in (0, 1)``,
-   guaranteeing arbitrary-depth ``l^2`` stability and block-causal closure.
+   逐通道门的凸组合可能放大能量。每个独立块按本块输入范数约束输出，
+   保留块内幺正变换且不引入跨块的未来信息。
 """
 
 from __future__ import annotations
@@ -210,6 +210,8 @@ def causal_born_sparse_kv_np(
 
     """
     seq_len, dim = psi.shape
+    if seq_len < 1 or top_k < 1 or eps <= 0:
+        raise ValueError("序列长度、候选数和 eps 必须为正。")
     scale_inv_sqrt = 1.0 / np.sqrt(float(dim))
     token_energy = np.sum(np.abs(psi) ** 2, axis=-1)  # (L,)
     raw_out = np.zeros_like(psi)
@@ -222,7 +224,7 @@ def causal_born_sparse_kv_np(
         if cand_count == i + 1:
             idx = np.arange(i + 1)
         else:
-            idx = np.argpartition(prefix_energy, -cand_count)[-cand_count:]
+            idx = np.argsort(-prefix_energy, kind="stable")[:cand_count]
 
         # Complex inner product real part Re<q_i, k_j> preserves relative phase
         logits = (
@@ -275,6 +277,11 @@ def hybrid_interleaved_forward_np(
         eps=cfg.eps,
     )
     out = (1.0 - gamma) * u_branch + gamma * r_branch
+    shape = (*v_factors.shape[:2], psi.shape[-1])
+    limit = np.linalg.norm(psi.reshape(shape), axis=(-2, -1), keepdims=True)
+    actual = np.linalg.norm(out.reshape(shape), axis=(-2, -1), keepdims=True)
+    scale = np.divide(limit, actual, out=np.ones_like(actual), where=actual > limit)
+    out = (out.reshape(shape) * scale).reshape(psi.shape)
     in_energy = float(np.sum(np.abs(psi) ** 2))
     out_energy = float(np.sum(np.abs(out) ** 2))
     ratio = out_energy / in_energy if in_energy > 0.0 else 0.0
@@ -366,6 +373,8 @@ if HAS_TORCH:
             """Initialize complex Q/K/V projections and Born prior parameters."""
             super().__init__()
             self.embed_dim = embed_dim
+            if top_k < 1 or eps <= 0:
+                raise ValueError("候选数和 eps 必须为正。")
             self.top_k = top_k
             self.eps = eps
             self.born_bias_scale = nn.Parameter(
@@ -380,6 +389,23 @@ if HAS_TORCH:
             """Convert concatenated ``(real, imag)`` tensor to complex."""
             real, imag = x_ri.chunk(2, dim=-1)
             return torch.complex(real, imag)
+
+        @staticmethod
+        @torch.no_grad()
+        def _prefix_indices(energy: torch.Tensor, count: int) -> torch.Tensor:
+            """合并相邻区间的前 k 项。同分保留较早位置，-1 仅表示空位。"""
+            batch, length = energy.shape
+            indices = torch.arange(length, device=energy.device)[None, :, None].expand(batch, -1, -1)
+            rows = torch.arange(batch, device=energy.device)[:, None, None]
+            width = 1
+            while width < length:
+                previous = F.pad(indices[:, :-width], (0, 0, width, 0), value=-1)
+                choices = torch.cat((previous, indices), dim=-1)
+                values = energy[rows, choices.clamp_min(0)].masked_fill(choices < 0, -torch.inf)
+                order = torch.argsort(values, descending=True, stable=True)[..., :count]
+                indices = choices.gather(-1, order)
+                width *= 2
+            return indices
 
         def forward(self, psi: torch.Tensor) -> torch.Tensor:
             """Compute causal sparse KV readout with per-token energy bound.
@@ -397,34 +423,20 @@ if HAS_TORCH:
             k = self._to_complex(self.k_proj(ri))
             v = self._to_complex(self.v_proj(ri))
 
-            # Phase-preserving complex inner product Re<q_i, k_j> / sqrt(D)
-            scores = (
-                torch.matmul(q.real, k.real.transpose(-1, -2))
-                + torch.matmul(q.imag, k.imag.transpose(-1, -2))
-            ) / (float(dim) ** 0.5)
-
-            # Causal prefix Born probability log-prior (zero future leakage)
-            token_energy = (psi.real**2 + psi.imag**2).sum(dim=-1)  # (B, L)
-            prefix_total = torch.cumsum(token_energy, dim=-1) + self.eps
-            causal_mask = torch.tril(
-                torch.ones(seq_len, seq_len, dtype=torch.bool, device=psi.device),
-            )
-            # p_{i, j} = ||psi_j||^2 / sum_{t <= i} ||psi_t||^2
-            born_prob = token_energy.unsqueeze(-2) / prefix_total.unsqueeze(-1)
-            scores = scores + self.born_bias_scale * torch.log(
-                born_prob.clamp_min(self.eps),
-            )
-            scores = scores.masked_fill(~causal_mask, float("-inf"))
-
-            # Sparse Top-k causal selection per query row
-            k_eff = min(self.top_k, seq_len)
-            top_vals, top_idx = torch.topk(scores, k=k_eff, dim=-1)
-            weights = torch.softmax(top_vals, dim=-1)
-            sparse_w = torch.zeros_like(scores).scatter_(-1, top_idx, weights)
-
-            raw_real = torch.matmul(sparse_w, v.real)
-            raw_imag = torch.matmul(sparse_w, v.imag)
-            raw_out = torch.complex(raw_real, raw_imag)
+            if seq_len == 0:
+                raise ValueError("稀疏读出需要非空序列。")
+            # 先按因果前缀中的能量选候选，再在候选内计算相位相关性。
+            energy = (psi.real.square() + psi.imag.square()).sum(dim=-1)
+            prefix = energy.cumsum(dim=-1) + self.eps
+            idx = self._prefix_indices(energy, min(self.top_k, seq_len))
+            rows = torch.arange(psi.shape[0], device=psi.device)[:, None, None]
+            selected = idx.clamp_min(0)
+            prob = energy[rows, selected] / prefix.unsqueeze(-1)
+            keys = k[rows, selected]
+            scores = (q.unsqueeze(-2).conj() * keys).real.sum(dim=-1) / (float(dim) ** 0.5)
+            scores = scores + self.born_bias_scale * torch.log(prob + self.eps)
+            weights = torch.softmax(scores.masked_fill(idx < 0, -torch.inf), dim=-1)
+            raw_out = (weights.unsqueeze(-1) * v[rows, selected]).sum(dim=-2)
 
             # Causal per-token energy-matched projection
             psi_norm = torch.linalg.vector_norm(psi, dim=-1, keepdim=True)
@@ -477,6 +489,17 @@ if HAS_TORCH:
             ri = torch.cat([psi.real, psi.imag], dim=-1)
             gamma = torch.sigmoid(self.gate_proj(ri))
             out_c = (1.0 - gamma) * u_branch + gamma * r_branch
+            # 逐块投影。尾块只补零，不把后续块的能量借给前面的块。
+            batch, length, dim = psi.shape
+            size = self.cfg.block_size
+            pad = (-length) % size
+            blocks = F.pad(out_c, (0, 0, 0, pad)).reshape(batch, -1, size, dim)
+            inputs = F.pad(psi, (0, 0, 0, pad)).reshape_as(blocks)
+            limit = torch.linalg.vector_norm(inputs, dim=(-2, -1), keepdim=True)
+            actual = torch.linalg.vector_norm(blocks, dim=(-2, -1), keepdim=True)
+            over = actual > limit
+            scale = torch.where(over, limit / torch.where(over, actual, 1.0), 1.0)
+            out_c = (blocks * scale).reshape(batch, -1, dim)[:, :length]
 
             in_e = float((psi.real**2 + psi.imag**2).sum().detach().item())
             out_e = float((out_c.real**2 + out_c.imag**2).sum().detach().item())

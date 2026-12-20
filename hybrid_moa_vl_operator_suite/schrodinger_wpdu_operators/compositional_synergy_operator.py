@@ -462,6 +462,8 @@ def doubly_stochastic_error_np(mat: np.ndarray) -> float:
     row_err = float(np.max(np.abs(arr.sum(axis=-1) - 1.0)))
     col_err = float(np.max(np.abs(arr.sum(axis=-2) - 1.0)))
     neg_err = float(np.max(np.maximum(-arr, 0.0)))
+    if not np.isfinite(arr).all():
+        raise ValueError("混合矩阵含非有限值。")
     return max(row_err, col_err, neg_err)
 
 
@@ -817,6 +819,10 @@ def compositional_synergy_step_np(
     )
     gate_prob, gate_deriv = fast_sigmoid_mollifier_np(energy_margin, cfg.mollifier_beta)
     psi_out = (1.0 - gate_prob) * psi_mixed + gate_prob * psi_open
+    # 分量各自取凸组合并不保证向量收缩，在每个位置单独约束最终读出。
+    limit = np.linalg.norm(psi_mixed, axis=-1, keepdims=True)
+    actual = np.linalg.norm(psi_out, axis=-1, keepdims=True)
+    psi_out *= np.divide(limit, actual, out=np.ones_like(actual), where=actual > limit)
 
     out_energy = float(np.sum(np.abs(psi_out) ** 2))
     energy_ratio = out_energy / in_energy if in_energy > 0.0 else 0.0
@@ -881,6 +887,23 @@ def compositional_synergy_stack_np(
 # ---------------------------------------------------------------------------
 
 if HAS_TORCH:
+
+    @torch.no_grad()
+    def _mixing_error(probs: torch.Tensor, b3: torch.Tensor | None = None) -> float:
+        """实测各蝶形 2×2 因子及可选 B₃ 的行列和、非负性，避免展开稠密乘积。"""
+        weights = torch.stack((probs, 1 - probs), dim=-1)
+        # 每个蝶形因子的两行、两列都是这对权重的一个排列。
+        errors = [(weights.sum(-1) - 1).abs().amax(), (-weights).clamp_min(0).amax()]
+        if b3 is not None:
+            errors.extend((
+                (b3.sum(-1) - 1).abs().amax(),
+                (b3.sum(-2) - 1).abs().amax(),
+                (-b3).clamp_min(0).amax(),
+            ))
+        residual = torch.stack(errors).amax().item()
+        if not math.isfinite(residual):
+            raise ValueError("混合矩阵含非有限值。")
+        return residual
 
     class YoshidaLowRankUnitaryLayer(nn.Module):
         """Stage 1: Yoshida 4th-order splitting composed with exact low-rank exp."""
@@ -950,8 +973,8 @@ if HAS_TORCH:
                 torch.tensor(_S3_BASIS_NP, dtype=torch.float32),
             )
 
-        def forward(self, psi: torch.Tensor) -> torch.Tensor:
-            """Apply exact multiscale doubly-stochastic mixing."""
+        def forward(self, psi: torch.Tensor, *, return_error: bool = False):
+            """保留仅返回张量的接口，诊断模式同时返回实际使用的因子残差。"""
             b3_w = torch.softmax(self.b3_logits, dim=-1)
             m_b3 = torch.einsum("k,kij->ij", b3_w, self.s3_basis.to(psi.real.dtype))
             streams = torch.stack([psi, psi.conj(), psi], dim=0)
@@ -960,6 +983,8 @@ if HAS_TORCH:
             out = torch.complex(mixed_real, mixed_imag)
 
             probs = torch.sigmoid(self.butterfly_logits)
+            if return_error:
+                error = _mixing_error(probs, m_b3)
             dim = self.embed_dim
             for s in range(self.num_stages):
                 stride = 1 << s
@@ -980,7 +1005,7 @@ if HAS_TORCH:
                         used[j] = True
                         pair_idx += 1
                 out = next_out
-            return out
+            return (out, error) if return_error else out
 
     class StiefelKrausChannelLayer(nn.Module):
         """Stage 3: Decoupled Stiefel Kraus CPTP channel (sum K_k^H K_k = I)."""
@@ -1045,6 +1070,42 @@ if HAS_TORCH:
             )
             self.stage4_gate = MollifierDisARMGate(beta=cfg.mollifier_beta)
 
+        def _open_channel(self, psi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+            """波函数分支与密度矩阵诊断分别对齐 NumPy 参考实现。"""
+            mode = self.cfg.dissipation_mode
+            if mode == "mcwf":
+                ops = self.stage3_kraus.kraus_operators()
+                branches = torch.einsum("kij,...j->...ki", ops, psi)
+                sizes = torch.linalg.vector_norm(branches, dim=-1)
+                # 按 Born 权重抽一条轨迹。离散抽样本身不参与反向传播。
+                with torch.no_grad():
+                    weights = sizes.square()
+                    weights = torch.where(weights.sum(-1, keepdim=True) > 0, weights, 1.0)
+                    idx = torch.multinomial(weights.reshape(-1, ops.shape[0]), 1)
+                    idx = idx.reshape(*psi.shape[:-1], 1)
+                chosen = branches.gather(-2, idx.unsqueeze(-1).expand(*idx.shape, psi.shape[-1]))
+                norm = sizes.gather(-1, idx)
+                scale = torch.linalg.vector_norm(psi, dim=-1, keepdim=True)
+                return chosen.squeeze(-2) * (scale / torch.where(norm > 0, norm, 1.0)), None
+
+            # 每个样本以各位置的平均波函数构造密度矩阵。均值为零时保留零矩阵。
+            vec = psi.mean(dim=-2)
+            norm = torch.linalg.vector_norm(vec, dim=-1, keepdim=True)
+            vec = vec / torch.where(norm > 0, norm, 1.0)
+            if mode == "kraus":
+                ops = self.stage3_kraus.kraus_operators()
+                evolved = torch.einsum("kij,...j->...ki", ops, vec)
+                rho = evolved.transpose(-2, -1) @ evolved.conj()
+                return psi @ ops[0].T, rho
+            diagonal = torch.diag_embed(vec.abs().square()).to(psi.dtype)
+            if mode == "lindblad":
+                decay = math.exp(-self.cfg.dephasing_gamma * self.cfg.dt)
+                rho = vec.unsqueeze(-1) * vec.conj().unsqueeze(-2)
+                return decay * psi, decay * rho + (1 - decay) * diagonal
+            if mode == "stinespring":
+                return psi, diagonal
+            raise ValueError(f"未知耗散模式 {mode}")
+
         def forward(self, x: torch.Tensor) -> CompositionalSynergyOutput:
             """Execute ``Stage 1 → Stage 2 → Stage 3 → Stage 4``."""
             psi = (
@@ -1058,13 +1119,23 @@ if HAS_TORCH:
             u_e = float((psi_u.real**2 + psi_u.imag**2).sum().detach().item())
             u_drift = abs(u_e - in_e) / max(in_e, 1e-30)
 
-            psi_m = self.stage2_mixer(psi_u)
-            psi_k = self.stage3_kraus(psi_m)
+            psi_m, ds_error = self.stage2_mixer(psi_u, return_error=True)
+            psi_k, rho = self._open_channel(psi_m)
+            trace = min_eig = None
+            if rho is not None:
+                # 矩阵保留每个样本，标量报告批次中最小的迹和最小特征值。
+                with torch.no_grad():
+                    trace = rho.diagonal(dim1=-2, dim2=-1).real.sum(-1).amin().item()
+                    min_eig = torch.linalg.eigvalsh(0.5 * (rho + rho.mH)).amin().item()
 
             energy = psi_k.real**2 + psi_k.imag**2
             margin = energy - energy.mean(dim=-1, keepdim=True)
             gate_p, gate_d = self.stage4_gate(margin)
             out_c = (1.0 - gate_p) * psi_m + gate_p * psi_k
+            limit = torch.linalg.vector_norm(psi_m, dim=-1, keepdim=True)
+            actual = torch.linalg.vector_norm(out_c, dim=-1, keepdim=True)
+            over = actual > limit
+            out_c = out_c * torch.where(over, limit / torch.where(over, actual, 1.0), 1.0)
 
             out_e = float((out_c.real**2 + out_c.imag**2).sum().detach().item())
             ratio = out_e / in_e if in_e > 0.0 else 0.0
@@ -1080,7 +1151,10 @@ if HAS_TORCH:
                 gate_prob=gate_p,
                 gate_deriv=gate_d,
                 unitary_energy_drift=u_drift,
-                doubly_stochastic_error=0.0,
+                doubly_stochastic_error=ds_error,
+                density_matrix=rho,
+                density_trace=trace,
+                density_min_eig=min_eig,
                 energy_ratio=ratio,
             )
 

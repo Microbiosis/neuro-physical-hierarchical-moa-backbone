@@ -124,7 +124,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full-spin", action="store_true", help="用真实的 P1 至 P45 替换模拟基准")
     parser.add_argument("--archive", type=Path,
-                        default=ROOT / "docs" / "operator_independence_2026-12-18.log")
+                        default=ROOT / "docs" / "operator_independence_2026-12-20.log")
     args = parser.parse_args()
     groups = [
         ("半精度梯度", check_optics()), ("严格自检", check_spin(args.full_spin)),

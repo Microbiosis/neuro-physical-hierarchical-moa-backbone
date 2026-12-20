@@ -10,7 +10,13 @@ Validates every formal invariant proved in ``ThreeSolutionsVerification.lean``:
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators import (
     HybridInterleavedConfig,

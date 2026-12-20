@@ -1,15 +1,15 @@
 # Neuro-Physical Hierarchical MoA Backbone
 
-**Hybrid MoA Vision-Language & Tri-ISA Self-Bootstrapping Operator Suite** 提供 46 个神经算子与基础设施模块，覆盖物理、神经动力学、计算机体系结构、数值计算与分布式训练。22 个模块可单文件导入，另外 24 个模块随 `spin_chirality/` 或 `payload/` 整族导入。项目交付算子库，不包含统一编排层。
+**Hybrid MoA Vision-Language & Tri-ISA Self-Bootstrapping Operator Suite** 提供 51 个神经算子与基础设施模块，覆盖物理、神经动力学、计算机体系结构、数值计算与分布式训练。22 个模块可单文件导入，另外 29 个模块随 `spin_chirality/`、`payload/` 或 `schrodinger_wpdu_operators/` 整族导入。项目交付算子库，不包含统一编排层。
 
 Core domain modules ship four layers (dataclass config, deterministic NumPy analytical
 kernels, `torch.nn.Module` operators, and fused `autograd.Function` / `@triton.jit`
 implementations), plus **12 first-principles non-Transformer physical/neurodynamic blocks**
 with persistent-SRAM Triton kernels and **5 upgraded trainable PDE/distributed
-infrastructure `nn.Module` layers**. Every single one of the 46 modules is importable even
+infrastructure `nn.Module` layers**. Every single one of the 51 modules is importable even
 without torch installed (fallback stubs raise a clear `ImportError` only when instantiated).
 
-算子包包含 46 个实现模块、1 个五维审计脚本、26 个 `__init__.py` 和 1 个 `__main__.py`，合计 74 个 Python 文件、65,478 行。本次启用 PyTorch 的环境导出 430 个符号。源码中 167 个 `@triton.jit` 定义包括 116 个有显式启动点的内核、49 个仅被直接调用的辅助函数和 2 个未见调用的定义。详见[算子清单](docs/OPERATOR_MAP.md)和[算子问题与复验记录](docs/OPERATOR_ISSUES.md)。
+算子包包含 51 个实现模块、1 个五维审计脚本、27 个 `__init__.py` 和 1 个 `__main__.py`，合计 80 个 Python 文件、70,494 行。本次启用 PyTorch 的环境导出 520 个符号。源码中 167 个 `@triton.jit` 定义包括 116 个有显式启动点的内核、49 个仅被直接调用的辅助函数和 2 个未见调用的定义。详见[算子清单](docs/OPERATOR_MAP.md)和[算子问题与复验记录](docs/OPERATOR_ISSUES.md)。
 
 ---
 
@@ -22,10 +22,10 @@ without torch installed (fallback stubs raise a clear `ImportError` only when in
 ├── README.md                                 本文件
 ├── docs/assets/                              两张架构演化蓝图 PNG
 └── hybrid_moa_vl_operator_suite/             算子包（Python package）
-    ├── __init__.py                           递归子包动态初始化（零硬编码表）→ 430 个公开导出
+    ├── __init__.py                           递归子包动态初始化（零硬编码表）→ 520 个公开导出
     ├── README.md                             包内说明（子目录版本文档）
     ├── audit/
-    │   └── operator_independence_verification.py   五维独立性审计（946 行）
+    │   └── operator_independence_verification.py   五维独立性审计（998 行）
     ├── quantum_resource_phasing_operators/
     │   └── quantum_resource_phasing_operators.py   量子资源相位 + Lindblad-Bloch CPTP 通道（2,302 行）
     ├── cpu_gpu_self_bootstrapping_operators/
@@ -40,7 +40,8 @@ without torch installed (fallback stubs raise a clear `ImportError` only when in
     │   └── vacuum_zpe_fluctuation_operators.py     真空零点能 + 高斯量子光学 Sp(2,R) 压缩态（2,712 行）
     ├── spin_chirality/                             自旋手性拓扑算子族（P1–P45，15 个模块 + __init__.py + __main__.py）
     ├── payload/                                    病毒宿主载荷算子族（9 个模块，基于 payload_core）
-    └── … 其余 16 个单算子子包（共 25 个子包：24 个算子子包 + audit/）
+    ├── schrodinger_wpdu_operators/                  薛定谔波粒对偶算子族（5 个模块）
+    └── … 其余 16 个单算子子包（共 26 个子包：25 个算子子包 + audit/）
 ```
 
 Two import styles are supported (strict subpackage layout, no legacy flat aliases):
@@ -60,11 +61,10 @@ from hybrid_moa_vl_operator_suite.spin_chirality import SpinChiralityOperator, R
 
 Import mode is selected with `if __package__:` (not `try/except ImportError`), so a
 missing-symbol `ImportError` surfaces with the real module and symbol name instead of
-being masked by the fallback branch. The 46 operator/kernel modules have zero cross-family sibling
-dependencies — each single-operator subpackage imports on its own in an empty directory
-(the `payload/` 9-file family shares `payload_core`, and `spin_chirality/` groups its 15 modules)
-(`smoke_test.py` verifies this; `audit/operator_independence_verification.py` audits it
-together with four further independence dimensions).
+being masked by the fallback branch.
+
+51 个实现模块按单文件或整族验证。载荷、自旋手性及薛定谔波粒对偶三个子包分别包含
+9、15 和 5 个实现模块。审计中每个模块有独立记录，后四维仅评估原有 14 路解析算子。
 
 ## Modules
 
@@ -72,7 +72,7 @@ together with four further independence dimensions).
 |---|---|---|
 | `cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py` | Tri-ISA CPU + SIMT GPU 自举 + **`ImplicitFixedPointRooflineBlock`**（SRAM Newton-Raphson 隐式不动点 + $O(1)$ 精确 IFT 伴随 + 实时 Roofline 调度） | 3,347 |
 | `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 量子资源相位（Stage I.C）+ **`LindbladBlochResourceBlock`**（精确 Strang 分裂 CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） | 2,302 |
-| `audit/operator_independence_verification.py` | 五维审计覆盖 46 个模块的隔离导入，以及 14 路算子的前向表示、输入梯度、固定扰动和合成目标恢复 | 946 |
+| `audit/operator_independence_verification.py` | 五维审计覆盖 51 个模块的隔离导入，以及 14 路算子的前向表示、输入梯度、固定扰动和合成目标恢复 | 998 |
 | `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | Borbély/SHY/类淋巴/SWR-PGO + **`WakeSleepConsolidationOp`**（CA3 快记忆 + 生成式梦境回放 CLS 持续学习） | 2,315 |
 | `moa_operators/moa_operators.py` | 系统级 MoA：异构 proposer / **块稀疏 FlashAttention Triton 核（跳过非激活块 HBM）** / 聚合 + 跨模态图文融合 | 2,391 |
 | `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 皮质-脊髓混沌通路 + **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE + 轴突传导延迟） | 2,378 |
@@ -117,6 +117,11 @@ together with four further independence dimensions).
 | `payload/viral_spatial.py` | 空间层：拓扑 → 阈值，3 条判据 | 251 |
 | `payload/viral_channels.py` | 投递链路：扇出/口径 → 临界成功率，4 条判据 | 116 |
 | `payload/payload_survival.py` | 载荷存活率：切块→检索→截断，4 条判据 | 204 |
+| `schrodinger_wpdu_operators/schrodinger_wpdu_operators.py` | 薛定谔波粒对偶。波函数演化、精确非零通道归一化与图文重建。图像高宽必须为分块边长的整数倍 | 1,178 |
+| `schrodinger_wpdu_operators/hybrid_interleaved_operator.py` | 混合交插。按因果前缀能量选候选，同分优先较早位置。门控读出以独立块为单位约束能量 | 538 |
+| `schrodinger_wpdu_operators/compositional_synergy_operator.py` | 四阶段协同。幺正演化、双随机混合、四种耗散模式和逐位置读出。随机轨迹的分支选择不参与求导 | 1,182 |
+| `schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py` | 脉冲与液态网络。硬门静默样本跳过稠密投影，输出每个时间前缀的能量不超过对应输入 | 664 |
+| `schrodinger_wpdu_operators/riemannian_msa_diagnostics.py` | 拉回度量诊断。对实输入的复输出同时计入实部和虚部，广义特征值仅依赖 NumPy | 651 |
 
 ## What this edition contains
 
@@ -221,6 +226,14 @@ Y_interp = G_cm·V + (1-G_cm)·T
 Out      = Y_interp + β_bilin·(V⊙T + C_align) / sqrt(1 + λ·(V²+T²))
 ```
 
+### 薛定谔波粒对偶算子
+
+参考路径与训练模块的对应关系见[模块清单](docs/OPERATOR_MAP.md#wpdu)。
+[WPDU 完备性审查与复验](docs/WPDU_COMPLETENESS.md#repair)记录了 13 项修复、Lean 证明范围和 CPU、CUDA 验收命令。
+混合交插按块满足因果性。块内允许双向作用。四阶段协同默认按 Born 权重抽取一条轨迹，
+若要确定性地取首个 Kraus 分支，使用 `dissipation_mode="kraus"`。
+此模式的密度矩阵使用全体 Kraus 算子。液态网络的能量比以实际层输入为分母。
+
 ## Dependencies
 
 | Layer | Requirement |
@@ -277,12 +290,12 @@ out, cache = k.cross_modal_vl_bilinear_fusion_forward(
 Effect: renaming or moving a symbol in one operator module no longer breaks
 `import hybrid_moa_vl_operator_suite` — the three earlier import failures
 (v2: 20 missing class names; v8/v9: 2 missing module-level functions) become
-impossible by construction. Measured: **430 exports across 25 subpackages, package imports cleanly with no `sys.path` mutation.**
+impossible by construction. Measured: **520 exports across 26 subpackages, package imports cleanly with no `sys.path` mutation.**
 
 ## Verification
 
 `smoke_test.py` is the clean-room test: fresh interpreter, CPU only, no Triton.
-It executes isolated-subprocess imports across all 46 operator modules plus numerical/torch,
+It executes isolated-subprocess imports across all 51 operator modules plus numerical/torch,
 all 12 first-principles domain blocks, all 5 upgraded infrastructure `nn.Module` layers,
 and strict-subpackage-path checks.
 
@@ -295,9 +308,9 @@ Result: **16/16 checks passed** (re-verified on numpy 2.5.1 + torch 2.14.1+cu132
 
 | Check | Result |
 |---|---|
-| package imports (46 modules, 430 exports) | 46/46 |
+| package imports (51 modules, 520 exports) | 51/51 |
 | no silent skips in optional-dependency paths (`spin_chirality` P17/P21/P22/P27/P34/P41/P43–P45) | 全部真实执行（无静默跳过） |
-| module isolation: 46 modules import in isolated directories | 46/46 |
+| module isolation: 51 modules import in isolated directories | 51/51 |
 | branch RMSNorm fwd/bwd + finite-difference gradient | fwd 1.8e-15, grad 2.7e-09 |
 | cross-modal anchor co-attention (zero decay, both attentions normalised) | 0.0e+00, head/tail = 1.003 |
 | VL Hadamard-bilinear fusion: closed form, β=0 degeneration, gate saturation, backward gradient | fwd 8.9e-16, grad 7.7e-11 |
@@ -342,11 +355,11 @@ Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` ins
 
 ### 五维审计与复验
 
-[本次五维审计日志](docs/operator_independence_2026-12-18.log)包含源码摘要、模块路径、验证方式和 14 路数值结果。完整的验收条件与复现步骤见[算子条目文档](docs/OPERATOR_ISSUES.md)。
+[本次五维审计日志](docs/operator_independence_2026-12-20.log)包含源码摘要、模块路径、验证方式和 14 路数值结果。完整的验收条件与复现步骤见[算子条目文档](docs/OPERATOR_ISSUES.md)。
 
 | 维度 | 本次结果 |
 |---|---|
-| 一 · 隔离导入 | 46/46 通过。22 个单文件和 24 个整族导入，共 37 个执行自检，其余 9 个仅导入 |
+| 一 · 隔离导入 | 51/51 通过。22 个单文件和 29 个整族导入，共 42 个执行自检，其余 9 个仅导入 |
 | 二 · 前向表示 | 14 路子空间秩为 14，非对角绝对余弦均值 0.0762，最大方差膨胀因子 1.74 |
 | 三 · 输入梯度 | 秩为 14，最大方差膨胀因子 1.91 |
 | 四 · 固定扰动 | 参数加 5 后，各路最大绝对输出差的最小值为 `8.1562e-02`。非对角为 0 源于独立求值，不能推断组合架构的导数 |
@@ -354,7 +367,7 @@ Upstream benchmarks shipped with the package (`python3 <subpkg>/<module>.py` ins
 
 ```powershell
 python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py
-python -B formal/verify_operator_goals.py --gates --coverage --half --scores --spin --archive docs/operator_independence_2026-12-18.log
+python -B formal/verify_operator_goals.py --gates --coverage --half --scores --spin --archive docs/operator_independence_2026-12-20.log
 ```
 
 早期 [15 条隔离记录](docs/operator_independence_audit.log) 与 [13 条标准输出记录](docs/operator_independence_kernel_stdout.log) 保留作历史参考。两份旧记录不覆盖当前清单。此前的[云端审计入口](https://www.kaggle.com/code/redmingwei/hetero-moe-operator-independence)使用固定提交，可能需要访问权限。
@@ -365,7 +378,7 @@ python -B formal/verify_operator_goals.py --gates --coverage --half --scores --s
   used inside [hetero-moe](https://github.com/Microbiosis/hetero-moe)
   (`research/aligner/v62_dimension_projection_space/`) are modified for that project
   and are maintained there.
-- `hybrid_moa_vl_operator_suite/` organizes all 47 implementation/audit modules + 26 `__init__.py` initializers + 1 `__main__.py` entry into 25 subpackages (22 single-operator folders, `payload/`, `spin_chirality/`, and `audit/`) with strict subpackage import paths (no legacy flat module aliases). The two architecture blueprint PNGs (`unified_6stage_11domain_architecture_blueprint.png` and `unified_7stage_12domain_architecture_blueprint.png`) reside under `docs/assets/`.
+- `hybrid_moa_vl_operator_suite/` organizes all 47 implementation/audit modules + 26 `__init__.py` initializers + 1 `__main__.py` entry into 26 subpackages (22 single-operator folders, `payload/`, `spin_chirality/`, and `audit/`) with strict subpackage import paths (no legacy flat module aliases). The two architecture blueprint PNGs (`unified_6stage_11domain_architecture_blueprint.png` and `unified_7stage_12domain_architecture_blueprint.png`) reside under `docs/assets/`.
 - `docs/payload/` matches upstream `e:\病毒算子`, and the modules inside
   `hybrid_moa_vl_operator_suite/` apply dual-mode (`if __package__:`) imports, explicit
   collision-free `__all__`, and kwargs parameterization without mutating `sys.path` or

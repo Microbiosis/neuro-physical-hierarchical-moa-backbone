@@ -18,7 +18,7 @@ architecture from ``SNNLNNHybridStability.lean``:
    Leaky membrane integration ``v' = lam v + (1 - lam) u - theta s`` with
    ``0 <= theta <= 2 R`` preserves ``|v'| <= R``, and zero-iteration Butterfly
    doubly-stochastic mixing followed by convex gating ``(1 - gamma) M h + gamma v``
-   guarantees arbitrary-depth ``l^2`` stability.
+   precedes a causal readout that bounds each output prefix by its input energy.
 4. **Hard Negative-Step Guard**:
    Strictly rejects ``dt < 0`` (respecting ``lnn_negative_step_attractor_blowup``).
 """
@@ -42,6 +42,8 @@ try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F  # noqa: N812
+
+    from .compositional_synergy_operator import _mixing_error
 
     HAS_TORCH = True
 except ImportError:  # pragma: no cover - optional dependency guard
@@ -352,8 +354,8 @@ def snn_lnn_hybrid_rollout_np(
     """
     u_arr = np.asarray(u_seq, dtype=np.float64)
     seq_len, dim = u_arr.shape
-    if dim != cfg.embed_dim:
-        raise ValueError(f"Expected embed_dim={cfg.embed_dim}, got {dim}.")
+    if dim != cfg.embed_dim or seq_len == 0:
+        raise ValueError(f"需要形状为 (L, {cfg.embed_dim}) 的非空序列。")
 
     tau_safe = np.maximum(np.asarray(tau, dtype=np.float64), cfg.tau_min)
     h = (
@@ -382,17 +384,19 @@ def snn_lnn_hybrid_rollout_np(
             beta=cfg.mollifier_beta,
             hard_event_gate=cfg.hard_event_gate,
         )
-        f_cond = _softplus_np(u_bounded @ w_cond)
-        pot_a = cfg.box_radius * np.tanh(u_bounded @ w_pot)
-        h = event_triggered_lnn_step_np(
-            h=h,
-            tau=tau_safe,
-            f_cond=f_cond,
-            potential_a=pot_a,
-            dt=cfg.dt,
-            gate=gate,
-        )
-        tau_eff_acc += float(np.mean(liquid_tau_eff_np(tau_safe, f_cond)))
+        if cfg.hard_event_gate and not gate.any():
+            h = h * np.exp(-cfg.dt / tau_safe)
+            tau_eff = tau_safe
+        else:
+            f_cond = _softplus_np(u_bounded @ w_cond)
+            pot_a = cfg.box_radius * np.tanh(u_bounded @ w_pot)
+            h = event_triggered_lnn_step_np(
+                h=h, tau=tau_safe, f_cond=f_cond, potential_a=pot_a, dt=cfg.dt, gate=gate,
+            )
+            tau_eff = liquid_tau_eff_np(tau_safe, f_cond)
+            if cfg.hard_event_gate:
+                tau_eff = np.where(gate != 0, tau_eff, tau_safe)
+        tau_eff_acc += float(np.mean(tau_eff))
         h_hist[t] = h
         v_hist[t] = v
         g_hist[t] = gate
@@ -403,8 +407,18 @@ def snn_lnn_hybrid_rollout_np(
         butterfly_logits,
         fusion_gamma,
     )
+    # 只限制可见读出，不干预两个递推状态。静默期可以使用先前未输出的能量。
+    remaining = 0.0
+    for t in range(seq_len):
+        remaining += float(u_arr[t] @ u_arr[t])
+        cost = float(fused[t] @ fused[t])
+        if cost > remaining:
+            fused[t] *= math.sqrt(remaining / cost)
+            remaining = 0.0
+        else:
+            remaining -= cost
     e_out = float(np.sum(fused**2))
-    e_ref = max(float(np.sum(h_hist**2)), float(np.sum(v_hist**2)))
+    e_ref = float(np.sum(u_arr**2))
     ratio = e_out / e_ref if e_ref > 0.0 else 0.0
 
     return SNNLNNHybridOutput(
@@ -484,15 +498,30 @@ if HAS_TORCH:
         ) -> tuple[torch.Tensor, torch.Tensor]:
             """Run one event-triggered liquid step."""
             tau = self.cfg.tau_min + F.softplus(self.raw_tau)
-            f_cond = F.softplus(self.cond_proj(u_bounded))
-            pot_a = self.cfg.box_radius * torch.tanh(self.pot_proj(u_bounded))
+            silent = torch.exp(-self.cfg.dt / tau) * h
+            if self.cfg.hard_event_gate:
+                # 每个样本独立判断，整行静默时跳过两个稠密投影。
+                rows = gate.bool().any(dim=-1)
+                if not rows.any():
+                    return silent, tau.expand_as(h)
+                drive = u_bounded[rows]
+                state = h[rows]
+            else:
+                drive = u_bounded
+                state = h
+            f_cond = F.softplus(self.cond_proj(drive))
+            pot_a = self.cfg.box_radius * torch.tanh(self.pot_proj(drive))
             rate = (1.0 / tau) + f_cond
             h_star = (f_cond * pot_a) / rate
-            active = h_star + (h - h_star) * torch.exp(-rate * self.cfg.dt)
-            silent = torch.exp(-self.cfg.dt / tau) * h
-            h_next = (1.0 - gate) * silent + gate * active
+            active = h_star + (state - h_star) * torch.exp(-rate * self.cfg.dt)
             tau_eff = tau / (1.0 + tau * f_cond)
-            return h_next, tau_eff
+            if self.cfg.hard_event_gate:
+                h_next = silent.clone()
+                h_next[rows] = torch.where(gate[rows].bool(), active, silent[rows])
+                effective = tau.expand_as(h).clone()
+                effective[rows] = torch.where(gate[rows].bool(), tau_eff, tau)
+                return h_next, effective
+            return (1.0 - gate) * silent + gate * active, tau_eff
 
     class BoundedLeakySNNCell(nn.Module):
         """Leaky SNN cell with proved bounded membrane reset and mollifier gate."""
@@ -534,8 +563,7 @@ if HAS_TORCH:
             )
             self.fusion_logit = nn.Parameter(torch.tensor(cfg.init_fusion_bias))
 
-        def _butterfly_mix(self, x: torch.Tensor) -> torch.Tensor:
-            probs = torch.sigmoid(self.butterfly_logits)
+        def _butterfly_mix(self, x: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
             dim = self.cfg.embed_dim
             out = x
             for s in range(self.num_stages):
@@ -562,12 +590,14 @@ if HAS_TORCH:
         def forward(self, x: torch.Tensor) -> SNNLNNHybridOutput:
             """Run coupled SNN–LNN sequence rollout on ``(Batch, L, D)``."""
             batch, seq_len, dim = x.shape
+            if seq_len == 0 or dim != self.cfg.embed_dim:
+                raise ValueError("序列不能为空且通道数须与配置匹配。")
             h = torch.zeros((batch, dim), device=x.device, dtype=x.dtype)
             v = torch.zeros((batch, dim), device=x.device, dtype=x.dtype)
             h_list: list[torch.Tensor] = []
             v_list: list[torch.Tensor] = []
             g_list: list[torch.Tensor] = []
-            tau_vals: list[float] = []
+            tau_vals: list[torch.Tensor] = []
 
             for t in range(seq_len):
                 u_b = self.cfg.box_radius * torch.tanh(x[:, t, :])
@@ -576,29 +606,41 @@ if HAS_TORCH:
                 h_list.append(h)
                 v_list.append(v)
                 g_list.append(gate)
-                tau_vals.append(float(tau_eff.mean().detach().item()))
+                tau_vals.append(tau_eff.detach().mean())
 
             h_seq = torch.stack(h_list, dim=1)
             v_seq = torch.stack(v_list, dim=1)
             g_seq = torch.stack(g_list, dim=1)
             gamma = torch.sigmoid(self.fusion_logit)
-            fused = (1.0 - gamma) * self._butterfly_mix(h_seq) + gamma * v_seq
+            probs = torch.sigmoid(self.butterfly_logits)
+            ds_error = _mixing_error(probs)
+            raw = (1.0 - gamma) * self._butterfly_mix(h_seq, probs) + gamma * v_seq
 
+            # 每个样本逐步结算能量。先屏蔽零分母与 sqrt(0)，保证静默时反向传播有限。
+            remaining = x.new_zeros((batch, 1))
+            outputs = []
+            for drive, value in zip(x.unbind(1), raw.unbind(1), strict=True):
+                available = remaining + drive.square().sum(-1, keepdim=True)
+                cost = value.square().sum(-1, keepdim=True)
+                over = cost > available
+                ratio = available / torch.where(over, cost, 1.0)
+                safe = torch.where(over & (available > 0), ratio, 1.0)
+                scale = torch.where(over & (available == 0), 0.0, safe.sqrt())
+                outputs.append(value * scale)
+                remaining = (available - cost).clamp_min(0)
+            fused = torch.stack(outputs, dim=1)
             e_out = float((fused**2).sum().detach().item())
-            e_ref = max(
-                float((h_seq**2).sum().detach().item()),
-                float((v_seq**2).sum().detach().item()),
-            )
+            e_ref = float(x.square().sum().detach().item())
             return SNNLNNHybridOutput(
                 output=fused,
                 lnn_states=h_seq,
                 snn_membranes=v_seq,
                 event_gates=g_seq,
-                tau_eff_mean=sum(tau_vals) / max(len(tau_vals), 1),
+                tau_eff_mean=torch.stack(tau_vals).mean().item(),
                 active_event_rate=float(g_seq.mean().detach().item()),
                 max_attractor_abs=float(h_seq.abs().max().detach().item()),
                 max_membrane_abs=float(v_seq.abs().max().detach().item()),
-                doubly_stochastic_error=0.0,
+                doubly_stochastic_error=ds_error,
                 energy_ratio=e_out / e_ref if e_ref > 0.0 else 0.0,
             )
 

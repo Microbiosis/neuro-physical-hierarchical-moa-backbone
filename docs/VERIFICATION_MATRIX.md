@@ -1,7 +1,7 @@
 # 验证矩阵（2026-12-09 升级闭环版）
 
-本仓库 **46 个算子/内核模块**（外加 1 个五维审计脚本、26 个 `__init__.py` 与 1 个 `__main__.py`，分布于 25 个子包，合计 74 个 `.py`，**65,478 行**，
-本次启用 PyTorch 时导出 **430 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块与 `payload/` 的 9 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，46 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了本次实测与 Lean 规格的对应关系。
+本仓库 **51 个算子/内核模块**（外加 1 个五维审计脚本、27 个 `__init__.py` 与 1 个 `__main__.py`，分布于 26 个子包，合计 80 个 `.py`，**70,494 行**，
+本次启用 PyTorch 时导出 **520 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块、`payload/` 的 9 个模块和 `schrodinger_wpdu_operators/` 的 5 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，51 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了本次实测与 Lean 规格的对应关系。
 
 本表记录**各算子的自检覆盖与实测数值**，以及**哪些数字是实测、哪些是解析模型**。
 
@@ -23,6 +23,7 @@
 | `viral_*` + `payload_core` 9 件 | 34 条判据 | 载荷算子族：宿主=模型实例 / 病原=载荷（13 状态 / 23 条默认边） | 宿主 9、生态 5、谱系 6、重组 3、空间 3、通道 4、存活 4（上游 7 套判据，全部 PASS） |
 | `moa_operators` | numpy + torch + 块稀疏 Triton | 跨模态 VL 融合 + **块稀疏 FlashAttention Triton 核** + MoE 路由 | 块稀疏核跳过非激活块 HBM，RTX 5070 实测 **777×–863×** 提速；bilinear 2.2e-16 / megakernel 8.9e-16 |
 | `moa_triton_kernels` | tile 模拟器 + CUDA fp64/fp32 自检 | Triton 融合核的逐 tile SRAM 复算与实机对拍 | FP64 `4.86e-16 / 8.88e-16`（Megakernel `8.88e-16 / 2.66e-15`）；FP32 `3.58e-07 / 4.77e-07` |
+| [薛定谔波粒对偶算子族](OPERATOR_MAP.md#wpdu) | NumPy、PyTorch、符号计算 | 隔离自检、分块能量、随机轨迹、耗散模式、静默路径及复数度量 | `python -B -m pytest -q tests/test_wpdu_repairs.py`，11 项回归通过 |
 
 ---
 
@@ -30,23 +31,23 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/46 模块独立 import，430 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
-| 单元测试 | `python -B -m unittest discover -s tests -p "test_*.py" -v` | 66 项通过，覆盖半精度阈值、梯度差分、严格模式及隔离执行反例 |
-| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-18.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
+| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/51 模块独立 import，520 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
+| 单元测试 | `python -B -m unittest discover -s tests -p "test_*.py" -v` | 覆盖半精度阈值、梯度差分、严格模式及隔离执行反例 |
+| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-20.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
 | 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin` | 半精度梯度、严格自检、隔离方式和子进程输出四组通过，未再发现反例 |
 | P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
 | 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分均通过，最大差 `8.88e-16`，多卡待测 |
-| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-18.log)，源码摘要与 46 个路径核对通过 |
+| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-20.log)，源码摘要与 51 个路径核对通过 |
 | 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，分片误差 0，连续两次更新最大绝对差 `1.735e-18` |
 | 自旋手性严格自检 | `python -B -m hybrid_moa_vl_operator_suite.spin_chirality --require-full` | 45 项通过，跳过 0 项，最大残差 `9.58e-07` |
 | NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | 8/8 通过 |
-| [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 74 个 Python 文件 | 167 个装饰定义，116 个有显式启动点，49 个仅有直接调用，2 个未见调用 |
+| [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 80 个 Python 文件 | 167 个装饰定义，116 个有显式启动点，49 个仅有直接调用，2 个未见调用 |
 
 ### 五维审计的两套口径
 
 | 维度 | 覆盖 | 结果 |
 |---|---|---|
-| 第一维 · 隔离 | 46 个实现模块 | 22 个单文件导入，24 个整族导入。37 个执行自检，9 个仅验证导入 |
+| 第一维 · 隔离 | 51 个实现模块 | 22 个单文件导入，29 个整族导入。42 个执行自检，9 个仅验证导入 |
 | 第二、三维 · 表示及梯度 | 14 路解析算子 | 两种矩阵秩均为 14，最大方差膨胀因子分别为 1.74 和 1.91 |
 | 第四维 · 固定扰动 | 逐路加 5 | 14 路最大绝对输出差的最小值 `8.1562e-02`，各路独立求值使非对角项恰为 0 |
 | 第五维 · 合成目标 | 四折逐路删减 | 完整模型 R² 为 0.9997，等权时 ΔR² 范围为 [+0.0284, +0.0479]。第 14 路零权重负对照为 `−8.61551986e-08` |

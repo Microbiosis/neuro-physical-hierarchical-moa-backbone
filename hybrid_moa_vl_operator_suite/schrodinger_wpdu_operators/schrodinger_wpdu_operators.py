@@ -20,7 +20,7 @@ modules without PyTorch raises a clear `ImportError`.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Literal
 
 try:
@@ -251,7 +251,7 @@ class SchrodingerOutput:
 
     def to_dict(self) -> dict[str, Tensor | str]:
         """Convert output fields into a plain dictionary."""
-        return asdict(self)
+        return {field.name: getattr(self, field.name) for field in fields(self)}
 
 
 @dataclass
@@ -272,7 +272,7 @@ class WPDUBlockOutput:
 
     def to_dict(self) -> dict[str, Tensor | str]:
         """Convert output fields into a plain dictionary."""
-        return asdict(self)
+        return {field.name: getattr(self, field.name) for field in fields(self)}
 
 
 @dataclass
@@ -461,17 +461,25 @@ def wave_particle_duality_loss(
     target_frontier: float = 0.85,
     eps: float = 1e-6,
 ) -> tuple[Tensor, dict[str, Tensor]]:
-    """Formally verified exact density-matrix complementarity loss (Theorem 5)."""
+    """对每个非零通道归一化，等权混合有效通道，保持密度矩阵的迹为一。
+
+    空态及单位置约定 V、D 均为零。保留 eps 参数兼容旧调用，不改变非零态的迹。
+    """
     _require_torch("wave_particle_duality_loss")
     re, im = split_wave(psi, complex_format)
-    _batch, n_sites, d_model = re.shape
+    _, n_sites, _ = re.shape
+    if not n_sites or not re.shape[-1]:
+        raise ValueError("互补损失需要非空的位置维和通道维。")
     denom_n = float(max(n_sites - 1, 1))
 
-    norm = torch.sqrt((re * re + im * im).sum(dim=1, keepdim=True) + eps)
-    re_n = re / norm
-    im_n = im / norm
-
-    p_diag = (re_n * re_n + im_n * im_n).mean(dim=-1)
+    pairs = torch.stack((re, im), dim=-1)
+    # 按通道先缩放，避免极小非零振幅在平方时下溢。
+    peak = pairs.abs().amax(dim=(1, 3), keepdim=True)
+    scaled = pairs / torch.where(peak > 0, peak, 1.0)
+    norm = torch.linalg.vector_norm(scaled, dim=(1, 3), keepdim=True)
+    re_n, im_n = (scaled / torch.where(norm > 0, norm, 1.0)).unbind(-1)
+    count = (peak > 0).sum(dim=(1, 2, 3)).clamp_min(1).to(re.dtype)
+    p_diag = (re_n.square() + im_n.square()).sum(dim=-1) / count[:, None]
     diag_sq_sum = p_diag.pow(2).sum(dim=-1)
 
     g_re = torch.matmul(re_n.transpose(1, 2), re_n) + torch.matmul(
@@ -480,7 +488,7 @@ def wave_particle_duality_loss(
     g_im = torch.matmul(re_n.transpose(1, 2), im_n) - torch.matmul(
         im_n.transpose(1, 2), re_n
     )
-    tr_rho2 = (g_re * g_re + g_im * g_im).sum(dim=(-2, -1)) / float(d_model * d_model)
+    tr_rho2 = (g_re * g_re + g_im * g_im).sum(dim=(-2, -1)) / count.square()
 
     d_sq = ((n_sites * diag_sq_sum - 1.0) / denom_n).clamp(0.0, 1.0)
     v_sq = ((n_sites / denom_n) * (tr_rho2 - diag_sq_sum)).clamp(0.0, 1.0)
@@ -488,8 +496,8 @@ def wave_particle_duality_loss(
     loss = (v2_plus_d2 - target_frontier).pow(2).mean()
 
     metrics = {
-        "V": torch.sqrt(v_sq + eps).mean().detach(),
-        "D": torch.sqrt(d_sq + eps).mean().detach(),
+        "V": v_sq.detach().sqrt().mean(),
+        "D": d_sq.detach().sqrt().mean(),
         "V2_plus_D2": v2_plus_d2.mean().detach(),
     }
     return loss, metrics
@@ -939,6 +947,8 @@ class WPDUOperator(_MODULE_BASE):
         """Run continuous wave evolution, discrete collapse, and mHC fusion."""
         validate_real_tensor(x, name="x", expected_ndim=3, d_model=self.cfg.d_model)
         batch_size, seq_len, d_model = x.shape
+        if seq_len == 0:
+            raise ValueError("WPDU 序列不能为空。")
 
         x_norm = self.in_norm(x)
         drive = self.drive_proj(x_norm)
@@ -957,6 +967,9 @@ class WPDUOperator(_MODULE_BASE):
             validate_real_tensor(
                 v, name="state[1]", expected_ndim=2, d_model=d_model, device=x.device
             )
+
+            if u.shape[0] != batch_size or v.shape[0] != batch_size:
+                raise ValueError("状态与输入的批次大小必须一致。")
 
         u_seq: list[Tensor] = []
         v_seq: list[Tensor] = []
@@ -1093,6 +1106,8 @@ class MultimodalSchrodingerWorldModel(_MODULE_BASE):
         _require_torch("MultimodalSchrodingerWorldModel")
         super().__init__()
         self.cfg = cfg
+        if cfg.patch_size < 1 or cfg.n_layers < 1:
+            raise ValueError("图像分块边长和网络层数必须为正。")
         p = cfg.patch_size
         self.patch_embed = nn.Conv2d(
             cfg.img_channels, cfg.d_model, kernel_size=p, stride=p
@@ -1122,6 +1137,10 @@ class MultimodalSchrodingerWorldModel(_MODULE_BASE):
             )
             raise ValueError(msg)
 
+        if any(n == 0 or n % self.cfg.patch_size for n in img.shape[-2:]):
+            raise ValueError("图像高宽必须为分块边长的正整数倍，避免丢失边缘。")
+        if text_ids.shape[1] == 0:
+            raise ValueError("文本序列不能为空。")
         vis = self.patch_embed(img).permute(0, 2, 3, 1).contiguous()
         txt = self.tok_embed(text_ids)
 

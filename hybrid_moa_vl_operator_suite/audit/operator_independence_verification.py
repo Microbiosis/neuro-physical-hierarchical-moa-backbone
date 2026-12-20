@@ -63,6 +63,34 @@ else:
     from cpu_gpu_self_bootstrapping_operators.cpu_gpu_self_bootstrapping_operators import CPUGPUSelfBootstrappingAnalyticalKernels
 
 
+# 子包在临时目录中整族导入。每个文件执行独立的数值检查，不能以导入代替。
+_WPDU_PROBES = {
+    "schrodinger_wpdu_operators": (
+        "import torch; z = torch.full((1, 2, 1), 1e-3, dtype=torch.complex128); "
+        "_, m = op.wave_particle_duality_loss(z); "
+        "np.testing.assert_allclose(m['V2_plus_D2'].item(), 1., atol=1e-12, rtol=0)"
+    ),
+    "hybrid_interleaved_operator": (
+        "z = np.array([[2.], [-1.]], dtype=complex); "
+        "y = op.causal_born_sparse_kv_np(z, z, z, z, top_k=1); "
+        "np.testing.assert_allclose(y[-1], [2. / (2. + 1e-6)])"
+    ),
+    "compositional_synergy_operator": (
+        "k = op.stiefel_kraus_operators_np(np.stack([np.eye(2), np.eye(2)])); "
+        "np.testing.assert_allclose((k.conj().transpose(0, 2, 1) @ k).sum(0), np.eye(2), atol=1e-12)"
+    ),
+    "snn_lnn_hybrid_operator": (
+        "y = op.liquid_exact_step_np(np.ones(2), 1., 0., 0., .5); "
+        "np.testing.assert_allclose(y, np.full(2, np.exp(-.5)))"
+    ),
+    "riemannian_msa_diagnostics": (
+        "g = op.pullback_metric_from_jacobian_np(1j * np.eye(2)); "
+        "np.testing.assert_allclose(g, np.eye(2))"
+    ),
+}
+_WPDU_FILES = tuple(f"schrodinger_wpdu_operators/{name}.py" for name in _WPDU_PROBES)
+
+
 STANDALONE_OPERATOR_FILES: Tuple[str, ...] = (
     "moa_operators/moa_operators.py",
     "moa_triton_kernels/moa_triton_kernels.py",
@@ -110,12 +138,14 @@ STANDALONE_OPERATOR_FILES: Tuple[str, ...] = (
     "payload/viral_recombination.py",
     "payload/viral_spatial.py",
     "payload/viral_channels.py",
+    *_WPDU_FILES,
 )
 
 # 模块族：上游把 payload（9 件套）与 spin_chirality（15 个算子/格点/KS 子模块）各自做成内聚子包，
 # 族内通过相对/同族 import 互相引用（上游设计，不是跨族耦合）。
 # 因此：① 「兄弟依赖」检查不计族内互相引用；② 隔离测试整族拷贝。
 MODULE_FAMILIES: Tuple[Tuple[str, ...], ...] = (
+    _WPDU_FILES,
     (
         "spin_chirality/operator.py",
         "spin_chirality/lattice4d.py",
@@ -574,6 +604,8 @@ def _check_cli_output(stdout: str) -> None:
 
 def _requires_self_test(path: str) -> bool:
     """独立于日志逐路径确定计划。缺少 SciPy 时四维格点只能导入。"""
+    if path in _WPDU_FILES:
+        return True
     if not path.startswith("spin_chirality/"):
         return _has_cli_entry(path)
     stem = Path(path).stem
@@ -670,7 +702,27 @@ def run_five_dimensional_operator_independence_verification() -> None:
 
         with tempfile.TemporaryDirectory() as iso_dir:
             stem = fname[:-3]
-            if rel_path.startswith("spin_chirality/"):
+            if rel_path in _WPDU_FILES:
+                package = "schrodinger_wpdu_operators"
+                group = Path(iso_dir) / package
+                group.mkdir()
+                shutil.copy2(Path(_SUITE_DIR) / package / "__init__.py", group)
+                for member in _WPDU_FILES:
+                    shutil.copy2(Path(_SUITE_DIR) / member, group)
+                probe = (
+                    f"import numpy as np; import {package}.{stem} as op; "
+                    + _WPDU_PROBES[stem] + "; print('[PASS]')"
+                )
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", probe], cwd=iso_dir,
+                    capture_output=True, text=True, timeout=180,
+                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                )
+                if result.returncode:
+                    raise ValueError(f"隔离自检失败 {rel_path} {result.stderr[-1000:]}")
+                _check_cli_output(result.stdout)
+                method += "+self-test"
+            elif rel_path.startswith("spin_chirality/"):
                 sc_dst = os.path.join(iso_dir, "spin_chirality")
                 os.makedirs(sc_dst, exist_ok=True)
                 sc_src_dir = os.path.join(_SUITE_DIR, "spin_chirality")
