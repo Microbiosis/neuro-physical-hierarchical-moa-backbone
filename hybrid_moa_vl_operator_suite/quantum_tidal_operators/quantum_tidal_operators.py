@@ -863,7 +863,8 @@ if HAS_TORCH:
             self.weight = nn.Parameter(torch.ones(dim))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            norm_x = x.to(torch.float32)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            norm_x = x.to(acc_dtype)
             rms = torch.rsqrt(norm_x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (norm_x * rms).to(x.dtype) * self.weight
 

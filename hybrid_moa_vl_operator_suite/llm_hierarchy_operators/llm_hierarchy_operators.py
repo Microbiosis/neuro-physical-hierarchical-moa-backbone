@@ -879,13 +879,36 @@ if HAS_TORCH:
             eff_offset = cache_len if offset is None else int(offset)
             has_static_buf = kv_cache is not None and "k_buf" in kv_cache and "v_buf" in kv_cache
 
-            use_flash = (
+            can_flash_base = (
                 cfg.use_triton and HAS_TRITON and x.is_cuda
-                and cache_len == 0 and attention_mask is None
+                and cache_len == 0
                 and x.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
                 and (hd & (hd - 1) == 0 and 16 <= hd <= 256)
                 and l >= cfg.flash_min_len
             )
+            eff_mask = attention_mask
+            if can_flash_base and eff_mask is not None and eff_mask.dtype == torch.bool:
+                # 全真布尔掩码等价于无掩码，避免退出 FlashAttention 触发 O(L^2) 回退显存开销。
+                shape_ok = (
+                    (eff_mask.ndim == 2 and tuple(eff_mask.shape) == (b, l))
+                    or (eff_mask.ndim == 3 and tuple(eff_mask.shape) == (b, l, l))
+                    or (
+                        eff_mask.ndim == 4
+                        and eff_mask.shape[0] == b
+                        and eff_mask.shape[1] in (1, hk, hk * rep)
+                        and tuple(eff_mask.shape[2:]) == (l, l)
+                    )
+                    or (
+                        eff_mask.ndim == 5
+                        and eff_mask.shape[0] in (1, b)
+                        and eff_mask.shape[1] in (1, hk)
+                        and eff_mask.shape[2] in (1, rep)
+                        and tuple(eff_mask.shape[-2:]) == (l, l)
+                    )
+                )
+                if shape_ok and bool(eff_mask.all().item()):
+                    eff_mask = None
+            use_flash = can_flash_base and eff_mask is None
             if use_flash:
                 acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
                 invf = _inv_freq_torch(cfg, acc_dtype, x.device)
@@ -963,31 +986,55 @@ if HAS_TORCH:
             mpos = torch.arange(lc, device=x.device)
             mask = mpos[None, :] > qpos[:, None]                  # (L, Lc)
             scores = scores.masked_fill(mask[None, None, None], float("-inf"))
-            if attention_mask is not None:
-                if attention_mask.ndim == 2:
-                    am = attention_mask[:, None, None, None, :lc]
-                elif attention_mask.ndim == 3:
-                    am = attention_mask[:, None, None, :l, :lc]
-                elif attention_mask.ndim == 4:
-                    if attention_mask.shape[1] == 1:
-                        am = attention_mask[:, :, None, :l, :lc]
-                    elif attention_mask.shape[1] == hk * rep:
-                        am = attention_mask[:, :, :l, :lc].view(b, hk, rep, l, lc)
-                    elif attention_mask.shape[1] == hk:
-                        am = attention_mask[:, :, None, :l, :lc]
+            if eff_mask is not None:
+                if eff_mask.ndim == 2:
+                    if eff_mask.shape[-1] < lc:
+                        raise ValueError(
+                            f"attention_mask key length {eff_mask.shape[-1]} < cached length {lc}"
+                        )
+                    am = eff_mask[:, None, None, None, :lc]
+                elif eff_mask.ndim in (3, 4, 5):
+                    q_len_m, k_len_m = int(eff_mask.shape[-2]), int(eff_mask.shape[-1])
+                    if k_len_m < lc:
+                        raise ValueError(
+                            f"attention_mask key length {k_len_m} < cached length {lc}"
+                        )
+                    q_start = lc - l
+                    if q_len_m == l:
+                        q_lo, q_hi = 0, l
+                    elif q_len_m >= lc:
+                        q_lo, q_hi = q_start, lc
                     else:
                         raise ValueError(
-                            f"4D attention_mask dim 1={attention_mask.shape[1]} incompatible with "
-                            f"n_heads={hk * rep}, n_kv_heads={hk}"
+                            f"attention_mask query length {q_len_m} incompatible with l={l}, lc={lc}"
                         )
-                elif attention_mask.ndim == 5:
-                    am = attention_mask[..., :l, :lc]
+                    if eff_mask.ndim == 3:
+                        am = eff_mask[:, None, None, q_lo:q_hi, :lc]
+                    elif eff_mask.ndim == 4:
+                        if eff_mask.shape[1] == 1:
+                            am = eff_mask[:, :, None, q_lo:q_hi, :lc]
+                        elif eff_mask.shape[1] == hk * rep:
+                            am = eff_mask[:, :, q_lo:q_hi, :lc].view(b, hk, rep, l, lc)
+                        elif eff_mask.shape[1] == hk:
+                            am = eff_mask[:, :, None, q_lo:q_hi, :lc]
+                        else:
+                            raise ValueError(
+                                f"4D attention_mask dim 1={eff_mask.shape[1]} incompatible with "
+                                f"n_heads={hk * rep}, n_kv_heads={hk}"
+                            )
+                    else:
+                        am = eff_mask[..., q_lo:q_hi, :lc]
                 else:
-                    raise ValueError(f"Unsupported attention_mask ndim={attention_mask.ndim}")
+                    raise ValueError(f"Unsupported attention_mask ndim={eff_mask.ndim}")
                 if am.dtype == torch.bool:
                     scores = scores.masked_fill(~am, float("-inf"))
-                else:
+                elif am.is_floating_point():
                     scores = scores + am
+                else:
+                    raise ValueError(
+                        f"Unsupported attention_mask dtype={am.dtype}; pass torch.bool visibility "
+                        "mask or floating-point additive bias."
+                    )
             # Guard all-masked rows (e.g., left-padding) against softmax([-inf,...]) -> NaN
             all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
             safe_scores = scores.masked_fill(all_masked, 0.0)
@@ -1267,11 +1314,46 @@ if HAS_TORCH:
             temperature: float = 1.0,
             top_k: int = 0,
             greedy: bool = False,
+            attention_mask: Optional["torch.Tensor"] = None,
         ) -> "torch.Tensor":
-            """自回归增量解码；预分配静态 KV-Cache 缓冲区，每步 O(1) 原位更新。"""
-            max_total_len = int(ids.shape[1]) + int(max_new_tokens)
-            caches = self.init_kv_cache(ids.shape[0], max_total_len, ids.device)
-            logits, caches = self.forward(ids, caches)
+            """自回归增量解码；预分配静态 KV-Cache 缓冲区，每步 O(1) 原位更新。
+            当提供 2D ``attention_mask``（布尔可见性掩码或浮点加性偏置）时，
+            同时支持左填充与右填充批次，按每条样本有效前缀采样并逐步扩展掩码。
+            """
+            bsz, prompt_len = int(ids.shape[0]), int(ids.shape[1])
+            max_total_len = prompt_len + int(max_new_tokens)
+            cur_mask: Optional["torch.Tensor"] = None
+            work_ids = ids
+            if attention_mask is not None:
+                if attention_mask.ndim != 2 or tuple(attention_mask.shape) != (bsz, prompt_len):
+                    raise ValueError(
+                        f"generate() expects 2D attention_mask matching ids shape {(bsz, prompt_len)}, "
+                        f"got {tuple(attention_mask.shape)}."
+                    )
+                if attention_mask.dtype == torch.bool:
+                    valid = attention_mask
+                elif attention_mask.is_floating_point():
+                    valid = torch.isfinite(attention_mask) & (attention_mask > -1e9)
+                else:
+                    raise ValueError(
+                        f"Unsupported attention_mask dtype={attention_mask.dtype}; pass torch.bool "
+                        "visibility mask or floating-point additive bias."
+                    )
+                if not bool(valid.any(dim=1).all().item()):
+                    raise ValueError("Each sequence in generate() must have at least one valid token.")
+                if bool(valid[:, -1].all().item()):
+                    cur_mask = valid.clone()
+                else:
+                    # 将右填充提示左对齐到等宽缓冲区，确保末尾位置为每条样本的最后有效词元。
+                    work_ids = torch.zeros_like(ids)
+                    cur_mask = torch.zeros((bsz, prompt_len), dtype=torch.bool, device=ids.device)
+                    for i in range(bsz):
+                        row_tokens = ids[i][valid[i]]
+                        k_valid = int(row_tokens.numel())
+                        work_ids[i, prompt_len - k_valid :] = row_tokens
+                        cur_mask[i, prompt_len - k_valid :] = True
+            caches = self.init_kv_cache(bsz, max_total_len, ids.device)
+            logits, caches = self.forward(work_ids, caches, attention_mask=cur_mask)
             out = ids
             for _ in range(int(max_new_tokens)):
                 step = logits[:, -1] / max(float(temperature), 1e-6)
@@ -1285,7 +1367,12 @@ if HAS_TORCH:
                     probs = torch.softmax(step, dim=-1)
                     nxt = torch.multinomial(probs, num_samples=1)
                 out = torch.cat((out, nxt), dim=1)
-                logits, caches = self.forward(nxt, caches)
+                if cur_mask is not None:
+                    cur_mask = torch.cat(
+                        (cur_mask, torch.ones((bsz, 1), dtype=torch.bool, device=ids.device)),
+                        dim=1,
+                    )
+                logits, caches = self.forward(nxt, caches, attention_mask=cur_mask)
             return out
 
         # -- 与 NumPy 引擎交换参数 -------------------------------------------

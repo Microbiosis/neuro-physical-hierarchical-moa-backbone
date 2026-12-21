@@ -1708,9 +1708,16 @@ class DeepSpeedZeROCompatibleWrapper:
                 continue
             full = self._gather_shards(name, p)
 
-            # 上一步的局部梯度不能参与下一次全量反传（包括 zero_grad(False)）。
+            # 上一步的局部梯度不能参与下一次全量反传（包括 zero_grad(False)）；
+            # 只读前向（如 torch.no_grad() 验证）时先暂存待提交的梯度分片，释放参数后恢复。
             if p.grad is not None and p.grad is getattr(p, "ds_grad_shard", None):
+                if not torch.is_grad_enabled():
+                    p._pending_ds_grad_shard = p.grad
+                else:
+                    p._pending_ds_grad_shard = None
                 p.grad = None
+            elif torch.is_grad_enabled():
+                p._pending_ds_grad_shard = None
             p.data = full
             p.ds_status = "AVAILABLE"
 
@@ -1743,19 +1750,26 @@ class DeepSpeedZeROCompatibleWrapper:
                 p.ds_tensor = p.ds_tensor.to(device=p.device, dtype=p.dtype)
             p.data = p.ds_tensor
             p.ds_status = "PARTITIONED"
+            pending = getattr(p, "_pending_ds_grad_shard", None)
+            if p.grad is None and pending is not None:
+                p.grad = pending
+            p._pending_ds_grad_shard = None
 
     def reduce_scatter_gradients(self, release_params: bool = True) -> Dict[str, Any]:
         """
         Reduces full parameter gradients across DP ranks and scatters the local 1/N gradient
         shard into `p.ds_grad_shard` (using `dist.reduce_scatter_tensor` or `dist.all_reduce` + slice).
         ZeRO-3 默认按进程求和，释放全量参数时同步把 p.grad 换成局部梯度。
-        归约后直接调用 optimizer.step()，再清梯度并执行下一次前向。
+        归约前按固定参数顺序同步活动参数掩码；局部缺失但其他进程存在的梯度按零填充。
+        归约后直接调用 optimizer.step()，再清梯度并执行下一次前向；
+        若在更新前插入 torch.no_grad() 只读前向，待提交的梯度分片会被暂存并在释放参数后恢复。
         release_params=False 时保留全量参数和原始梯度，由调用方处理返回的分片。
         """
         grad_shards: Dict[str, Any] = {}
         if not (HAS_TORCH and isinstance(self.block, nn.Module)):
             return grad_shards
 
+        params = list(self.block.named_parameters())
         use_dist = (
             dist is not None
             and dist.is_initialized()
@@ -1765,20 +1779,37 @@ class DeepSpeedZeROCompatibleWrapper:
         reduce_scatter = getattr(dist, "reduce_scatter_single", None) or getattr(
             dist, "reduce_scatter_tensor", None
         )
-        for name, p in self.block.named_parameters():
-            if p.grad is None:
+        if use_dist and params:
+            flag_device = params[0][1].device
+            active_counts = torch.tensor(
+                [1 if p.grad is not None else 0 for _, p in params],
+                dtype=torch.int64,
+                device=flag_device,
+            )
+            dist.all_reduce(active_counts, op=dist.ReduceOp.SUM, group=self.dp_group)
+            globally_active = [bool(c) for c in active_counts.tolist()]
+        else:
+            globally_active = [p.grad is not None for _, p in params]
+
+        for (name, p), is_active in zip(params, globally_active):
+            if not is_active:
                 continue
             meta = self._param_partitions[name]
             chunk = meta["chunk_size"]
             total = meta["numel"]
             padded_total = meta["padded_total"]
 
-            flat_g = p.grad.detach().flatten()
-            padded_g = torch.zeros(padded_total, dtype=flat_g.dtype, device=flat_g.device)
-            padded_g[:total].copy_(flat_g)
+            if p.grad is not None:
+                flat_g = p.grad.detach().flatten()
+                g_dtype, g_device = flat_g.dtype, flat_g.device
+                padded_g = torch.zeros(padded_total, dtype=g_dtype, device=g_device)
+                padded_g[:total].copy_(flat_g)
+            else:
+                g_dtype, g_device = p.dtype, p.device
+                padded_g = torch.zeros(padded_total, dtype=g_dtype, device=g_device)
 
             if use_dist and reduce_scatter is not None:
-                local_g = torch.empty(chunk, dtype=flat_g.dtype, device=flat_g.device)
+                local_g = torch.empty(chunk, dtype=g_dtype, device=g_device)
                 reduce_scatter(local_g, padded_g, group=self.dp_group)
             else:
                 if use_dist:
@@ -1789,22 +1820,28 @@ class DeepSpeedZeROCompatibleWrapper:
             grad_shards[name] = local_g
         if release_params and self.zero_stage >= 3:
             self.release_partitioned_parameters()
-            for name, p in self.block.named_parameters():
+            for name, p in params:
+                p._pending_ds_grad_shard = None
                 p.grad = grad_shards.get(name)
         return grad_shards
 
     def _register_deepspeed_zero_hooks(self) -> None:
+        def _has_grad_tensor(obj: Any) -> bool:
+            if isinstance(obj, torch.Tensor):
+                return obj.requires_grad
+            if isinstance(obj, (tuple, list)):
+                return any(_has_grad_tensor(item) for item in obj)
+            if isinstance(obj, dict):
+                return any(_has_grad_tensor(item) for item in obj.values())
+            return False
+
         def zero_pre_hook(module, inputs):
             if inputs and isinstance(inputs[0], torch.Tensor):
                 self.all_gather_parameters()
 
         def zero_post_hook(module, inputs, outputs):
-            out_requires_grad = (
-                torch.is_grad_enabled()
-                and isinstance(outputs, torch.Tensor)
-                and outputs.requires_grad
-            )
-            if isinstance(outputs, torch.Tensor) and not out_requires_grad:
+            out_requires_grad = torch.is_grad_enabled() and _has_grad_tensor(outputs)
+            if not out_requires_grad:
                 self.release_partitioned_parameters()
 
         def zero_bwd_pre_hook(module, grad_output):

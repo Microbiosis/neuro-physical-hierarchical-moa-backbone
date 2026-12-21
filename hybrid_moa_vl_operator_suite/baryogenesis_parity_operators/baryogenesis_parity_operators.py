@@ -334,6 +334,7 @@ if HAS_TRITON:
         YXTerm_ptr, YBTerm_ptr,                       # [B, M] terminal abundances
         stride_b, stride_l, stride_bm,
         L,
+        step_offset,
         M_MODES: tl.constexpr,
         dt_step: tl.constexpr,
         z0_init: tl.constexpr,
@@ -456,7 +457,7 @@ if HAS_TRITON:
             eps_cp = (two_r_sphi * sin_d) / (one_plus_r2 + two_r_cphi * cos_d)
 
             # 3. Unconditionally Stable Semi-Implicit Sakharov-Boltzmann Rate Equations
-            t_phys = tl.full((), 1.0, dtype=ACC) * t * dt_v
+            t_phys = tl.full((), 1.0, dtype=ACC) * (step_offset + t) * dt_v
             z_t = z0_v + dz_rate * t_phys
             if FP64:
                 ez = tld.exp(-z_t)
@@ -516,6 +517,7 @@ if HAS_TRITON:
         GRLoop_ptr, GKDecay_ptr, GDzRate_ptr, GAlphaSrc_ptr,
         stride_b, stride_l, stride_bm,
         L,
+        step_offset,
         M_MODES: tl.constexpr,
         dt_step: tl.constexpr,
         z0_init: tl.constexpr,
@@ -672,7 +674,7 @@ if HAS_TRITON:
             inv_dcp = 1.0 / (one_plus_r2 + two_r_cphi * cos_d)
             eps_cp = (two_r_sphi * sin_d) * inv_dcp
 
-            t_phys = tl.full((), 1.0, dtype=ACC) * t * dt_v
+            t_phys = tl.full((), 1.0, dtype=ACC) * (step_offset + t) * dt_v
             z_t = z0_v + dz_rate * t_phys
             if FP64:
                 ez = tld.exp(-z_t)
@@ -1073,7 +1075,8 @@ if HAS_TORCH:
             self.weight = nn.Parameter(torch.ones(dim))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            norm_x = x.to(torch.float32)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            norm_x = x.to(acc_dtype)
             rms = torch.rsqrt(norm_x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (norm_x * rms).to(x.dtype) * self.weight
 
@@ -1376,6 +1379,7 @@ if HAS_TORCH:
         gamma_spin: float,
         eps_phase: float,
         beta_chem: float,
+        step_offset: int = 0,
     ) -> Tuple[torch.Tensor, ...]:
         """Exact differentiable PyTorch reference for Chiral SU(2) + Sakharov-Boltzmann."""
         B, L, M = in_lr.shape
@@ -1440,7 +1444,7 @@ if HAS_TORCH:
             sin_d = c_im * inv_r
             eps_cp = (two_r_sp * sin_d) / (one_p_r2 + two_r_cp * cos_d)
 
-            z_t = z0_init + dz * (float(t) * dt_step)
+            z_t = z0_init + dz * (float(step_offset + t) * dt_step)
             ez = torch.exp(-z_t)
             z1 = 1.0 + z_t
             y_eq = z1 * torch.sqrt(z1) * ez
@@ -1507,12 +1511,16 @@ if HAS_TORCH:
             gamma_spin: float,
             eps_phase: float,
             beta_chem: float,
+            step_offset: int = 0,
         ) -> Tuple[torch.Tensor, ...]:
             ctx.dt_step = float(dt_step)
             ctx.z0_init = float(z0_init)
             ctx.gamma_spin = float(gamma_spin)
             ctx.eps_phase = float(eps_phase)
             ctx.beta_chem = float(beta_chem)
+            ctx.step_offset = int(step_offset)
+            if ctx.step_offset < 0:
+                raise ValueError(f"step_offset must be non-negative (got {ctx.step_offset}).")
 
             if HAS_TRITON and in_lr.is_cuda:
                 B, L, M = in_lr.shape
@@ -1560,6 +1568,7 @@ if HAS_TORCH:
                     o_lr, o_li, o_rr, o_ri,
                     lr_t, li_t, rr_t, ri_t, yx_t, yb_t,
                     L * M, M, M, L,
+                    ctx.step_offset,
                     M_MODES=M, dt_step=ctx.dt_step, z0_init=ctx.z0_init,
                     gamma_spin=ctx.gamma_spin, eps_phase=ctx.eps_phase,
                     beta_chem=ctx.beta_chem, BLOCK_M=block_m, ACC=tl_acc, FP64=is_fp64,
@@ -1581,7 +1590,7 @@ if HAS_TORCH:
                     omega_bar, delta_p, mass_m, phi_cp,
                     r_loop, k_decay, dz_rate, alpha_src,
                     ctx.dt_step, ctx.z0_init, ctx.gamma_spin,
-                    ctx.eps_phase, ctx.beta_chem,
+                    ctx.eps_phase, ctx.beta_chem, ctx.step_offset,
                 )
             ctx.save_for_backward(
                 in_lr, in_li, in_rr, in_ri,
@@ -1650,6 +1659,7 @@ if HAS_TORCH:
                     grad_om, grad_dp, grad_mm, grad_ph,
                     grad_rl, grad_kd, grad_dz, grad_as,
                     L * M, M, M, L,
+                    ctx.step_offset,
                     M_MODES=M, dt_step=ctx.dt_step, z0_init=ctx.z0_init,
                     gamma_spin=ctx.gamma_spin, eps_phase=ctx.eps_phase,
                     beta_chem=ctx.beta_chem, BLOCK_M=block_m, ACC=tl_acc, FP64=is_fp64,
@@ -1661,7 +1671,7 @@ if HAS_TORCH:
                     grad_mm.to(mm_c.dtype), grad_ph.to(ph_c.dtype),
                     grad_rl.to(rl_c.dtype), grad_kd.to(kd_c.dtype),
                     grad_dz.to(dz_c.dtype), grad_as.to(as_c.dtype),
-                    None, None, None, None, None,
+                    None, None, None, None, None, None,
                 )
 
             saved = ctx.saved_tensors
@@ -1670,11 +1680,11 @@ if HAS_TORCH:
                 outs = _chiral_boltzmann_pytorch_reference(
                     *inputs,
                     ctx.dt_step, ctx.z0_init, ctx.gamma_spin,
-                    ctx.eps_phase, ctx.beta_chem,
+                    ctx.eps_phase, ctx.beta_chem, ctx.step_offset,
                 )
                 loss = sum((o * g).sum() for o, g in zip(outs, grad_outputs) if g is not None)
                 grads = torch.autograd.grad(loss, inputs, allow_unused=True)
-            return (*grads, None, None, None, None, None)
+            return (*grads, None, None, None, None, None, None)
 
 
     class ChiralBoltzmannBaryogenesisBlock(nn.Module):
@@ -1727,6 +1737,7 @@ if HAS_TORCH:
             drive = self.in_proj(x).view(B, L, M, 4)
             in_lr, in_li, in_rr, in_ri = drive.unbind(dim=-1)
 
+            step_offset = 0
             if state is None:
                 z_bm = torch.zeros((B, M), device=x.device, dtype=x.dtype)
                 z0 = self.config.z0_init
@@ -1734,8 +1745,27 @@ if HAS_TORCH:
                 lr0, li0, rr0, ri0 = z_bm, z_bm, z_bm, z_bm
                 yx0 = torch.full((B, M), yeq0, device=x.device, dtype=x.dtype)
                 yb0 = z_bm
-            else:
+            elif len(state) == 6:
                 lr0, li0, rr0, ri0, yx0, yb0 = state
+            elif len(state) == 7:
+                lr0, li0, rr0, ri0, yx0, yb0, step_tensor = state
+                if not isinstance(step_tensor, torch.Tensor) or step_tensor.numel() != 1:
+                    raise ValueError(
+                        "ChiralBoltzmann step_tensor must be a single-element integer tensor."
+                    )
+                if step_tensor.dtype not in (
+                    torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8
+                ):
+                    raise ValueError(
+                        f"ChiralBoltzmann step_tensor must have integer dtype (got {step_tensor.dtype})."
+                    )
+                step_offset = int(step_tensor.detach().reshape(-1)[0].item())
+                if step_offset < 0:
+                    raise ValueError(f"step_offset must be non-negative (got {step_offset}).")
+            else:
+                raise ValueError(
+                    f"Expected ChiralBoltzmann state tuple of length 6 or 7 (got {len(state)})."
+                )
 
             r_loop = 0.85 * torch.sigmoid(self.r_loop_raw)
             k_decay = F.softplus(self.k_decay_raw)
@@ -1747,7 +1777,7 @@ if HAS_TORCH:
                 self.omega_bar, self.delta_p, self.mass_m, self.phi_cp,
                 r_loop, k_decay, dz_rate, self.alpha_src,
                 self.config.dt_step, self.config.z0_init, self.gamma_spin,
-                self.config.eps_phase, self.config.beta_chem,
+                self.config.eps_phase, self.config.beta_chem, step_offset,
             )
             chiral_out = torch.stack([o_lr, o_li, o_rr, o_ri], dim=-1).reshape(B, L, D)
             out = self.out_norm(x + self.out_proj(chiral_out))
@@ -1760,9 +1790,11 @@ if HAS_TORCH:
                     "terminal_heavy_boson_yx": float(yxt.mean().item()),
                     "chiral_lr_imbalance": float(((n_l - n_r) / (n_l + n_r + 1e-8)).item()),
                     "mean_phi_cp": float(self.phi_cp.mean().item()),
+                    "step_offset": step_offset + L,
                 }
             if return_state:
-                return out, (lrt, lit, rrt, rit, yxt, ybt), diagnostics
+                next_step = torch.tensor([step_offset + L], dtype=torch.int64, device=x.device)
+                return out, (lrt, lit, rrt, rit, yxt, ybt, next_step), diagnostics
             return out, diagnostics
 
 

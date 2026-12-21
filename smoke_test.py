@@ -48,6 +48,7 @@ WPDU_MODULES = (
     "schrodinger_wpdu_operators.compositional_synergy_operator",
     "schrodinger_wpdu_operators.snn_lnn_hybrid_operator",
     "schrodinger_wpdu_operators.riemannian_msa_diagnostics",
+    "schrodinger_wpdu_operators.cross_modal_semigroup",
 )
 SUBMODULES = [
     *WPDU_MODULES,
@@ -98,7 +99,7 @@ SUBMODULES = [
     "payload.viral_spatial",
     "payload.viral_channels",
 ]
-# 全部算子模块（编排层已于 2026-11-10 删除，按子包目录组织的全部 51 个算子/内核模块）
+# 全部算子模块（编排层已于 2026-11-10 删除，按子包目录组织的全部 52 个算子/内核模块）
 STANDALONE = list(SUBMODULES)
 
 RESULTS: list[tuple[str, bool, str]] = []
@@ -234,7 +235,7 @@ def test_no_silent_skips():
 
 
 def test_module_isolation():
-    """51 个算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
+    """52 个算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
 
     payload、spin_chirality、schrodinger_wpdu_operators 分别按模块族拷贝。
     """

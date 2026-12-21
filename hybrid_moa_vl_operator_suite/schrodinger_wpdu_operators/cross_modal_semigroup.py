@@ -23,6 +23,7 @@ architecture:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,8 +67,8 @@ class InfoState:
 
     def __post_init__(self) -> None:
         """Validate basic physical invariants on construction."""
-        if self.dt < 0.0:
-            msg = f"InfoState.dt must be non-negative (got {self.dt})."
+        if not math.isfinite(self.dt) or self.dt < 0.0:
+            msg = f"InfoState.dt must be finite and non-negative (got {self.dt})."
             raise ValueError(msg)
         if self.state.ndim != 1:
             msg = f"InfoState.state must be 1D (got shape {self.state.shape})."
@@ -84,10 +85,32 @@ class CrossModalSemigroupConfig:
     rank_tol: float = 1e-12
     fiber_floor: float = 1e-6
 
+    def __post_init__(self) -> None:
+        """Validate dimension, finite time step, non-negative rate, and thresholds."""
+        if (
+            not isinstance(self.shared_dim, int)
+            or isinstance(self.shared_dim, bool)
+            or self.shared_dim <= 0
+        ):
+            msg = f"shared_dim must be a positive int (got {self.shared_dim!r})."
+            raise ValueError(msg)
+        for name, value in (
+            ("dt", self.dt),
+            ("lindblad_gamma", self.lindblad_gamma),
+            ("rank_tol", self.rank_tol),
+            ("fiber_floor", self.fiber_floor),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                msg = f"{name} must be finite and non-negative (got {value})."
+                raise ValueError(msg)
+
 
 def _validate_nonneg_dt(dt: float, name: str = "dt") -> None:
-    if dt < 0.0:
-        msg = f"{name} must be non-negative to prevent dissipative blowup (got {dt})."
+    if not math.isfinite(dt) or dt < 0.0:
+        msg = (
+            f"{name} must be finite and non-negative to prevent dissipative blowup "
+            f"(got {dt})."
+        )
         raise ValueError(msg)
 
 
@@ -114,6 +137,8 @@ def adapt_continuous_field_to_info_state_np(
     """
     _validate_nonneg_dt(dt)
     flat = np.asarray(field_2d, dtype=np.float64).reshape(-1)
+    if not np.isfinite(flat).all():
+        raise ValueError("field_2d must contain only finite values.")
     shared = (np.asarray(shared_proj, dtype=np.float64) @ flat).astype(np.complex128)
     fiber = (
         np.asarray(private_proj, dtype=np.float64) @ flat
@@ -150,11 +175,13 @@ def adapt_discrete_event_to_info_state_np(
 
     """
     _validate_nonneg_dt(dt)
-    p = np.clip(
-        np.asarray(event_probs, dtype=np.float64).reshape(-1),
-        prob_clip,
-        1.0 - prob_clip,
-    )
+    if not (math.isfinite(prob_clip) and 0.0 < prob_clip < 0.5):
+        msg = f"prob_clip must be finite and in (0, 0.5) (got {prob_clip})."
+        raise ValueError(msg)
+    raw_probs = np.asarray(event_probs, dtype=np.float64).reshape(-1)
+    if not np.isfinite(raw_probs).all():
+        raise ValueError("event_probs must contain only finite values.")
+    p = np.clip(raw_probs, prob_clip, 1.0 - prob_clip)
     amp = np.sqrt(p)
     shared = (np.asarray(shared_proj, dtype=np.float64) @ amp).astype(np.complex128)
     fiber = (
@@ -252,8 +279,8 @@ def semigroup_dissipate_np(
     """
     step_dt = info_state.dt if dt is None else float(dt)
     _validate_nonneg_dt(step_dt)
-    if gamma < 0.0:
-        msg = f"Dissipation rate gamma must be non-negative (got {gamma})."
+    if not math.isfinite(gamma) or gamma < 0.0:
+        msg = f"Dissipation rate gamma must be finite and non-negative (got {gamma})."
         raise ValueError(msg)
 
     psi = info_state.state.astype(np.complex128)
@@ -362,14 +389,33 @@ def cross_modal_align_loss_np(
 
     Uses ``common_subspace_spectral_ratio_np`` so alignment on the shared base
     space is strictly invariant under independent positive metric scalings.
+    Note: ``fiber_collapse_penalty`` only guards total squared energy against
+    ``fiber_floor`` (non-zero norm); inspect ``fiber_var_a`` / ``fiber_var_b``
+    separately when checking variance across samples.
     """
-    d_sr, rank_a, rank_b = common_subspace_spectral_ratio_np(
+    d_sr, common_rank, rank_mismatch = common_subspace_spectral_ratio_np(
         metric_a,
         metric_b,
         rank_tol=rank_tol,
     )
+    g1 = np.asarray(metric_a, dtype=np.float64)
+    g2 = np.asarray(metric_b, dtype=np.float64)
+    evals1 = np.linalg.eigvalsh(0.5 * (g1 + g1.T))
+    evals2 = np.linalg.eigvalsh(0.5 * (g2 + g2.T))
+    rank_a = int(np.sum(evals1 > rank_tol * float(np.max(evals1))))
+    rank_b = int(np.sum(evals2 > rank_tol * float(np.max(evals2))))
     fiber_energy_a = float(np.sum(np.abs(fiber_a) ** 2)) if fiber_a is not None else 0.0
     fiber_energy_b = float(np.sum(np.abs(fiber_b) ** 2)) if fiber_b is not None else 0.0
+    fiber_var_a = (
+        float(np.mean(np.var(fiber_a, axis=0)))
+        if fiber_a is not None and np.asarray(fiber_a).ndim >= 2
+        else (float(np.var(fiber_a)) if fiber_a is not None else 0.0)
+    )
+    fiber_var_b = (
+        float(np.mean(np.var(fiber_b, axis=0)))
+        if fiber_b is not None and np.asarray(fiber_b).ndim >= 2
+        else (float(np.var(fiber_b)) if fiber_b is not None else 0.0)
+    )
     penalty_a = (
         float(max(0.0, fiber_floor - fiber_energy_a)) if fiber_a is not None else 0.0
     )
@@ -378,10 +424,14 @@ def cross_modal_align_loss_np(
     )
     return {
         "d_sr_shared": float(d_sr),
+        "common_rank": float(common_rank),
+        "rank_mismatch": float(rank_mismatch),
         "rank_a": float(rank_a),
         "rank_b": float(rank_b),
         "fiber_energy_a": fiber_energy_a,
         "fiber_energy_b": fiber_energy_b,
+        "fiber_var_a": fiber_var_a,
+        "fiber_var_b": fiber_var_b,
         "fiber_collapse_penalty": penalty_a + penalty_b,
         "total_loss": float(d_sr) + penalty_a + penalty_b,
     }
@@ -408,21 +458,63 @@ if HAS_TORCH:
             dt: float | None = None,
         ) -> tuple[Any, Any]:
             """Apply skew-symmetric matrix-exp evolution, convex mixing, and damping."""
-            step_dt = self.config.dt if dt is None else float(dt)
-            if step_dt < 0.0:
-                msg = f"dt must be non-negative (got {step_dt})."
+            if state_a.shape != state_b.shape:
+                msg = (
+                    "Shared state shapes must match for cross-modal mixing "
+                    f"(got {tuple(state_a.shape)} vs {tuple(state_b.shape)})."
+                )
                 raise ValueError(msg)
-            ha = 0.5 * (self.skew_a - self.skew_a.transpose(-1, -2))
-            hb = 0.5 * (self.skew_b - self.skew_b.transpose(-1, -2))
-            ua = torch.matrix_exp(step_dt * ha)
-            ub = torch.matrix_exp(step_dt * hb)
-            ea = state_a @ ua.transpose(-1, -2)
-            eb = state_b @ ub.transpose(-1, -2)
-            w = torch.sigmoid(self.mix_logit)
-            ma = (1.0 - w) * ea + w * eb
-            mb = w * ea + (1.0 - w) * eb
-            damp = float(np.exp(-self.config.lindblad_gamma * step_dt))
-            return damp * ma, damp * mb
+            if state_a.ndim < 1 or state_a.shape[-1] != self.config.shared_dim:
+                msg = (
+                    f"Expected trailing dimension {self.config.shared_dim} "
+                    f"(got shape {tuple(state_a.shape)})."
+                )
+                raise ValueError(msg)
+            if not (state_a.is_floating_point() and state_b.is_floating_point()):
+                msg = (
+                    "CrossModalSemigroupLayer only supports real floating-point inputs "
+                    f"(got {state_a.dtype} and {state_b.dtype})."
+                )
+                raise ValueError(msg)
+            step_dt = self.config.dt if dt is None else float(dt)
+            if not math.isfinite(step_dt) or step_dt < 0.0:
+                msg = f"dt must be finite and non-negative (got {step_dt})."
+                raise ValueError(msg)
+            gamma = float(self.config.lindblad_gamma)
+            if not math.isfinite(gamma) or gamma < 0.0:
+                msg = f"lindblad_gamma must be finite and non-negative (got {gamma})."
+                raise ValueError(msg)
+            out_dtype = torch.promote_types(state_a.dtype, state_b.dtype)
+            param_dtype = torch.promote_types(
+                self.skew_a.dtype,
+                torch.promote_types(self.skew_b.dtype, self.mix_logit.dtype),
+            )
+            promoted = torch.promote_types(out_dtype, param_dtype)
+            compute_dtype = torch.float64 if promoted == torch.float64 else torch.float32
+            with torch.amp.autocast(device_type=state_a.device.type, enabled=False):
+                sa = state_a.to(compute_dtype)
+                sb = state_b.to(compute_dtype)
+                skew_a = self.skew_a.to(compute_dtype)
+                skew_b = self.skew_b.to(compute_dtype)
+                mix_logit = self.mix_logit.to(compute_dtype)
+                ha = 0.5 * (skew_a - skew_a.transpose(-1, -2))
+                hb = 0.5 * (skew_b - skew_b.transpose(-1, -2))
+                ua = torch.matrix_exp(step_dt * ha)
+                ub = torch.matrix_exp(step_dt * hb)
+                ea = sa @ ua.transpose(-1, -2)
+                eb = sb @ ub.transpose(-1, -2)
+                # Keep-weight convention aligned with butterfly_cascade_apply_np / semigroup_mix_np:
+                # w = sigmoid(mix_logit) retains each modality's own state; (1 - w) swaps.
+                w = torch.sigmoid(mix_logit)
+                ma = w * ea + (1.0 - w) * eb
+                mb = (1.0 - w) * ea + w * eb
+                damp = float(np.exp(-gamma * step_dt))
+                out_a = (damp * ma).to(out_dtype)
+                out_b = (damp * mb).to(out_dtype)
+            if not (torch.isfinite(out_a).all() and torch.isfinite(out_b).all()):
+                msg = "CrossModalSemigroupLayer produced non-finite output."
+                raise ValueError(msg)
+            return out_a, out_b
 else:
 
     class CrossModalSemigroupLayer:  # type: ignore[no-redef]

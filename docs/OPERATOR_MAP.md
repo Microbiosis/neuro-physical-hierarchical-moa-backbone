@@ -1,6 +1,6 @@
 # 算子清单与区分
 
-本包共 **51 个算子/内核模块**（外加 1 个五维审计文件、27 个 `__init__.py` 与 1 个 `__main__.py`，组织为 26 个子包，合计 80 个 `.py`，**70,494 行**），包导出 **520 个符号**，内含 **167 个 `@triton.jit` 定义**。各条目的实际变更与验收方式见[算子问题清单](OPERATOR_ISSUES.md)。
+本包共 **52 个算子/内核模块**（外加 1 个五维审计文件、27 个 `__init__.py` 与 1 个 `__main__.py`，组织为 26 个子包，合计 81 个 `.py`，**71,588 行**），包导出 **531 个符号**，内含 **168 个 `@triton.jit` 定义**。各条目的实际变更与验收方式见[算子问题清单](OPERATOR_ISSUES.md)。
 
 编排层 `unified_hybrid_moa_architecture.py` 已于 2026-11-10 删除，**各算子/族按独立子目录组织，跨族零依赖**，可单模块（或 `payload/`、`spin_chirality/` 整族）拷出独立运行，也可通过包顶层或规范子包路径自行组合。
 
@@ -16,12 +16,12 @@
 
 | 文件 | 行数 | 旧类机制 → 新第一性原理块 |
 |---|---|---|
-| `baryogenesis_parity_operators/baryogenesis_parity_operators.py` | 2,351 | 宇称破缺 / Sphaleron → **`ChiralBoltzmannBaryogenesisBlock`**（Sakharov 手性 Boltzmann 输运） |
-| `supermembrane_spacetime_operators/supermembrane_spacetime_operators.py` | 2,471 | 11D 超膜 DBI / RSKK → **`SymplecticRelativisticBraneBlock`**（相对论 DBI 膜辛 Störmer-Verlet） |
-| `quantum_tidal_operators/quantum_tidal_operators.py` | 2,398 | WKB 隧穿 / 潮汐张量 → **`SplitStepSchrodingerTidalBlock`**（1+1D 含时 Schrödinger 二阶 Strang 幺正分裂步） |
+| `baryogenesis_parity_operators/baryogenesis_parity_operators.py` | 2,385 | 宇称破缺 / Sphaleron → **`ChiralBoltzmannBaryogenesisBlock`**（Sakharov 手性 Boltzmann 输运；含 7 元组流式步数续算） |
+| `supermembrane_spacetime_operators/supermembrane_spacetime_operators.py` | 2,474 | 11D 超膜 DBI / RSKK → **`SymplecticRelativisticBraneBlock`**（相对论 DBI 膜辛 Störmer-Verlet） |
+| `quantum_tidal_operators/quantum_tidal_operators.py` | 2,414 | WKB 隧穿 / 潮汐张量 → **`SplitStepSchrodingerTidalBlock`**（1+1D 含时 Schrödinger 二阶 Strang 幺正分裂步） |
 | `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 2,302 | DQI 块门控 / 1/R(ε) → **`LindbladBlochResourceBlock`**（CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） |
 | `spinal_cord_pathway_operators/spinal_cord_pathway_operators.py` | 2,213 | 背角门控 / Renshaw → **`SpinalCPGReflexODEBlock`**（5 态 Matsuoka 半中枢 CPG + Ia + Renshaw + PAD ETD2-RK） |
-| `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 2,378 | Pyragas 时滞 / 混沌轴 → **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE） |
+| `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 2,579 | Pyragas 时滞 / 混沌轴 → **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE；含 3D 历史窗口续算） |
 | `dissociative_trauma_neuro_operators/dissociative_trauma_neuro_operators.py` | 1,994 | Lanius 双模 / DPDR → **`CorticolimbicBistableMemoryBlock`**（Wilson-Cowan 双稳态 $(A,C,S)$ + 4 隔室记忆） |
 
 ## A2  旧版潜锚点注意力（R≪L）／ 新版第一性原理动力学与隐式不动点（3 个）
@@ -30,8 +30,8 @@
 
 | 文件 | 行数 | 旧类机制 → 新第一性原理块 |
 |---|---|---|
-| `vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py` | 2,712 | 真空 ZPE / Casimir / Schwinger → **`GaussianQuantumOpticsZPEBlock`**（$Sp(2,\mathbb{R})$ 辛压缩协方差演化） |
-| `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | 2,315 | SHY / 类淋巴 / SWR / PGO → **`WakeSleepConsolidationOp`**（CA3 快记忆 + 生成梦境回放 CLS 持续学习） |
+| `vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py` | 2,729 | 真空 ZPE / Casimir / Schwinger → **`GaussianQuantumOpticsZPEBlock`**（$Sp(2,\mathbb{R})$ 辛压缩协方差演化） |
+| `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | 2,325 | SHY / 类淋巴 / SWR / PGO → **`WakeSleepConsolidationOp`**（CA3 快记忆 + 生成梦境回放 CLS 持续学习） |
 | `cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py` | 3,347 | Tri-ISA CPU + SIMT GPU → **`ImplicitFixedPointRooflineBlock`**（SRAM 2D Newton 不动点 + $O(1)$ IFT + 实时 Roofline） |
 
 ## B   递推状态 / 不动点（1 个）
@@ -89,7 +89,7 @@
 
 | 文件 | 行数 | 机制 |
 |---|---|---|
-| `moa_operators/moa_operators.py` | 2,391 | 跨模态 VL 融合 + 块稀疏 FlashAttention + MoE 路由 |
+| `moa_operators/moa_operators.py` | 2,414 | 跨模态 VL 融合 + 块稀疏 FlashAttention + MoE 路由（支持可选 `max_cache_len` 硬上限） |
 
 ## Triton 内核实现与模拟器（1 个）
 
@@ -106,11 +106,11 @@
 
 | 文件 | 行数 | 机制 |
 |---|---|---|
-| `physical_wave_dynamics_operators/physical_wave_dynamics_operators.py` | 3,001 | Schwinger 波包 / 辛谐振 / 反应扩散 / DBI 膜（5 个 `nn.Module`，12 核全接线） |
-| `high_order_pde_ode_megakernels/high_order_pde_ode_megakernels.py` | 3,177 | Störmer-Verlet / CN-IMEX / RK2 / DBI（5 个 `nn.Module`，12 核全接线 + Roofline） |
-| `adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py` | 3,045 | $O(\sqrt{L}\cdot D)$ 分段检查点伴随（4 个 `nn.Module`，12 核全接线） |
-| `distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py` | 2,124 | Ring/Ulysses 序列并行伴随交接（`DistributedSequenceParallelModule` + 真实 `torch.distributed`，8 核全接线） |
-| `deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py` | 2,388 | 真实 $1/N$ ZeRO-3 分片 + SP P2P + 原生 GPU Triton 前反向（8 核全接线） |
+| `physical_wave_dynamics_operators/physical_wave_dynamics_operators.py` | 3,062 | Schwinger 波包 / 辛谐振 / 反应扩散 / DBI 膜（5 个 `nn.Module`，12 核全接线；NumPy 缓存快照与 `forward_with_context`） |
+| `high_order_pde_ode_megakernels/high_order_pde_ode_megakernels.py` | 3,238 | Störmer-Verlet / CN-IMEX / RK2 / DBI（5 个 `nn.Module`，12 核全接线 + Roofline；NumPy 缓存快照与 `forward_with_context`） |
+| `adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py` | 3,106 | $O(\sqrt{L}\cdot D)$ 分段检查点伴随（4 个 `nn.Module`，12 核全接线；NumPy 缓存快照与 `forward_with_context`） |
+| `distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py` | 2,187 | Ring/Ulysses 序列并行伴随交接（`DistributedSequenceParallelModule` + 真实 `torch.distributed`，8 核全接线；NumPy 缓存快照与 `forward_with_context`） |
+| `deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py` | 2,542 | 真实 $1/N$ ZeRO-3 分片 + SP P2P + 原生 GPU Triton 前反向（8 核全接线） |
 
 ## 扩展模型（不参与独立性分析）（16 个）
 
@@ -118,7 +118,7 @@
 
 | 文件 | 行数 | 机制 |
 |---|---|---|
-| `llm_hierarchy_operators/llm_hierarchy_operators.py` | 3,135 | 完整 LLM 计算层次六算子 × 六空间、零拷贝 5D GQA、静态 KV-Cache $O(1)$ 解码、14 个 `@triton.jit` 核（含**零原子 FlashAttention-2 分裂反向 `_flash_bwd_dq`/`_flash_bwd_dkv`**） |
+| `llm_hierarchy_operators/llm_hierarchy_operators.py` | 3,285 | 完整 LLM 计算层次六算子 × 六空间、零拷贝 5D GQA、静态 KV-Cache $O(1)$ 解码、掩码校验与带掩码批量 `generate()`、全真 bool 掩码保留 FlashAttention、14 个 `@triton.jit` 核 |
 | `spin_chirality/operator.py` | 3,886 | 4 分量 Dirac 旋量单粒子传播子：真 SU(2) 手性规范（`"protocol"` / `"generator"` + 二阶 Strang 分裂）、零轴光滑指数 `su2_exp`、时变序列传播 `forward_sequence`、实数等变包装 `RealSpinChiralityOperator` 与闭式 `fit_chiral_procrustes` / `fit_su2_procrustes`；P1–P45 物理自检（最大残差 ≤ 9.58e-07）|
 | `spin_chirality/lattice4d.py` | 409 | 3+1 维格点指标（P17）：FLSG 单瞬子背景的 Wilson–Dirac 指标（FFT–Schur 惯性法）；需 scipy |
 | `spin_chirality/lattice1d.py` | 402 | 1+1D 色散/费米子倍增、Jackiw–Rebbi 畴壁零模、Peierls 规范场、海手征荷与 Landau–Zener 对产生（P22/P23/P25/P26/P28/P30） |
@@ -138,9 +138,9 @@
 ---
 
 <a id="wpdu"></a>
-## 薛定谔波粒对偶算子族（5 个模块）
+## 薛定谔波粒对偶算子族（6 个模块）
 
-这五个模块按子包隔离，每个模块都有单独的数值自检。下表列出主要入口。
+这六个模块按子包隔离，每个模块都有单独的数值自检。下表列出主要入口。
 
 | 文件 | 行数 | 参考计算 | 训练或诊断入口 | 适用范围 |
 |---|---:|---|---|---|
@@ -149,6 +149,7 @@
 | `schrodinger_wpdu_operators/compositional_synergy_operator.py` | 1,182 | `compositional_synergy_step_np` | `CompositionalSynergyBlock` | 幺正演化、双随机混合、四种耗散模式和逐位置读出。随机轨迹的分支选择不参与求导 |
 | `schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py` | 664 | `snn_lnn_hybrid_rollout_np` | `SNNLNNHybridBlock` | 硬门静默样本跳过稠密投影，输出每个时间前缀的能量不超过对应输入 |
 | `schrodinger_wpdu_operators/riemannian_msa_diagnostics.py` | 651 | `pullback_metric_np` | `PullbackMSADiagnostic` | 对实输入的复输出同时计入实部和虚部，广义特征值仅依赖 NumPy |
+| `schrodinger_wpdu_operators/cross_modal_semigroup.py` | 526 | `semigroup_step_np` | `CrossModalSemigroupLayer` | 跨模态 `U → D → Φ` 半群闭包与对齐度量；强制配对形状、FP32+ 矩阵指数、保留权重符号对齐、独立单边秩/方差与有限非负校验 |
 
 ## 三个正交分类维度
 
@@ -162,12 +163,13 @@
 
 ### 2. Triton 定义与调用位置
 
-按 Python 抽象语法树逐模块统计，整个算子包共有 167 个 `@triton.jit` 定义。其中 116 个在所属模块内有 `kernel[grid](...)` 形式的启动点，49 个仅有直接调用，另有 2 个未见调用。该统计只说明源码中存在对应调用，不能替代硬件运行验证。
+按 Python 抽象语法树逐模块统计，整个算子包共有 168 个 `@triton.jit` 定义。其中 116 个在所属模块内有 `kernel[grid](...)` 形式的启动点，50 个仅有直接调用，另有 2 个未见调用。该统计只说明源码中存在对应调用，不能替代硬件运行验证。
 
 | 定义数 | 模块（定义数 / 有调用的定义数） |
 |---|---|
 | 14 | `llm_hierarchy`（14/13 接线；保留旧向后兼容 `_flash_bwd_kernel`，运行时走零原子分裂反向 `_flash_bwd_dq`/`_flash_bwd_dkv`） |
-| 12 | `quantum_resource`（12/12）、`physical_wave_dynamics`（12/12）、`high_order_pde_ode`（12/12）、`adaptive_checkpointed_adjoint`（12/12） |
+| 13 | `quantum_resource`（13/13，含直接调用辅助函数 `_qrp_sinc`） |
+| 12 | `physical_wave_dynamics`（12/12）、`high_order_pde_ode`（12/12）、`adaptive_checkpointed_adjoint`（12/12） |
 | 9 | `spinal_cord`（9/9）、`dissociative_trauma`（9/9）、`tulpa`（9/9） |
 | 8 | `cpu_gpu_bootstrap`（8/8）、`neuro_nonlinear`（8/8）、`distributed_sequence_parallel`（8/8）、`deepspeed_megatron_plugin`（8/8） |
 | 6 | `quantum_tidal`（6/6）、`supermembrane`（6/6） |
@@ -198,4 +200,4 @@
 - **E 1 个 + Triton 验证器 1 个**：`moa_operators`（块稀疏 FlashAttention + 跨模态 VL 融合）与 `moa_triton_kernels`。
 - **基础设施 5 个 + 扩展模型 16 个**：5 个基础设施模块全部具备可微 `nn.Module` 与实装 Triton 核；16 个扩展模型覆盖完整 LLM 层次与自旋手性 P1–P45 格点规范验证层。
 
-> 审计口径：`audit/operator_independence_verification.py` 的 **Dimension I 文件隔离覆盖全部 51 个算子/内核模块**（审计脚本自身不在其列表内，且 `spin_chirality/` 15 个模块、`payload/` 9 个模块和 `schrodinger_wpdu_operators/` 5 个模块各自按整族拷贝），**第二至第五维在 14 路算子上测量表示、梯度、固定扰动和合成目标恢复**（扩展模型与基础设施不参与，因为它们没有统一的参数化接口）。
+> 审计口径：`audit/operator_independence_verification.py` 的 **Dimension I 文件隔离覆盖全部 52 个算子/内核模块**（审计脚本自身不在其列表内，且 `spin_chirality/` 15 个模块、`payload/` 9 个模块和 `schrodinger_wpdu_operators/` 6 个模块各自按整族拷贝），**第二至第五维在 14 路算子上测量表示、梯度、固定扰动和合成目标恢复**（扩展模型与基础设施不参与，因为它们没有统一的参数化接口）。

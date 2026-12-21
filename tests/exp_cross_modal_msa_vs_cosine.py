@@ -13,6 +13,8 @@ Controlled comparison (3 random seeds, identical capacity & Adam schedule):
    geometry alignment + private-fiber variance floor.
 
 All evaluation metrics are computed strictly on a held-out test split.
+Note: This script implements standalone NumPy analytic gradients and does not
+invoke ``CrossModalSemigroupLayer`` or ablate individual terms separately.
 """
 
 from __future__ import annotations

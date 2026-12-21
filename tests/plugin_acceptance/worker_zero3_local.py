@@ -1,13 +1,17 @@
-import os, sys, importlib.util
+import os, sys
+from pathlib import Path
 import torch
 import torch.distributed as dist
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from hybrid_moa_vl_operator_suite.deepspeed_megatron_physics_plugin import (
+    deepspeed_megatron_physics_plugin as m,
+)
+
 rank = int(os.environ["RANK"]); world = int(os.environ["WORLD_SIZE"])
 dist.init_process_group("gloo", rank=rank, world_size=world)   # CPU / gloo
-
-spec = importlib.util.spec_from_file_location("plugin_mod", "/workspace/plugin/ds_plugin_v10.py")
-m = importlib.util.module_from_spec(spec); sys.modules["plugin_mod"] = m
-spec.loader.exec_module(m)
 
 D = 8
 blk = m.HybridPhysicalMoABlock(d_model=D, seed=101)

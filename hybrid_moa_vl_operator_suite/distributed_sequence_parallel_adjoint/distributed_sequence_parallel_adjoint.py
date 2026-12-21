@@ -1721,6 +1721,23 @@ else:
 # ==============================================================================
 # 3. Multi-Rank Sequence Parallelism Engine (Ring & DeepStream Overlap Simulator)
 # ==============================================================================
+def _snapshot_ring_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
+    """Snapshot arrays and boundary state inside a ring chunk cache for safe reuse/interleaving."""
+    snap: Dict[str, Any] = {}
+    for k, v in cache.items():
+        if isinstance(v, np.ndarray):
+            snap[k] = v.copy()
+        elif isinstance(v, LocalPhysicalBoundaryState):
+            snap[k] = LocalPhysicalBoundaryState(
+                q_bound=v.q_bound.copy(),
+                p_bound=v.p_bound.copy(),
+                W_bound=v.W_bound.copy(),
+            )
+        else:
+            snap[k] = v
+    return snap
+
+
 class DistributedSequenceParallelEngine:
     """
     Multi-GPU Ring Sequence Parallelism & Adjoint State Machine Engine.
@@ -1792,22 +1809,18 @@ class DistributedSequenceParallelEngine:
             mod.oja_beta_raw.copy_(torch.from_numpy(self.oja_beta_raw).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
-    def forward(self, x: Any) -> Tuple[Any, List[Any]]:
-        """
-        Executes Ring forward across all N_ranks.
-        Dispatches `torch.Tensor` inputs to the real GPU/Triton Ring autograd engine;
-        preserves deterministic double-precision NumPy execution for `np.ndarray`.
-        """
+    def forward_with_context(
+        self, x: Any
+    ) -> Tuple[np.ndarray, List[LocalPhysicalBoundaryState], Dict[str, Any]]:
+        """Executes Ring forward on NumPy input and returns an isolated backward context."""
         if HAS_TORCH and isinstance(x, torch.Tensor):
-            mod = self.to_torch(device=x.device, dtype=x.dtype)
-            return mod(x, return_boundaries=True)
+            raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         x64 = np.asarray(x, dtype=np.float64)
         self._last_forward_caches = []
         self._last_forward_input_shape = None
         B, L, D = x64.shape
         if L % self.num_ranks != 0:
             raise ValueError(f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}")
-        self._last_forward_input_shape = x64.shape
         L_chunk = L // self.num_ranks
 
         u_global = x64[:, :, : self.dh]
@@ -1815,6 +1828,7 @@ class DistributedSequenceParallelEngine:
 
         y_chunks = []
         boundary_history = []
+        caches: List[Dict[str, Any]] = []
 
         # Initial boundary state on Rank 0
         curr_bound = LocalPhysicalBoundaryState(
@@ -1843,15 +1857,32 @@ class DistributedSequenceParallelEngine:
                 num_groups=self.num_groups,
             )
             y_chunks.append(y_chk)
-            self._last_forward_caches.append(cache)
+            caches.append(_snapshot_ring_cache(cache))
             # Boundary handoff to Rank (r + 1)
             curr_bound = term_state
 
+        self._last_forward_input_shape = x64.shape
+        self._last_forward_caches = caches
         y_global = np.concatenate(y_chunks, axis=1)
+        ctx = {"input_shape": x64.shape, "caches": caches}
+        return y_global, boundary_history, ctx
+
+    def forward(self, x: Any) -> Tuple[Any, List[Any]]:
+        """
+        Executes Ring forward across all N_ranks.
+        Dispatches `torch.Tensor` inputs to the real GPU/Triton Ring autograd engine;
+        preserves deterministic double-precision NumPy execution for `np.ndarray`.
+        """
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            mod = self.to_torch(device=x.device, dtype=x.dtype)
+            return mod(x, return_boundaries=True)
+        y_global, boundary_history, _ = self.forward_with_context(x)
         return y_global, boundary_history
 
     def backward(
-        self, dy: np.ndarray
+        self,
+        dy: np.ndarray,
+        ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
         """
         Simulates Ring reverse discrete adjoint sweep across all N_ranks.
@@ -1863,16 +1894,22 @@ class DistributedSequenceParallelEngine:
         B, L, D = dy64.shape
         if L % self.num_ranks != 0:
             raise ValueError(f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}")
-        if self._last_forward_input_shape is None or len(self._last_forward_caches) != self.num_ranks:
+        if ctx is None:
+            input_shape = self._last_forward_input_shape
+            caches = self._last_forward_caches
+        else:
+            input_shape = ctx.get("input_shape")
+            caches = ctx.get("caches", [])
+        if input_shape is None or len(caches) != self.num_ranks:
             raise ValueError("backward() requires a successful NumPy forward() with complete caches")
-        if dy64.shape != self._last_forward_input_shape:
+        if dy64.shape != input_shape:
             raise ValueError(
-                f"dy shape {dy64.shape} does not match forward input shape {self._last_forward_input_shape}"
+                f"dy shape {dy64.shape} does not match forward input shape {input_shape}"
             )
 
         L_chunk = L // self.num_ranks
         expected_chunk_shape = (B, L_chunk, self.dh)
-        for r, cache in enumerate(self._last_forward_caches):
+        for r, cache in enumerate(caches):
             u_chunk = cache.get("u_chunk")
             v_chunk = cache.get("v_chunk")
             if (
@@ -1896,7 +1933,7 @@ class DistributedSequenceParallelEngine:
 
         for r in range(self.num_ranks - 1, -1, -1):
             dy_chk = dy64[:, r * L_chunk : (r + 1) * L_chunk, :]
-            cache = self._last_forward_caches[r]
+            cache = caches[r]
 
             du_chk, dv_chk, outgoing_adj, rank_grads = integrate_local_chunk_backward_numpy(
                 dy_chk, curr_adj, cache

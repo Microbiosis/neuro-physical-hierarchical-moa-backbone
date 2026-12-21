@@ -1,7 +1,7 @@
 # 验证矩阵（2026-12-09 升级闭环版）
 
-本仓库 **51 个算子/内核模块**（外加 1 个五维审计脚本、27 个 `__init__.py` 与 1 个 `__main__.py`，分布于 26 个子包，合计 80 个 `.py`，**70,494 行**，
-本次启用 PyTorch 时导出 **520 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块、`payload/` 的 9 个模块和 `schrodinger_wpdu_operators/` 的 5 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，51 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了本次实测与 Lean 规格的对应关系。
+本仓库 **52 个算子/内核模块**（外加 1 个五维审计脚本、27 个 `__init__.py` 与 1 个 `__main__.py`，分布于 26 个子包，合计 81 个 `.py`，**71,588 行**，
+本次启用 PyTorch 时导出 **531 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块、`payload/` 的 9 个模块和 `schrodinger_wpdu_operators/` 的 6 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，52 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了历史实测与 Lean 规格的对应关系；2026-12-21 已完成 R01–R13 全部处置（R01–R10 修复、R11 明确诊断门边界、R12 清单与归档同步、R13 注释与边界声明；未伪造实验数据）。
 
 本表记录**各算子的自检覆盖与实测数值**，以及**哪些数字是实测、哪些是解析模型**。
 
@@ -31,23 +31,23 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（46/51 模块独立 import，520 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
-| 单元测试 | `python -B -m unittest discover -s tests -p "test_*.py" -v` | 覆盖半精度阈值、梯度差分、严格模式及隔离执行反例 |
-| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-20.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
-| 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin` | 半精度梯度、严格自检、隔离方式和子进程输出四组通过，未再发现反例 |
+| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（52/52 模块独立 import，531 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
+| 单元测试 | `python -B -m pytest -p no:cacheprovider -q tests` | **155 passed, 244 subtests passed**（收紧边界校验前全量）；新增 `test_tightened_boundary_guards` 后复跑 `test_round2_fixes.py` **23/23 passed**、`test_cross_modal_semigroup.py` **8/8 passed**、`worker_zero3_local.py` 双进程 **0** |
+| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-21.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
+| 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin --archive docs/operator_independence_2026-12-21.log` | 半精度梯度、严格自检、隔离方式和子进程输出四组通过，0 反例 |
 | P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
 | 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分均通过，最大差 `8.88e-16`，多卡待测 |
-| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-20.log)，源码摘要与 51 个路径核对通过 |
+| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-21.log)，归档 SHA256 `37fc14c7…`（源码摘要 `76c31738…`）与 52 个路径核对通过（`check_wpdu_archive.py` 拒绝 37/37 错误归档） |
 | 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，分片误差 0，连续两次更新最大绝对差 `1.735e-18` |
 | 自旋手性严格自检 | `python -B -m hybrid_moa_vl_operator_suite.spin_chirality --require-full` | 45 项通过，跳过 0 项，最大残差 `9.58e-07` |
 | NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | 8/8 通过 |
-| [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 80 个 Python 文件 | 167 个装饰定义，116 个有显式启动点，49 个仅有直接调用，2 个未见调用 |
+| [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 81 个 Python 文件 | 168 个装饰定义，116 个有显式启动点，50 个仅有直接调用，2 个未见调用 |
 
 ### 五维审计的两套口径
 
 | 维度 | 覆盖 | 结果 |
 |---|---|---|
-| 第一维 · 隔离 | 51 个实现模块 | 22 个单文件导入，29 个整族导入。42 个执行自检，9 个仅验证导入 |
+| 第一维 · 隔离 | 52 个实现模块 | 22 个单文件导入，30 个整族导入。43 个执行自检，9 个仅验证导入 |
 | 第二、三维 · 表示及梯度 | 14 路解析算子 | 两种矩阵秩均为 14，最大方差膨胀因子分别为 1.74 和 1.91 |
 | 第四维 · 固定扰动 | 逐路加 5 | 14 路最大绝对输出差的最小值 `8.1562e-02`，各路独立求值使非对角项恰为 0 |
 | 第五维 · 合成目标 | 四折逐路删减 | 完整模型 R² 为 0.9997，等权时 ΔR² 范围为 [+0.0284, +0.0479]。第 14 路零权重负对照为 `−8.61551986e-08` |
@@ -114,7 +114,7 @@
 | `tl.log1p` / `tl.math.log1p` | **不存在**（Triton 3.6 / 3.8 / 3.9）。用 `tl.log(1.0 + tl.exp(-tl.abs(x)))` |
 | `libdevice` 的 `exp/cos/sin` 吃 fp16 | **编译期 KeyError: triton.language.float16**。加 `FP64: tl.constexpr` / `ACC: tl.constexpr` 标志，仅低精度升 fp32；**fp32/fp64 必须保持原精度**，否则 1e-13 级断言会降到 fp32 而失败 |
 | **Triton 3.9 FP64 浮点常数截断** | 在核内用 Python 浮点与 `tl.constexpr` 相乘（如 `0.5 * DT_STEP` 且 `DT_STEP=0.20`）或传运行时标量会静默截断为 fp32（引入 `2.98e-09` 误差）。必须显式用 `tl.full((), DT_STEP, dtype=ACC)` 与 `tl.full((), 0.5 * DT_STEP, dtype=ACC)` 物化，实测误差精确归零 |
-| **`RMSNorm` FP64 累加截断** | 无条件 `x.to(torch.float32)` 会将 `1e-16` 差值在 fp32 舍入边界放大成 `2.38e-07` 跳变。应改为 `acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32` |
+| **`RMSNorm` FP64 累加截断** | 无条件 `x.to(torch.float32)` 会将 `1e-16` 差值在 fp32 舍入边界放大成 `2.38e-07` 跳变。已将 6 个领域模块（量子潮汐、超膜、真空涨落、旧睡眠、手征、皮层脊髓）统一改为 `acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32` |
 | 动态序列长度重编译卡顿 | 必须对序列长度与网格尺寸标量参数标注 `do_not_specialize=("L_SEQ", ...)` 并避免 `tl.static_range(0, L)` |
 | `tl.dot` 吃 fp64 | **不可用**（LLVM IR 层失败）。需在门控处排除 fp64 |
 | 循环体有 `if t > 0:` 分支 | 仅当循环需要编译期展开时用 `tl.static_range`；动态序列扫描应改用运行时 `for t in range(0, L_SEQ):` + 掩码或循环外首步初始化 |

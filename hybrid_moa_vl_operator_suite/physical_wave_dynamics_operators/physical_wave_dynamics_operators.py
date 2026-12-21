@@ -2292,6 +2292,10 @@ if HAS_TORCH:
                 y_total = y_total + torch.sigmoid(self.dbi_membrane_gate).to(x.dtype) * out_dbi
                 stages["dbi"] = out_dbi
 
+            # Diagnostic-only global shutdown gate: intentionally excluded from y_total,
+            # so kappa_shut_raw receives zero gradient from the main forward output.
+            # Attach an explicit auxiliary loss to stages["g_shut_tensor"] if training it,
+            # or exclude kappa_shut_raw from the main optimizer parameter groups.
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
             kappa_d = torch.nn.functional.softplus(self.kappa_shut_raw.to(acc_dt)) + self.config.eps_zpe
             e_ex = (x.to(acc_dt) ** 2).mean(dim=tuple(range(x.ndim)), keepdim=True)
@@ -2345,6 +2349,11 @@ class PhysicalWaveDynamicsConfig:
     enable_dbi_membrane: bool = True
 
 
+def _snapshot_numpy_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
+    """Snapshot NumPy arrays in a forward cache so caller buffer reuse cannot alter backward()."""
+    return {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in cache.items()}
+
+
 class SchwingerZPEWavePacketOp:
     """Stage 0 Operator: Vacuum Zero-Point Energy & Schwinger Quantum Tunneling Wave-Packet."""
 
@@ -2378,21 +2387,34 @@ class SchwingerZPEWavePacketOp:
             mod.alpha_disp_raw.copy_(torch.from_numpy(self.alpha_disp_raw).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
+        y, cache = schwinger_zpe_wave_forward_numpy(
+            x, self.omega_raw, self.m_gap_raw, self.alpha_disp_raw
+        )
+        ctx = _snapshot_numpy_cache(cache)
+        self._last_cache = ctx
+        return y, ctx
+
     def forward(self, x: Any) -> Any:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             om = torch.as_tensor(self.omega_raw, device=x.device, dtype=x.dtype)
             mg = torch.as_tensor(self.m_gap_raw, device=x.device, dtype=x.dtype)
             al = torch.as_tensor(self.alpha_disp_raw, device=x.device, dtype=x.dtype)
             return SchwingerZPEWaveAutogradFn.apply(x, om, mg, al, EPS_ZPE)
-        y, self._last_cache = schwinger_zpe_wave_forward_numpy(
-            x, self.omega_raw, self.m_gap_raw, self.alpha_disp_raw
-        )
+        y, _ = self.forward_with_context(x)
         return y
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        if self._last_cache is None:
-            raise RuntimeError("Must call forward() before backward().")
-        dx, d_om, d_mg, d_al = schwinger_zpe_wave_backward_numpy(dy, self._last_cache)
+    def backward(
+        self,
+        dy: np.ndarray,
+        ctx: Optional[Dict[str, np.ndarray]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        cache = self._last_cache if ctx is None else ctx
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        dx, d_om, d_mg, d_al = schwinger_zpe_wave_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
             "m_gap_raw": d_mg,
@@ -2439,6 +2461,16 @@ class SymplecticDampedHarmonicHamiltonianOp:
             mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
+        y, cache = symplectic_damped_harmonic_forward_numpy(
+            x, self.omega_raw, self.gamma_raw, self.dt_raw, self.kappa_raw
+        )
+        ctx = _snapshot_numpy_cache(cache)
+        self._last_cache = ctx
+        return y, ctx
+
     def forward(self, x: Any) -> Any:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             om = torch.as_tensor(self.omega_raw, device=x.device, dtype=x.dtype)
@@ -2446,15 +2478,18 @@ class SymplecticDampedHarmonicHamiltonianOp:
             dt = torch.as_tensor(self.dt_raw, device=x.device, dtype=x.dtype)
             ka = torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype)
             return SymplecticDampedHarmonicAutogradFn.apply(x, om, ga, dt, ka, EPS_ZPE)
-        y, self._last_cache = symplectic_damped_harmonic_forward_numpy(
-            x, self.omega_raw, self.gamma_raw, self.dt_raw, self.kappa_raw
-        )
+        y, _ = self.forward_with_context(x)
         return y
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        if self._last_cache is None:
-            raise RuntimeError("Must call forward() before backward().")
-        dx, d_om, d_gam, d_dt, d_kap = symplectic_damped_harmonic_backward_numpy(dy, self._last_cache)
+    def backward(
+        self,
+        dy: np.ndarray,
+        ctx: Optional[Dict[str, np.ndarray]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        cache = self._last_cache if ctx is None else ctx
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        dx, d_om, d_gam, d_dt, d_kap = symplectic_damped_harmonic_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
             "gamma_raw": d_gam,
@@ -2508,6 +2543,22 @@ class ReactionDiffusionField2DOp:
             mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
+        y, cache = reaction_diffusion_2d_forward_numpy(
+            x,
+            self.du_raw,
+            self.dv_raw,
+            self.dt_raw,
+            self.eps_raw,
+            self.b_raw,
+            self.kappa_raw,
+        )
+        ctx = _snapshot_numpy_cache(cache)
+        self._last_cache = ctx
+        return y, ctx
+
     def forward(self, x: Any) -> Any:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             du = torch.as_tensor(self.du_raw, device=x.device, dtype=x.dtype)
@@ -2517,21 +2568,18 @@ class ReactionDiffusionField2DOp:
             b = torch.as_tensor(self.b_raw, device=x.device, dtype=x.dtype)
             ka = torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype)
             return ReactionDiffusion2DAutogradFn.apply(x, du, dv, dt, ep, b, ka, EPS_ZPE)
-        y, self._last_cache = reaction_diffusion_2d_forward_numpy(
-            x,
-            self.du_raw,
-            self.dv_raw,
-            self.dt_raw,
-            self.eps_raw,
-            self.b_raw,
-            self.kappa_raw,
-        )
+        y, _ = self.forward_with_context(x)
         return y
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        if self._last_cache is None:
-            raise RuntimeError("Must call forward() before backward().")
-        dx, d_du, d_dv, d_dt, d_eps, d_b, d_kap = reaction_diffusion_2d_backward_numpy(dy, self._last_cache)
+    def backward(
+        self,
+        dy: np.ndarray,
+        ctx: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        cache = self._last_cache if ctx is None else ctx
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        dx, d_du, d_dv, d_dt, d_eps, d_b, d_kap = reaction_diffusion_2d_backward_numpy(dy, cache)
         return dx, {
             "du_raw": d_du,
             "dv_raw": d_dv,
@@ -2584,6 +2632,16 @@ class DBIGaugeMembraneDampingOp:
             mod.a_gauge.copy_(torch.from_numpy(self.a_gauge).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
+        y, cache = dbi_gauge_membrane_forward_numpy(
+            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
+        )
+        ctx = _snapshot_numpy_cache(cache)
+        self._last_cache = ctx
+        return y, ctx
+
     def forward(self, x: Any) -> Any:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             tau = torch.as_tensor(self.tau_raw, device=x.device, dtype=x.dtype)
@@ -2592,15 +2650,18 @@ class DBIGaugeMembraneDampingOp:
             mu = torch.as_tensor(self.mu_mem, device=x.device, dtype=x.dtype)
             ag = torch.as_tensor(self.a_gauge, device=x.device, dtype=x.dtype)
             return DBIGaugeMembraneAutogradFn.apply(x, tau, bet, chi, mu, ag, EPS_ZPE)
-        y, self._last_cache = dbi_gauge_membrane_forward_numpy(
-            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
-        )
+        y, _ = self.forward_with_context(x)
         return y
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        if self._last_cache is None:
-            raise RuntimeError("Must call forward() before backward().")
-        dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, self._last_cache)
+    def backward(
+        self,
+        dy: np.ndarray,
+        ctx: Optional[Dict[str, np.ndarray]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        cache = self._last_cache if ctx is None else ctx
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, cache)
         return dx, {
             "tau_raw": d_tau,
             "beta_raw": d_beta,

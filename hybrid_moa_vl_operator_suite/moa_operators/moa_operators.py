@@ -1961,9 +1961,21 @@ if HAS_TORCH:
             batch_size: int = 1,
             device: Optional[torch.device] = None,
             dtype: Optional[torch.dtype] = None,
+            max_cache_len: Optional[int] = None,
         ) -> Dict[str, Any]:
-            """Initialize incremental KV-cache dictionary for Mixture-of-Attention decoding."""
-            return {"k": None, "v": None, "offset": 0, "batch_size": batch_size}
+            """Initialize incremental KV-cache dictionary for Mixture-of-Attention decoding.
+
+            Because heterogeneous heads include Full Causal (pattern 3) and Sink (pattern 1)
+            attention, the cache retains full prefix history by default instead of silently
+            truncating to ``window_size``. Set ``max_cache_len`` to enforce an explicit hard
+            memory budget.
+            """
+            cache: Dict[str, Any] = {"k": None, "v": None, "offset": 0, "batch_size": batch_size}
+            if max_cache_len is not None:
+                if int(max_cache_len) <= 0:
+                    raise ValueError(f"max_cache_len must be positive (got {max_cache_len}).")
+                cache["max_cache_len"] = int(max_cache_len)
+            return cache
 
         def forward(
             self,
@@ -1975,6 +1987,7 @@ if HAS_TORCH:
             qkv = self.qkv_proj(x).view(B, L, 3, self.n_heads, self.d_head)
             q, k_new, v_new = [t.transpose(1, 2).contiguous() for t in qkv.unbind(dim=2)]
 
+            max_cache_len = None if kv_cache is None else kv_cache.get("max_cache_len")
             if kv_cache is not None and kv_cache.get("k") is not None:
                 offset = int(kv_cache.get("offset", kv_cache["k"].shape[2]))
                 k = torch.cat([kv_cache["k"], k_new], dim=2)
@@ -1984,6 +1997,10 @@ if HAS_TORCH:
                 k, v = k_new, v_new
 
             L_total = k.shape[2]
+            if max_cache_len is not None and L_total > int(max_cache_len):
+                raise ValueError(
+                    f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"
+                )
             density = _compute_moa_density_fast(
                 L_total, self.n_heads, self.window_size, self.num_sinks, self.dilation
             )
@@ -1997,7 +2014,9 @@ if HAS_TORCH:
             out_proj = self.out_dropout(self.out_proj(out))
 
             if return_state or kv_cache is not None:
-                new_cache = {"k": k, "v": v, "offset": L_total, "batch_size": B}
+                new_cache: Dict[str, Any] = {"k": k, "v": v, "offset": L_total, "batch_size": B}
+                if max_cache_len is not None:
+                    new_cache["max_cache_len"] = int(max_cache_len)
                 if return_state:
                     return out_proj, new_cache, density
             return out_proj, density

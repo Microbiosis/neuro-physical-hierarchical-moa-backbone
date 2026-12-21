@@ -12,6 +12,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators import (  # noqa: E402
+    CrossModalSemigroupConfig,
+    CrossModalSemigroupLayer,
     InfoState,
     adapt_continuous_field_to_info_state_np,
     adapt_discrete_event_to_info_state_np,
@@ -242,6 +244,216 @@ def test_dual_modality_toy_shared_core_alignment_and_private_fiber_survival() ->
     assert aligned_report["fiber_collapse_penalty"] == 0.0
 
 
+def test_torch_layer_low_precision_and_shape_guards() -> None:
+    """R03/R04: FP16/BF16 stay finite/accurate and mismatched shapes are rejected."""
+    import math
+
+    import torch
+
+    # R03: direct FP16/BF16 and small skew angles stay finite with finite grads.
+    devices = ["cpu"]
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    for device in devices:
+        for dtype, tol in (
+            (torch.float64, 1e-12),
+            (torch.float32, 1e-4),
+            (torch.float16, 1e-2),
+            (torch.bfloat16, 1e-2),
+        ):
+            for angle in (1e-4, 1e-3, 1e-2, 0.5):
+                layer = CrossModalSemigroupLayer(
+                    CrossModalSemigroupConfig(shared_dim=2, dt=1.0, lindblad_gamma=0.0)
+                ).to(device=device, dtype=dtype)
+                with torch.no_grad():
+                    skew = torch.tensor(
+                        [[0.0, angle], [-angle, 0.0]], device=device, dtype=dtype
+                    )
+                    layer.skew_a.copy_(skew)
+                    layer.skew_b.copy_(skew)
+                x = torch.tensor(
+                    [[1.0, 0.0]], device=device, dtype=dtype, requires_grad=True
+                )
+                out_a, out_b = layer(x, x)
+                assert out_a.dtype == dtype and out_b.dtype == dtype
+                ref = torch.tensor(
+                    [[math.cos(angle), -math.sin(angle)]],
+                    device=device,
+                    dtype=torch.float64,
+                )
+                assert torch.isfinite(out_a).all() and torch.isfinite(out_b).all()
+                err = float((out_a.detach().double().cpu() - ref.cpu()).abs().max())
+                assert err < tol, (device, dtype, angle, err)
+                (out_a.sum() + out_b.sum()).backward()
+                for g in [x.grad, *(p.grad for p in layer.parameters())]:
+                    assert g is not None and torch.isfinite(g).all()
+
+        # R03: 16-step SGD training from zero init stays finite in FP16/BF16/FP32.
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            layer = CrossModalSemigroupLayer(
+                CrossModalSemigroupConfig(shared_dim=2, dt=0.5, lindblad_gamma=0.0)
+            ).to(device=device, dtype=dtype)
+            opt = torch.optim.SGD(layer.parameters(), lr=0.5)
+            x = torch.eye(2, device=device, dtype=dtype)
+            goal = torch.tensor([[0.0, -1.0], [1.0, 0.0]], device=device)
+            for _ in range(16):
+                opt.zero_grad(set_to_none=True)
+                a, b = layer(x, x)
+                loss = ((a.float() - goal).square() + (b.float() - goal).square()).mean()
+                assert torch.isfinite(loss)
+                loss.backward()
+                for p in layer.parameters():
+                    assert p.grad is not None and torch.isfinite(p.grad).all()
+                opt.step()
+
+    # R04: mismatched shapes, trailing dim mismatch, and non-floating inputs rejected.
+    layer = CrossModalSemigroupLayer(
+        CrossModalSemigroupConfig(shared_dim=2, dt=0.25, lindblad_gamma=0.0)
+    ).double()
+    x2 = torch.eye(2, dtype=torch.float64)
+    for bad_a, bad_b in (
+        (x2[:, None, :], x2),
+        (x2[0], x2),
+        (torch.zeros(2, 3, dtype=torch.float64), torch.zeros(2, 3, dtype=torch.float64)),
+        (torch.zeros(2, 2, dtype=torch.complex128), torch.zeros(2, 2, dtype=torch.complex128)),
+        (torch.zeros(2, 2, dtype=torch.int64), torch.zeros(2, 2, dtype=torch.int64)),
+    ):
+        raised = False
+        try:
+            layer(bad_a, bad_b)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for {bad_a.shape}/{bad_a.dtype} vs {bad_b.shape}/{bad_b.dtype}"
+
+    # R04: permutation equivariance and zero cross-sample gradient on valid paired batch.
+    b = x2.clone().requires_grad_()
+    out_a, _ = layer(x2, b)
+    (grad_b,) = torch.autograd.grad(out_a[0].sum(), b)
+    assert float(grad_b[1].abs().max()) == 0.0
+    perm = torch.tensor([1, 0])
+    pa, pb = layer(x2[perm], x2[perm])
+    out_a_ref, out_b_ref = layer(x2, x2)
+    assert torch.allclose(pa, out_a_ref[perm]) and torch.allclose(pb, out_b_ref[perm])
+
+
+def test_r09_param_semantics_ranks_and_validation() -> None:
+    """R09: mix_logit sign parity, independent rank reporting, fiber var, and guards."""
+    import math
+
+    import torch
+
+    # 1. mix_logit sign parity for positive, zero, and negative logits.
+    eye = np.eye(2, dtype=np.float64)
+    sa = InfoState(state=eye[0].astype(np.complex128))
+    sb = InfoState(state=eye[1].astype(np.complex128))
+    for logit in (math.log(3.0), 0.0, -math.log(3.0)):
+        ma_np, mb_np = semigroup_mix_np(sa, sb, np.array([[logit]]))
+        layer = CrossModalSemigroupLayer(
+            CrossModalSemigroupConfig(shared_dim=2, dt=0.0, lindblad_gamma=0.0)
+        ).double()
+        with torch.no_grad():
+            layer.mix_logit.fill_(logit)
+        t_a = torch.tensor(eye, dtype=torch.float64)
+        t_b = torch.tensor(eye[::-1].copy(), dtype=torch.float64)
+        ma_t, mb_t = layer(t_a, t_b)
+        assert np.allclose(ma_t[0].detach().numpy(), ma_np.state.real, atol=1e-12)
+        assert np.allclose(mb_t[0].detach().numpy(), mb_np.state.real, atol=1e-12)
+        # Verify positive logit retains self (row 0 -> [0.75, 0.25] for ln(3)).
+        if logit > 0:
+            assert np.allclose(ma_t[0].detach().numpy(), [0.75, 0.25], atol=1e-12)
+        elif logit < 0:
+            assert np.allclose(ma_t[0].detach().numpy(), [0.25, 0.75], atol=1e-12)
+        # Check gradient wrt mix_logit flows with consistent sign.
+        ml = layer.mix_logit
+        if ml.grad is not None:
+            ml.grad.zero_()
+        (ma_t[0, 0] - mb_t[0, 0]).backward()
+        w = 1.0 / (1.0 + math.exp(-logit))
+        expected_grad = 2.0 * w * (1.0 - w)
+        assert ml.grad is not None and math.isclose(float(ml.grad.item()), expected_grad, rel_tol=1e-12)
+
+    # 2. Rank reporting distinguishes individual ranks from common rank / mismatch.
+    g3 = np.diag([1.0, 1.0, 1.0])
+    g2 = np.diag([1.0, 1.0, 0.0])
+    g_disj = np.diag([0.0, 0.0, 1.0])
+    r_same = cross_modal_align_loss_np(g3, g3)
+    assert (r_same["rank_a"], r_same["rank_b"], r_same["common_rank"], r_same["rank_mismatch"]) == (3.0, 3.0, 3.0, 0.0)
+    r_diff = cross_modal_align_loss_np(g3, g2)
+    assert (r_diff["rank_a"], r_diff["rank_b"], r_diff["common_rank"], r_diff["rank_mismatch"]) == (3.0, 2.0, 2.0, 1.0)
+    r_swap = cross_modal_align_loss_np(g2, g3)
+    assert (r_swap["rank_a"], r_swap["rank_b"], r_swap["common_rank"], r_swap["rank_mismatch"]) == (2.0, 3.0, 2.0, 1.0)
+    try:
+        cross_modal_align_loss_np(g2, g_disj)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for disjoint metric supports")
+
+    # 3. Fiber energy vs variance reporting on repeated constant rows.
+    const_fiber = np.ones((8, 2), dtype=np.float64)
+    r_fiber = cross_modal_align_loss_np(g3, g3, fiber_a=const_fiber, fiber_b=const_fiber)
+    assert r_fiber["fiber_energy_a"] == 16.0
+    assert r_fiber["fiber_var_a"] == 0.0
+    assert r_fiber["fiber_collapse_penalty"] == 0.0
+
+    # 4. Config, NumPy, and Torch guards reject negative/NaN/Inf values.
+    bad_configs = [
+        dict(shared_dim=0),
+        dict(shared_dim=True),
+        dict(shared_dim=2, dt=-0.1),
+        dict(shared_dim=2, dt=float("nan")),
+        dict(shared_dim=2, dt=float("inf")),
+        dict(shared_dim=2, lindblad_gamma=-0.5),
+        dict(shared_dim=2, lindblad_gamma=float("nan")),
+        dict(shared_dim=2, rank_tol=-1e-6),
+        dict(shared_dim=2, fiber_floor=float("inf")),
+    ]
+    for kwargs in bad_configs:
+        try:
+            CrossModalSemigroupConfig(**kwargs)  # type: ignore[arg-type]
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for config {kwargs}")
+
+    for bad_val in (-1.0, float("nan"), float("inf")):
+        try:
+            InfoState(state=np.ones(2, dtype=np.complex128), dt=bad_val)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for InfoState dt={bad_val}")
+        try:
+            semigroup_dissipate_np(sa, gamma=bad_val, dt=0.1)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for gamma={bad_val}")
+
+    layer = CrossModalSemigroupLayer(CrossModalSemigroupConfig(shared_dim=2, dt=0.25, lindblad_gamma=0.1)).double()
+    x2 = torch.eye(2, dtype=torch.float64)
+    for bad_dt in (-0.1, float("nan"), float("inf")):
+        try:
+            layer(x2, x2, dt=bad_dt)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for layer dt={bad_dt}")
+
+    basis = np.eye(2, dtype=np.float64)
+    for bad_probs, bad_clip in (
+        (np.array([0.5, float("nan")]), 1e-6),
+        (np.array([0.5, 0.5]), 0.0),
+        (np.array([0.5, 0.5]), 0.5),
+    ):
+        try:
+            adapt_discrete_event_to_info_state_np(bad_probs, basis, prob_clip=bad_clip)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for probs={bad_probs}, clip={bad_clip}")
+
+
 def main() -> int:
     """Run all regression tests."""
     tests = [
@@ -251,6 +463,8 @@ def main() -> int:
         test_cptp_dissipation_and_depth_k_stability,
         test_zero_ridge_conformal_scale_invariance_on_shared_support,
         test_dual_modality_toy_shared_core_alignment_and_private_fiber_survival,
+        test_torch_layer_low_precision_and_shape_guards,
+        test_r09_param_semantics_ranks_and_validation,
     ]
     for fn in tests:
         fn()

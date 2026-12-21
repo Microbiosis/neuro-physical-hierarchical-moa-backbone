@@ -318,14 +318,15 @@ if HAS_TRITON:
     @triton.jit
     def persistent_corticospinal_dde_fwd_kernel(
         IU_ptr, IV_ptr, IW_ptr,                 # [B, L, D] external forcing inputs
-        U0_ptr, V0_ptr, W0_ptr,                 # [B, D] initial 3-compartment states
+        U0_ptr, V0_ptr, W0_ptr,                 # [B, H, D] initial history (slot H-1 = current state)
         A_ptr, B_ptr, C_ptr, KTdas_ptr, GAxon_ptr,  # [D] ODE parameters
         TauP_ptr, TauA_ptr,                     # [D] continuous delays >= 1.0
         U_traj_ptr, V_traj_ptr, W_traj_ptr,     # [B, L, D] saved trajectories in ACC
         Out_ptr,                                # [B, L, D] Casimir-projected output
         UTerm_ptr, VTerm_ptr, WTerm_ptr,        # [B, D] terminal states
-        stride_b, stride_l, stride_bd,
+        stride_b, stride_l, stride_hb, stride_hl, stride_bd,
         L,
+        H,
         D_MODEL: tl.constexpr,
         dt_step: tl.constexpr,
         eps_con: tl.constexpr,
@@ -374,9 +375,12 @@ if HAS_TRITON:
         fa = tau_a - ka_f
 
         bd_off = pid_b.to(tl.int64) * stride_bd + offs_d.to(tl.int64)
-        u0 = tl.load(U0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
-        v0 = tl.load(V0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
-        w0 = tl.load(W0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
+        h_base = pid_b.to(tl.int64) * stride_hb
+        h_max_idx = tl.maximum(H - 1, 0)
+        h_cur_off = h_base + h_max_idx.to(tl.int64) * stride_hl + offs_d.to(tl.int64)
+        u0 = tl.load(U0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
+        v0 = tl.load(V0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
+        w0 = tl.load(W0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
         u = u0
         v = v0
         w = w0
@@ -387,13 +391,15 @@ if HAS_TRITON:
         l_max_idx = tl.maximum(L - 1, 0)
 
         for t in range(0, L):
-            # 1. Read continuous-interpolated delayed states from HBM trajectory (strictly causal & in-bounds)
+            # 1. Read continuous-interpolated delayed states from trajectory or prior ring history
             idx_p0 = t - 1 - kp
             idx_p1 = t - 2 - kp
             vp0_ok = (idx_p0 >= 0) & (idx_p0 < t)
             vp1_ok = (idx_p1 >= 0) & (idx_p1 < t)
             safe_p0 = tl.minimum(tl.maximum(idx_p0, 0), l_max_idx).to(tl.int64)
             safe_p1 = tl.minimum(tl.maximum(idx_p1, 0), l_max_idx).to(tl.int64)
+            hp0 = tl.minimum(tl.maximum(H + idx_p0, 0), h_max_idx).to(tl.int64)
+            hp1 = tl.minimum(tl.maximum(H + idx_p1, 0), h_max_idx).to(tl.int64)
             vp0_raw = tl.load(
                 V_traj_ptr + b_base + safe_p0 * stride_l64 + offs_d,
                 mask=mask & vp0_ok,
@@ -404,8 +410,18 @@ if HAS_TRITON:
                 mask=mask & vp1_ok,
                 other=0.0,
             ).to(ACC)
-            vp0 = tl.where(vp0_ok, vp0_raw, v0)
-            vp1 = tl.where(vp1_ok, vp1_raw, v0)
+            vp0_h = tl.load(
+                V0_ptr + h_base + hp0 * stride_hl + offs_d,
+                mask=mask & (~vp0_ok),
+                other=0.0,
+            ).to(ACC)
+            vp1_h = tl.load(
+                V0_ptr + h_base + hp1 * stride_hl + offs_d,
+                mask=mask & (~vp1_ok),
+                other=0.0,
+            ).to(ACC)
+            vp0 = tl.where(vp0_ok, vp0_raw, vp0_h)
+            vp1 = tl.where(vp1_ok, vp1_raw, vp1_h)
             v_del = (1.0 - fp) * vp0 + fp * vp1
 
             idx_a0 = t - 1 - ka
@@ -414,6 +430,8 @@ if HAS_TRITON:
             va1_ok = (idx_a1 >= 0) & (idx_a1 < t)
             safe_a0 = tl.minimum(tl.maximum(idx_a0, 0), l_max_idx).to(tl.int64)
             safe_a1 = tl.minimum(tl.maximum(idx_a1, 0), l_max_idx).to(tl.int64)
+            ha0 = tl.minimum(tl.maximum(H + idx_a0, 0), h_max_idx).to(tl.int64)
+            ha1 = tl.minimum(tl.maximum(H + idx_a1, 0), h_max_idx).to(tl.int64)
             ua0_raw = tl.load(
                 U_traj_ptr + b_base + safe_a0 * stride_l64 + offs_d,
                 mask=mask & va0_ok,
@@ -434,8 +452,28 @@ if HAS_TRITON:
                 mask=mask & va1_ok,
                 other=0.0,
             ).to(ACC)
-            u_del = (1.0 - fa) * tl.where(va0_ok, ua0_raw, u0) + fa * tl.where(va1_ok, ua1_raw, u0)
-            w_del = (1.0 - fa) * tl.where(va0_ok, wa0_raw, w0) + fa * tl.where(va1_ok, wa1_raw, w0)
+            ua0_h = tl.load(
+                U0_ptr + h_base + ha0 * stride_hl + offs_d,
+                mask=mask & (~va0_ok),
+                other=0.0,
+            ).to(ACC)
+            ua1_h = tl.load(
+                U0_ptr + h_base + ha1 * stride_hl + offs_d,
+                mask=mask & (~va1_ok),
+                other=0.0,
+            ).to(ACC)
+            wa0_h = tl.load(
+                W0_ptr + h_base + ha0 * stride_hl + offs_d,
+                mask=mask & (~va0_ok),
+                other=0.0,
+            ).to(ACC)
+            wa1_h = tl.load(
+                W0_ptr + h_base + ha1 * stride_hl + offs_d,
+                mask=mask & (~va1_ok),
+                other=0.0,
+            ).to(ACC)
+            u_del = (1.0 - fa) * tl.where(va0_ok, ua0_raw, ua0_h) + fa * tl.where(va1_ok, ua1_raw, ua1_h)
+            w_del = (1.0 - fa) * tl.where(va0_ok, wa0_raw, wa0_h) + fa * tl.where(va1_ok, wa1_raw, wa1_h)
 
             t_off = b_base + t * stride_l64 + offs_d
             iu_t = tl.load(IU_ptr + t_off, mask=mask, other=0.0).to(ACC)
@@ -502,17 +540,18 @@ if HAS_TRITON:
         GradOut_ptr,                            # [B, L, D] upstream dL/dOut
         GradUTerm_ptr, GradVTerm_ptr, GradWTerm_ptr,  # [B, D] terminal state grads
         IU_ptr, IV_ptr, IW_ptr,                 # [B, L, D] forcing inputs
-        U0_ptr, V0_ptr, W0_ptr,                 # [B, D] initial states
+        U0_ptr, V0_ptr, W0_ptr,                 # [B, H, D] initial history (slot H-1 = current state)
         U_traj_ptr, V_traj_ptr, W_traj_ptr,     # [B, L, D] saved forward trajectories
         A_ptr, B_ptr, C_ptr, KTdas_ptr, GAxon_ptr,
         TauP_ptr, TauA_ptr,
-        AdU_ptr, AdV_ptr, AdW_ptr,              # [B, L, D] zero-initialized delay adjoint scratch
+        AdU_ptr, AdV_ptr, AdW_ptr,              # [B, L, D] delay adjoint scratch
+        AdHU_ptr, AdHV_ptr, AdHW_ptr,           # [B, H, D] history delay adjoint scratch (race-free per lane)
         GradIU_ptr, GradIV_ptr, GradIW_ptr,     # [B, L, D] forcing input grads
-        GradU0_ptr, GradV0_ptr, GradW0_ptr,     # [B, D] initial state grads
         GradA_ptr, GradB_ptr, GradC_ptr, GradKTdas_ptr, GradGAxon_ptr,
-        GradTauP_ptr, GradTauA_ptr,             # [D] atomic-accumulated parameter grads
-        stride_b, stride_l, stride_bd,
+        GradTauP_ptr, GradTauA_ptr,             # [B, D] partial parameter grads
+        stride_b, stride_l, stride_hb, stride_hl, stride_bd,
         L,
+        H,
         D_MODEL: tl.constexpr,
         dt_step: tl.constexpr,
         eps_con: tl.constexpr,
@@ -562,17 +601,17 @@ if HAS_TRITON:
         fa = tau_a - ka_f
 
         bd_off = pid_b.to(tl.int64) * stride_bd + offs_d.to(tl.int64)
-        u0 = tl.load(U0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
-        v0 = tl.load(V0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
-        w0 = tl.load(W0_ptr + bd_off, mask=mask, other=0.0).to(ACC)
+        h_base = pid_b.to(tl.int64) * stride_hb
+        h_max_idx = tl.maximum(H - 1, 0)
+        h_cur_off = h_base + h_max_idx.to(tl.int64) * stride_hl + offs_d.to(tl.int64)
+        u0 = tl.load(U0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
+        v0 = tl.load(V0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
+        w0 = tl.load(W0_ptr + h_cur_off, mask=mask, other=0.0).to(ACC)
 
         lam_u = tl.load(GradUTerm_ptr + bd_off, mask=mask, other=0.0).to(ACC)
         lam_v = tl.load(GradVTerm_ptr + bd_off, mask=mask, other=0.0).to(ACC)
         lam_w = tl.load(GradWTerm_ptr + bd_off, mask=mask, other=0.0).to(ACC)
 
-        acc_u0 = tl.zeros((BLOCK_D,), dtype=ACC)
-        acc_v0 = tl.zeros((BLOCK_D,), dtype=ACC)
-        acc_w0 = tl.zeros((BLOCK_D,), dtype=ACC)
         acc_a = tl.zeros((BLOCK_D,), dtype=ACC)
         acc_b = tl.zeros((BLOCK_D,), dtype=ACC)
         acc_c = tl.zeros((BLOCK_D,), dtype=ACC)
@@ -626,15 +665,17 @@ if HAS_TRITON:
             vp1_ok = (idx_p1 >= 0) & (idx_p1 < t)
             safe_p0 = tl.minimum(tl.maximum(idx_p0, 0), l_max_idx).to(tl.int64)
             safe_p1 = tl.minimum(tl.maximum(idx_p1, 0), l_max_idx).to(tl.int64)
+            hp0 = tl.minimum(tl.maximum(H + idx_p0, 0), h_max_idx).to(tl.int64)
+            hp1 = tl.minimum(tl.maximum(H + idx_p1, 0), h_max_idx).to(tl.int64)
             vp0 = tl.where(
                 vp0_ok,
                 tl.load(V_traj_ptr + b_base + safe_p0 * stride_l + offs_d, mask=mask & vp0_ok, other=0.0).to(ACC),
-                v0,
+                tl.load(V0_ptr + h_base + hp0 * stride_hl + offs_d, mask=mask & (~vp0_ok), other=0.0).to(ACC),
             )
             vp1 = tl.where(
                 vp1_ok,
                 tl.load(V_traj_ptr + b_base + safe_p1 * stride_l + offs_d, mask=mask & vp1_ok, other=0.0).to(ACC),
-                v0,
+                tl.load(V0_ptr + h_base + hp1 * stride_hl + offs_d, mask=mask & (~vp1_ok), other=0.0).to(ACC),
             )
             v_del = (1.0 - fp) * vp0 + fp * vp1
 
@@ -644,25 +685,27 @@ if HAS_TRITON:
             va1_ok = (idx_a1 >= 0) & (idx_a1 < t)
             safe_a0 = tl.minimum(tl.maximum(idx_a0, 0), l_max_idx).to(tl.int64)
             safe_a1 = tl.minimum(tl.maximum(idx_a1, 0), l_max_idx).to(tl.int64)
+            ha0 = tl.minimum(tl.maximum(H + idx_a0, 0), h_max_idx).to(tl.int64)
+            ha1 = tl.minimum(tl.maximum(H + idx_a1, 0), h_max_idx).to(tl.int64)
             ua0 = tl.where(
                 va0_ok,
                 tl.load(U_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & va0_ok, other=0.0).to(ACC),
-                u0,
+                tl.load(U0_ptr + h_base + ha0 * stride_hl + offs_d, mask=mask & (~va0_ok), other=0.0).to(ACC),
             )
             ua1 = tl.where(
                 va1_ok,
                 tl.load(U_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & va1_ok, other=0.0).to(ACC),
-                u0,
+                tl.load(U0_ptr + h_base + ha1 * stride_hl + offs_d, mask=mask & (~va1_ok), other=0.0).to(ACC),
             )
             wa0 = tl.where(
                 va0_ok,
                 tl.load(W_traj_ptr + b_base + safe_a0 * stride_l + offs_d, mask=mask & va0_ok, other=0.0).to(ACC),
-                w0,
+                tl.load(W0_ptr + h_base + ha0 * stride_hl + offs_d, mask=mask & (~va0_ok), other=0.0).to(ACC),
             )
             wa1 = tl.where(
                 va1_ok,
                 tl.load(W_traj_ptr + b_base + safe_a1 * stride_l + offs_d, mask=mask & va1_ok, other=0.0).to(ACC),
-                w0,
+                tl.load(W0_ptr + h_base + ha1 * stride_hl + offs_d, mask=mask & (~va1_ok), other=0.0).to(ACC),
             )
             u_del = (1.0 - fa) * ua0 + fa * ua1
             w_del = (1.0 - fa) * wa0 + fa * wa1
@@ -782,10 +825,9 @@ if HAS_TRITON:
             acc_taup += g_vd * (vp1 - vp0)
             acc_taua += g_ud * (ua1 - ua0) + g_wd * (wa1 - wa0)
 
-            # Scatter v_del grad to idx_p0, idx_p1 (or acc_v0 if not in [0, t))
+            # Scatter v_del grad to trajectory idx_p0, idx_p1 or prior history slots hp0, hp1 (race-free per lane!)
             w_p0 = (1.0 - fp) * g_vd
             w_p1 = fp * g_vd
-            acc_v0 += tl.where(~vp0_ok, w_p0, 0.0) + tl.where(~vp1_ok, w_p1, 0.0)
             off_p0 = b_base + safe_p0 * stride_l + offs_d
             off_p1 = b_base + safe_p1 * stride_l + offs_d
             m_p0 = mask & vp0_ok
@@ -794,14 +836,18 @@ if HAS_TRITON:
             tl.store(AdV_ptr + off_p0, (prev_ad_p0 + w_p0).to(AdV_ptr.dtype.element_ty), mask=m_p0)
             prev_ad_p1 = tl.load(AdV_ptr + off_p1, mask=m_p1, other=0.0).to(ACC)
             tl.store(AdV_ptr + off_p1, (prev_ad_p1 + w_p1).to(AdV_ptr.dtype.element_ty), mask=m_p1)
+            hoff_p0 = h_base + hp0 * stride_hl + offs_d
+            hoff_p1 = h_base + hp1 * stride_hl + offs_d
+            mh_p0 = mask & (~vp0_ok)
+            mh_p1 = mask & (~vp1_ok)
+            tl.store(AdHV_ptr + hoff_p0, (tl.load(AdHV_ptr + hoff_p0, mask=mh_p0, other=0.0).to(ACC) + w_p0).to(AdHV_ptr.dtype.element_ty), mask=mh_p0)
+            tl.store(AdHV_ptr + hoff_p1, (tl.load(AdHV_ptr + hoff_p1, mask=mh_p1, other=0.0).to(ACC) + w_p1).to(AdHV_ptr.dtype.element_ty), mask=mh_p1)
 
-            # Scatter u_del & w_del grads to idx_a0, idx_a1 (or acc_u0, acc_w0 if not in [0, t))
+            # Scatter u_del & w_del grads to trajectory idx_a0, idx_a1 or prior history slots ha0, ha1
             wu_a0 = (1.0 - fa) * g_ud
             wu_a1 = fa * g_ud
             ww_a0 = (1.0 - fa) * g_wd
             ww_a1 = fa * g_wd
-            acc_u0 += tl.where(~va0_ok, wu_a0, 0.0) + tl.where(~va1_ok, wu_a1, 0.0)
-            acc_w0 += tl.where(~va0_ok, ww_a0, 0.0) + tl.where(~va1_ok, ww_a1, 0.0)
             off_a0 = b_base + safe_a0 * stride_l + offs_d
             off_a1 = b_base + safe_a1 * stride_l + offs_d
             m_a0 = mask & va0_ok
@@ -810,16 +856,24 @@ if HAS_TRITON:
             tl.store(AdU_ptr + off_a1, (tl.load(AdU_ptr + off_a1, mask=m_a1, other=0.0).to(ACC) + wu_a1).to(AdU_ptr.dtype.element_ty), mask=m_a1)
             tl.store(AdW_ptr + off_a0, (tl.load(AdW_ptr + off_a0, mask=m_a0, other=0.0).to(ACC) + ww_a0).to(AdW_ptr.dtype.element_ty), mask=m_a0)
             tl.store(AdW_ptr + off_a1, (tl.load(AdW_ptr + off_a1, mask=m_a1, other=0.0).to(ACC) + ww_a1).to(AdW_ptr.dtype.element_ty), mask=m_a1)
+            hoff_a0 = h_base + ha0 * stride_hl + offs_d
+            hoff_a1 = h_base + ha1 * stride_hl + offs_d
+            mh_a0 = mask & (~va0_ok)
+            mh_a1 = mask & (~va1_ok)
+            tl.store(AdHU_ptr + hoff_a0, (tl.load(AdHU_ptr + hoff_a0, mask=mh_a0, other=0.0).to(ACC) + wu_a0).to(AdHU_ptr.dtype.element_ty), mask=mh_a0)
+            tl.store(AdHU_ptr + hoff_a1, (tl.load(AdHU_ptr + hoff_a1, mask=mh_a1, other=0.0).to(ACC) + wu_a1).to(AdHU_ptr.dtype.element_ty), mask=mh_a1)
+            tl.store(AdHW_ptr + hoff_a0, (tl.load(AdHW_ptr + hoff_a0, mask=mh_a0, other=0.0).to(ACC) + ww_a0).to(AdHW_ptr.dtype.element_ty), mask=mh_a0)
+            tl.store(AdHW_ptr + hoff_a1, (tl.load(AdHW_ptr + hoff_a1, mask=mh_a1, other=0.0).to(ACC) + ww_a1).to(AdHW_ptr.dtype.element_ty), mask=mh_a1)
 
             # 8. Advance running ODE adjoint to step t - 1
             lam_u = gt_u + g_upr + g_u1
             lam_v = gt_v + g_vpr + g_v1
             lam_w = gt_w + g_wpr + g_w1
 
-        # Store initial state gradients and atomic-reduce per-channel param grads across B
-        tl.store(GradU0_ptr + bd_off, (lam_u + acc_u0).to(GradU0_ptr.dtype.element_ty), mask=mask)
-        tl.store(GradV0_ptr + bd_off, (lam_v + acc_v0).to(GradV0_ptr.dtype.element_ty), mask=mask)
-        tl.store(GradW0_ptr + bd_off, (lam_w + acc_w0).to(GradW0_ptr.dtype.element_ty), mask=mask)
+        # Add t=0 pre-step state adjoints into history slot H-1 and write partial param grads
+        tl.store(AdHU_ptr + h_cur_off, (tl.load(AdHU_ptr + h_cur_off, mask=mask, other=0.0).to(ACC) + lam_u).to(AdHU_ptr.dtype.element_ty), mask=mask)
+        tl.store(AdHV_ptr + h_cur_off, (tl.load(AdHV_ptr + h_cur_off, mask=mask, other=0.0).to(ACC) + lam_v).to(AdHV_ptr.dtype.element_ty), mask=mask)
+        tl.store(AdHW_ptr + h_cur_off, (tl.load(AdHW_ptr + h_cur_off, mask=mask, other=0.0).to(ACC) + lam_w).to(AdHW_ptr.dtype.element_ty), mask=mask)
 
         tl.store(GradA_ptr + bd_off, acc_a.to(GradA_ptr.dtype.element_ty), mask=mask)
         tl.store(GradB_ptr + bd_off, acc_b.to(GradB_ptr.dtype.element_ty), mask=mask)
@@ -1078,7 +1132,8 @@ if HAS_TORCH:
             self.weight = nn.Parameter(torch.ones(dim))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            norm_x = x.to(torch.float32)
+            acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            norm_x = x.to(acc_dtype)
             rms = torch.rsqrt(norm_x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (norm_x * rms).to(x.dtype) * self.weight
 
@@ -1432,9 +1487,10 @@ if HAS_TORCH:
         iu_a = iu.to(acc_dt)
         iv_a = iv.to(acc_dt)
         iw_a = iw.to(acc_dt)
-        u0_a = u0.to(acc_dt)
-        v0_a = v0.to(acc_dt)
-        w0_a = w0.to(acc_dt)
+        u0_raw = u0.to(acc_dt)
+        v0_raw = v0.to(acc_dt)
+        w0_raw = w0.to(acc_dt)
+        is_hist = u0_raw.ndim == 3
         a_a = a_bulb.to(acc_dt).view(1, D)
         b_a = b_spin.to(acc_dt).view(1, D)
         c_a = c_bif.to(acc_dt).view(1, D)
@@ -1451,28 +1507,36 @@ if HAS_TORCH:
         ka = torch.floor(ta_a).long()          # [1, D]
         fa = ta_a - ka.to(acc_dt)              # [1, D]
 
-        # History lists: slot 0 = initial state (u0, v0, w0), slot t+1 = post-step state t
-        u_hist: List[torch.Tensor] = [u0_a]
-        v_hist: List[torch.Tensor] = [v0_a]
-        w_hist: List[torch.Tensor] = [w0_a]
+        if is_hist:
+            H = int(u0_raw.shape[1])
+            u_hist = [u0_raw[:, h, :] for h in range(H)]
+            v_hist = [v0_raw[:, h, :] for h in range(H)]
+            w_hist = [w0_raw[:, h, :] for h in range(H)]
+        else:
+            H = 1
+            # History lists: slot 0 = initial state (u0, v0, w0), slot t+1 = post-step state t
+            u_hist = [u0_raw]
+            v_hist = [v0_raw]
+            w_hist = [w0_raw]
         outs: List[torch.Tensor] = []
 
-        u, v, w = u0_a, v0_a, w0_a
+        u, v, w = u_hist[-1], v_hist[-1], w_hist[-1]
         for t in range(L):
-            # History tensor up to current step: [B, t+1, D]
+            # History tensor up to current step: [B, H+t, D]
             u_stack = torch.stack(u_hist, dim=1)
             v_stack = torch.stack(v_hist, dim=1)
             w_stack = torch.stack(w_hist, dim=1)
 
-            # Delayed tap indices into [0..t] (slot 0 is u0/v0/w0)
-            ip0 = (t - kp).clamp(min=0).view(1, 1, D).expand(B, 1, D)
-            ip1 = (t - kp - 1).clamp(min=0).view(1, 1, D).expand(B, 1, D)
+            # Delayed tap indices into [0..H-1+t] (slot H-1 is pre-step state)
+            cur_slot = H - 1 + t
+            ip0 = (cur_slot - kp).clamp(min=0).view(1, 1, D).expand(B, 1, D)
+            ip1 = (cur_slot - kp - 1).clamp(min=0).view(1, 1, D).expand(B, 1, D)
             vp0 = v_stack.gather(1, ip0).squeeze(1)
             vp1 = v_stack.gather(1, ip1).squeeze(1)
             v_del = (1.0 - fp) * vp0 + fp * vp1
 
-            ia0 = (t - ka).clamp(min=0).view(1, 1, D).expand(B, 1, D)
-            ia1 = (t - ka - 1).clamp(min=0).view(1, 1, D).expand(B, 1, D)
+            ia0 = (cur_slot - ka).clamp(min=0).view(1, 1, D).expand(B, 1, D)
+            ia1 = (cur_slot - ka - 1).clamp(min=0).view(1, 1, D).expand(B, 1, D)
             u_del = (1.0 - fa) * u_stack.gather(1, ia0).squeeze(1) + fa * u_stack.gather(1, ia1).squeeze(1)
             w_del = (1.0 - fa) * w_stack.gather(1, ia0).squeeze(1) + fa * w_stack.gather(1, ia1).squeeze(1)
 
@@ -1504,6 +1568,13 @@ if HAS_TORCH:
             outs.append((m_con * (u + v + w)).to(out_dt))
 
         out = torch.stack(outs, dim=1)
+        if is_hist:
+            return (
+                out,
+                torch.stack(u_hist[-H:], dim=1).to(out_dt),
+                torch.stack(v_hist[-H:], dim=1).to(out_dt),
+                torch.stack(w_hist[-H:], dim=1).to(out_dt),
+            )
         return out, u.to(out_dt), v.to(out_dt), w.to(out_dt)
 
 
@@ -1555,9 +1626,11 @@ if HAS_TORCH:
                 iu_c = iu.contiguous()
                 iv_c = iv.contiguous()
                 iw_c = iw.contiguous()
-                u0_c = u0.contiguous()
-                v0_c = v0.contiguous()
-                w0_c = w0.contiguous()
+                is_hist = u0.ndim == 3
+                u0_c = (u0 if is_hist else u0.unsqueeze(1)).contiguous()
+                v0_c = (v0 if is_hist else v0.unsqueeze(1)).contiguous()
+                w0_c = (w0 if is_hist else w0.unsqueeze(1)).contiguous()
+                H = int(u0_c.shape[1])
                 a_c = a_bulb.contiguous()
                 b_c = b_spin.contiguous()
                 c_c = c_bif.contiguous()
@@ -1580,7 +1653,7 @@ if HAS_TORCH:
                     iu_c, iv_c, iw_c, u0_c, v0_c, w0_c,
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                     u_traj, v_traj, w_traj, out, u_term, v_term, w_term,
-                    L * D, D, D, L,
+                    L * D, D, H * D, D, D, L, H,
                     D_MODEL=D, dt_step=ctx.dt_step, eps_con=ctx.eps_con,
                     ctrl_sat=ctx.ctrl_sat, lambda_con=ctx.lambda_con,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
@@ -1591,10 +1664,17 @@ if HAS_TORCH:
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                 )
                 ctx.used_triton = True
+                ctx.is_hist = is_hist
+                if is_hist:
+                    u_hist_out = torch.cat((u0_c, u_traj.to(out_dt)), dim=1)[:, -H:, :].contiguous()
+                    v_hist_out = torch.cat((v0_c, v_traj.to(out_dt)), dim=1)[:, -H:, :].contiguous()
+                    w_hist_out = torch.cat((w0_c, w_traj.to(out_dt)), dim=1)[:, -H:, :].contiguous()
+                    return out, u_hist_out, v_hist_out, w_hist_out
                 return out, u_term, v_term, w_term
 
             # CPU / No-Triton exact PyTorch reference
             ctx.used_triton = False
+            ctx.is_hist = u0.ndim == 3
             with torch.no_grad():
                 out, u_term, v_term, w_term = _cbs_dde_pytorch_reference(
                     iu, iv, iw, u0, v0, w0,
@@ -1622,26 +1702,47 @@ if HAS_TORCH:
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                 ) = ctx.saved_tensors
                 B, L, D = iu_c.shape
+                H = int(u0_c.shape[1])
                 dev, out_dt = iu_c.device, iu_c.dtype
                 is_fp64 = out_dt == torch.float64
                 acc_dt = torch.float64 if is_fp64 else torch.float32
                 tl_acc = tl.float64 if is_fp64 else tl.float32
 
                 go_c = grad_out.contiguous() if grad_out is not None else torch.zeros_like(iu_c)
-                gut_c = grad_u_term.contiguous() if grad_u_term is not None else torch.zeros_like(u0_c)
-                gvt_c = grad_v_term.contiguous() if grad_v_term is not None else torch.zeros_like(v0_c)
-                gwt_c = grad_w_term.contiguous() if grad_w_term is not None else torch.zeros_like(w0_c)
-
                 ad_u = torch.zeros((B, L, D), device=dev, dtype=acc_dt)
                 ad_v = torch.zeros((B, L, D), device=dev, dtype=acc_dt)
                 ad_w = torch.zeros((B, L, D), device=dev, dtype=acc_dt)
+                ad_hu = torch.zeros((B, H, D), device=dev, dtype=acc_dt)
+                ad_hv = torch.zeros((B, H, D), device=dev, dtype=acc_dt)
+                ad_hw = torch.zeros((B, H, D), device=dev, dtype=acc_dt)
+
+                if getattr(ctx, "is_hist", False):
+                    def _split_hist_grad(g_hist, ad_traj, ad_init):
+                        if g_hist is None:
+                            return torch.zeros((B, D), device=dev, dtype=out_dt)
+                        g_term = g_hist[:, -1, :].contiguous()
+                        hist_overlap = max(H - L, 0)
+                        if hist_overlap > 0:
+                            ad_init[:, L:H, :].copy_(g_hist[:, :hist_overlap, :].to(acc_dt))
+                        if L > 1:
+                            traj_tail = min(L - 1, H - 1)
+                            if traj_tail > 0:
+                                ad_traj[:, L - 1 - traj_tail : L - 1, :].copy_(
+                                    g_hist[:, H - 1 - traj_tail : H - 1, :].to(acc_dt)
+                                )
+                        return g_term
+
+                    gut_c = _split_hist_grad(grad_u_term, ad_u, ad_hu)
+                    gvt_c = _split_hist_grad(grad_v_term, ad_v, ad_hv)
+                    gwt_c = _split_hist_grad(grad_w_term, ad_w, ad_hw)
+                else:
+                    gut_c = grad_u_term.contiguous() if grad_u_term is not None else torch.zeros((B, D), device=dev, dtype=out_dt)
+                    gvt_c = grad_v_term.contiguous() if grad_v_term is not None else torch.zeros((B, D), device=dev, dtype=out_dt)
+                    gwt_c = grad_w_term.contiguous() if grad_w_term is not None else torch.zeros((B, D), device=dev, dtype=out_dt)
 
                 g_iu = torch.empty_like(iu_c)
                 g_iv = torch.empty_like(iv_c)
                 g_iw = torch.empty_like(iw_c)
-                g_u0 = torch.empty_like(u0_c)
-                g_v0 = torch.empty_like(v0_c)
-                g_w0 = torch.empty_like(w0_c)
 
                 part_a = torch.empty((B, D), device=dev, dtype=acc_dt)
                 part_b = torch.empty((B, D), device=dev, dtype=acc_dt)
@@ -1659,13 +1760,17 @@ if HAS_TORCH:
                     u_traj, v_traj, w_traj,
                     a_c, b_c, c_c, k_c, g_c, tp_c, ta_c,
                     ad_u, ad_v, ad_w,
-                    g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
+                    ad_hu, ad_hv, ad_hw,
+                    g_iu, g_iv, g_iw,
                     part_a, part_b, part_c, part_k, part_g, part_tp, part_ta,
-                    L * D, D, D, L,
+                    L * D, D, H * D, D, D, L, H,
                     D_MODEL=D, dt_step=ctx.dt_step, eps_con=ctx.eps_con,
                     ctrl_sat=ctx.ctrl_sat, lambda_con=ctx.lambda_con,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                g_u0 = ad_hu.to(out_dt) if getattr(ctx, "is_hist", False) else ad_hu.squeeze(1).to(out_dt)
+                g_v0 = ad_hv.to(out_dt) if getattr(ctx, "is_hist", False) else ad_hv.squeeze(1).to(out_dt)
+                g_w0 = ad_hw.to(out_dt) if getattr(ctx, "is_hist", False) else ad_hw.squeeze(1).to(out_dt)
                 return (
                     g_iu, g_iv, g_iw, g_u0, g_v0, g_w0,
                     part_a.sum(dim=0).to(a_c.dtype),
@@ -1748,6 +1853,29 @@ if HAS_TORCH:
             tau_a = a_min + (a_max - a_min) * torch.sigmoid(self.tau_axon_raw)
             return tau_p, tau_a
 
+        def history_length(self) -> int:
+            """Required trailing history length for exact chunked DDE continuation."""
+            cfg = self.config
+            p_min = max(1.0, float(cfg.tau_pyragas_min))
+            p_max = max(p_min + 1e-3, float(cfg.tau_pyragas_max))
+            a_min = max(1.0, float(cfg.tau_axon_min))
+            a_max = max(a_min + 1e-3, float(cfg.tau_axon_max))
+            return int(math.floor(max(p_max, a_max))) + 2
+
+        def _normalize_history(self, tensor: torch.Tensor, bsz: int, dim: int, hist_len: int) -> torch.Tensor:
+            if tensor.ndim == 2:
+                return tensor.unsqueeze(1).expand(bsz, hist_len, dim).contiguous()
+            if tensor.ndim != 3:
+                raise ValueError(f"Expected 2D [B, D] or 3D [B, H, D] DDE state, got {tuple(tensor.shape)}.")
+            if tensor.shape[1] == hist_len:
+                return tensor
+            if tensor.shape[1] < hist_len:
+                if tensor.shape[1] == 0:
+                    return torch.zeros((bsz, hist_len, dim), device=tensor.device, dtype=tensor.dtype)
+                pad = tensor[:, :1, :].expand(bsz, hist_len - tensor.shape[1], dim)
+                return torch.cat((pad, tensor), dim=1)
+            return tensor[:, -hist_len:, :].contiguous()
+
         def forward(
             self,
             x: torch.Tensor,
@@ -1755,16 +1883,32 @@ if HAS_TORCH:
             return_state: bool = False,
         ):
             B, L, D = x.shape
+            H = self.history_length()
             iu, iv, iw = self.in_proj(x).chunk(3, dim=-1)
             if state is None:
-                u0 = torch.zeros((B, D), device=x.device, dtype=x.dtype)
-                v0 = torch.zeros((B, D), device=x.device, dtype=x.dtype)
-                w0 = torch.zeros((B, D), device=x.device, dtype=x.dtype)
+                u0 = torch.zeros((B, H, D), device=x.device, dtype=x.dtype)
+                v0 = torch.zeros((B, H, D), device=x.device, dtype=x.dtype)
+                w0 = torch.zeros((B, H, D), device=x.device, dtype=x.dtype)
             else:
-                u0, v0, w0 = state
+                if len(state) != 3:
+                    raise ValueError(f"Expected 3-tuple (u, v, w) DDE state (got length {len(state)}).")
+                u_s, v_s, w_s = state
+                if u_s.shape != v_s.shape or u_s.shape != w_s.shape:
+                    raise ValueError(
+                        f"DDE compartment state shapes must match (got {tuple(u_s.shape)}, "
+                        f"{tuple(v_s.shape)}, {tuple(w_s.shape)})."
+                    )
+                if u_s.shape[0] != B or u_s.shape[-1] != D:
+                    raise ValueError(
+                        f"DDE state batch/feature dims must match input {(B, D)} "
+                        f"(got {tuple(u_s.shape)})."
+                    )
+                u0 = self._normalize_history(u_s, B, D, H)
+                v0 = self._normalize_history(v_s, B, D, H)
+                w0 = self._normalize_history(w_s, B, D, H)
 
             tau_p, tau_a = self.effective_delays()
-            dde_out, u_term, v_term, w_term = FusedDelayedCorticospinalDDEFunction.apply(
+            dde_out, u_hist_out, v_hist_out, w_hist_out = FusedDelayedCorticospinalDDEFunction.apply(
                 iu, iv, iw, u0, v0, w0,
                 self.a_bulb, self.b_spin, self.c_bif, self.k_tdas, self.g_axon,
                 tau_p, tau_a,
@@ -1774,6 +1918,9 @@ if HAS_TORCH:
             out = self.out_norm(x + self.out_proj(dde_out))
 
             with torch.no_grad():
+                u_term = u_hist_out[:, -1, :]
+                v_term = v_hist_out[:, -1, :]
+                w_term = w_hist_out[:, -1, :]
                 term_norm = torch.sqrt(u_term.pow(2) + v_term.pow(2) + w_term.pow(2)).mean()
                 diagnostics = {
                     "mean_tau_pyragas": float(tau_p.mean().item()),
@@ -1781,9 +1928,10 @@ if HAS_TORCH:
                     "mean_k_tdas": float(self.k_tdas.mean().item()),
                     "mean_g_axon": float(self.g_axon.mean().item()),
                     "terminal_state_norm": float(term_norm.item()),
+                    "history_length": H,
                 }
             if return_state:
-                return out, (u_term, v_term, w_term), diagnostics
+                return out, (u_hist_out, v_hist_out, w_hist_out), diagnostics
             return out, diagnostics
 
 

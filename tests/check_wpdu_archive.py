@@ -1,4 +1,4 @@
-"""核对 WPDU 隔离记录，确认 31 种错误归档均被拒绝。"""
+"""核对 WPDU 隔离记录，确认 37 种错误归档均被拒绝。"""
 
 import re
 import sys
@@ -13,15 +13,15 @@ def main() -> None:
         operator_independence_verification as audit,
     )
 
-    path = ROOT / "docs" / "operator_independence_2026-12-20.log"
+    path = ROOT / "docs" / "operator_independence_2026-12-21.log"
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     rev = audit._suite_revision()
     expected = audit.STANDALONE_OPERATOR_FILES
     entries = [
         s for s in lines if s.startswith("[ISOLATED PASS] schrodinger_wpdu_operators/")
     ]
-    if len(entries) != 5 or len(set(entries)) != 5:
-        raise AssertionError("WPDU 的五个实现都应有独立记录")
+    if len(entries) != 6 or len(set(entries)) != 6:
+        raise AssertionError("WPDU 的六个实现都应有独立记录")
     if not audit._validate_isolation_log(lines, rev, expected):
         raise AssertionError("真实归档未通过")
 

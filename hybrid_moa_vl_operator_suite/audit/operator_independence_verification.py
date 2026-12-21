@@ -87,6 +87,11 @@ _WPDU_PROBES = {
         "g = op.pullback_metric_from_jacobian_np(1j * np.eye(2)); "
         "np.testing.assert_allclose(g, np.eye(2))"
     ),
+    "cross_modal_semigroup": (
+        "s = op.InfoState(np.array([1., 0.]), dt=.25); "
+        "y = op.semigroup_dissipate_np(s, gamma=.5); "
+        "np.testing.assert_allclose(y.state, [np.exp(-.125), 0.], rtol=1e-12, atol=1e-12)"
+    ),
 }
 _WPDU_FILES = tuple(f"schrodinger_wpdu_operators/{name}.py" for name in _WPDU_PROBES)
 

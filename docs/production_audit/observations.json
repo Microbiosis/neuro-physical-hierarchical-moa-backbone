@@ -1,0 +1,4067 @@
+{
+  "head": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+  "package_sha256": "f30665c1682b63fc8cf73dad56cdbe22c9c4715fb5e7c7c69e796dd4d97bbc05",
+  "history": [
+    {
+      "commit": "d59a65f0ceaf736c72a9ac7a158bf4bb3a80e6ba",
+      "modules": 46,
+      "sha256": "8f644ec5a61310963ced3c67006fde13d5a206a3ef3760828bf5fe6406fb00a8",
+      "matching_source": []
+    },
+    {
+      "commit": "8f7bddb88928341800664e18fbe40547acb8a3bd",
+      "modules": 51,
+      "sha256": "93e97146a793247c09fd94a7d07f63354977a3d63a38876f424af90a779d3dd6",
+      "matching_source": []
+    },
+    {
+      "commit": "c6ec154f8301937f4e7e5d93d426a6695f281ab2",
+      "modules": 51,
+      "sha256": "60785a8e03cc31869db6c9fa6e41e20e586e25373bfba20cfe79e5335e1d9ef8",
+      "matching_source": [
+        "docs/operator_independence_2026-12-20.log"
+      ]
+    },
+    {
+      "commit": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+      "modules": 52,
+      "sha256": "f30665c1682b63fc8cf73dad56cdbe22c9c4715fb5e7c7c69e796dd4d97bbc05",
+      "matching_source": []
+    }
+  ],
+  "minimal_imports": 52,
+  "minimal_exports": 477,
+  "formal_declarations_by_file": {
+    "formal/LeanAudit.lean": 11,
+    "formal/OperatorChecks.lean": 15,
+    "formal/OperatorConsistency.lean": 4,
+    "formal/OperatorCoverage.lean": 38,
+    "formal/OperatorGeometry.lean": 11,
+    "formal/OperatorMetrics.lean": 8,
+    "formal/OperatorTraining.lean": 19,
+    "formal/WPDUAudit.lean": 7,
+    "docs/lean/schrodinger_wpdu/AdvancedMathToolsAnalysis.lean": 13,
+    "docs/lean/schrodinger_wpdu/CompositionalSynergyVerification.lean": 8,
+    "docs/lean/schrodinger_wpdu/CrossModalSemigroupClosure.lean": 8,
+    "docs/lean/schrodinger_wpdu/ExactRemediationsVerification.lean": 16,
+    "docs/lean/schrodinger_wpdu/HybridInterleavedFeasibility.lean": 9,
+    "docs/lean/schrodinger_wpdu/NonIdealizedErrorBounds.lean": 6,
+    "docs/lean/schrodinger_wpdu/PathABFeasibility.lean": 11,
+    "docs/lean/schrodinger_wpdu/PhysicalAxiomsCalculus.lean": 17,
+    "docs/lean/schrodinger_wpdu/RiemannianMSAGeometry.lean": 9,
+    "docs/lean/schrodinger_wpdu/RiemannianMSAOriAxioms.lean": 9,
+    "docs/lean/schrodinger_wpdu/RiemannianMSAThryRemedies.lean": 5,
+    "docs/lean/schrodinger_wpdu/SchrodingerWPDUMathlib.lean": 12,
+    "docs/lean/schrodinger_wpdu/SchrodingerWPDUProofs.lean": 20,
+    "docs/lean/schrodinger_wpdu/SNNLNNHybridStability.lean": 12,
+    "docs/lean/schrodinger_wpdu/SpectralAddressingBounds.lean": 11,
+    "docs/lean/schrodinger_wpdu/ThreeSolutionsVerification.lean": 9
+  },
+  "isolation": {
+    "moa_operators/moa_operators.py": "standalone-import+self-test",
+    "moa_triton_kernels/moa_triton_kernels.py": "standalone-import+self-test",
+    "vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py": "standalone-import+self-test",
+    "baryogenesis_parity_operators/baryogenesis_parity_operators.py": "standalone-import+self-test",
+    "supermembrane_spacetime_operators/supermembrane_spacetime_operators.py": "standalone-import+self-test",
+    "quantum_tidal_operators/quantum_tidal_operators.py": "standalone-import+self-test",
+    "quantum_resource_phasing_operators/quantum_resource_phasing_operators.py": "standalone-import+self-test",
+    "spinal_cord_pathway_operators/spinal_cord_pathway_operators.py": "standalone-import+self-test",
+    "corticospinal_chaotic_operators/corticospinal_chaotic_operators.py": "standalone-import+self-test",
+    "dissociative_trauma_neuro_operators/dissociative_trauma_neuro_operators.py": "standalone-import+self-test",
+    "neuro_nonlinear_operators/neuro_nonlinear_operators.py": "standalone-import+self-test",
+    "local_self_modifying_operators/local_self_modifying_operators.py": "standalone-import+self-test",
+    "tulpa_neuro_operators/tulpa_neuro_operators.py": "standalone-import+self-test",
+    "sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py": "standalone-import+self-test",
+    "cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py": "standalone-import+self-test",
+    "physical_wave_dynamics_operators/physical_wave_dynamics_operators.py": "standalone-import+self-test",
+    "high_order_pde_ode_megakernels/high_order_pde_ode_megakernels.py": "standalone-import+self-test",
+    "adaptive_checkpointed_adjoint_megakernels/adaptive_checkpointed_adjoint_megakernels.py": "standalone-import+self-test",
+    "distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py": "standalone-import+self-test",
+    "deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py": "standalone-import+self-test",
+    "llm_hierarchy_operators/llm_hierarchy_operators.py": "standalone-import+self-test",
+    "spin_chirality/operator.py": "family-import+self-test",
+    "spin_chirality/lattice4d.py": "family-import+self-test",
+    "spin_chirality/lattice1d.py": "family-import+self-test",
+    "spin_chirality/fock.py": "family-import+self-test",
+    "spin_chirality/schwinger.py": "family-import+self-test",
+    "spin_chirality/kogut_susskind.py": "family-import+self-test",
+    "spin_chirality/ks_ed.py": "family-import+self-test",
+    "spin_chirality/ks_basis.py": "family-import+self-test",
+    "spin_chirality/ks_lanczos.py": "family-import",
+    "spin_chirality/ks_mps.py": "family-import",
+    "spin_chirality/ks_photon.py": "family-import",
+    "spin_chirality/ks_photon_weight.py": "family-import",
+    "spin_chirality/ks_photon_mass.py": "family-import",
+    "spin_chirality/ks_dispersion.py": "family-import",
+    "spin_chirality/ks_omega.py": "family-import",
+    "nbsc_omega_operator/nbsc_omega_operator.py": "standalone-import+self-test",
+    "payload/payload_core.py": "family-import",
+    "payload/payload_survival.py": "family-import+self-test",
+    "payload/viral_operator.py": "family-import",
+    "payload/viral_host_operator.py": "family-import+self-test",
+    "payload/viral_ecology.py": "family-import+self-test",
+    "payload/viral_lineage.py": "family-import+self-test",
+    "payload/viral_recombination.py": "family-import+self-test",
+    "payload/viral_spatial.py": "family-import+self-test",
+    "payload/viral_channels.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/schrodinger_wpdu_operators.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/hybrid_interleaved_operator.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/compositional_synergy_operator.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/riemannian_msa_diagnostics.py": "family-import+self-test",
+    "schrodinger_wpdu_operators/cross_modal_semigroup.py": "family-import+self-test"
+  },
+  "probe_cpu": {
+    "revision": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+    "seed": 20261220,
+    "device": "cpu",
+    "hardware": "AMD64",
+    "python": "3.12.10",
+    "torch": "2.14.1+cu132",
+    "numpy": "2.5.1",
+    "groups": [
+      "cross",
+      "streams",
+      "numerics"
+    ],
+    "counts": {
+      "通过": 29,
+      "反例": 11,
+      "观察": 6,
+      "异常": 0
+    },
+    "items": [
+      {
+        "id": "CM-rank",
+        "status": "反例",
+        "identity": [
+          3.0,
+          0.0
+        ],
+        "partial": [
+          2.0,
+          1.0
+        ],
+        "expected": [
+          [
+            3,
+            3
+          ],
+          [
+            3,
+            2
+          ]
+        ]
+      },
+      {
+        "id": "CM-fiber",
+        "status": "观察",
+        "variance": [
+          0.0,
+          0.0
+        ],
+        "energy": 16.0,
+        "penalty": 0.0
+      },
+      {
+        "id": "CM-normal",
+        "status": "通过",
+        "dt": 0.25,
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": 0.778800783071405,
+          "torch": 0.778800783071405
+        }
+      },
+      {
+        "id": "CM-negative-rate",
+        "status": "反例",
+        "dt": 0.25,
+        "gamma": -1.0,
+        "energy_ratios": {
+          "numpy": "拒绝",
+          "torch": 1.648721270700128
+        }
+      },
+      {
+        "id": "CM-negative-time",
+        "status": "通过",
+        "dt": -0.25,
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": "拒绝",
+          "torch": "拒绝"
+        }
+      },
+      {
+        "id": "CM-nan-time",
+        "status": "反例",
+        "dt": "nan",
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": 1.0,
+          "torch": "nan"
+        }
+      },
+      {
+        "id": "CM-nan-rate",
+        "status": "反例",
+        "dt": 0.25,
+        "gamma": "nan",
+        "energy_ratios": {
+          "numpy": 1.0,
+          "torch": "nan"
+        }
+      },
+      {
+        "id": "CM-paired",
+        "status": "通过",
+        "shape": [
+          2,
+          2
+        ],
+        "other_gradient": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "CM-broadcast",
+        "status": "反例",
+        "a": [
+          2,
+          1,
+          2
+        ],
+        "b": [
+          2,
+          2
+        ],
+        "shape": [
+          2,
+          2,
+          2
+        ],
+        "other_gradient": [
+          0.5,
+          0.5
+        ],
+        "energy_ratio": 1.5
+      },
+      {
+        "id": "CM-logit-zero",
+        "status": "通过",
+        "logit": 0.0,
+        "numpy": [
+          0.5,
+          0.5
+        ],
+        "torch": [
+          0.5,
+          0.5
+        ],
+        "torch_opposite_sign": [
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "id": "CM-logit-positive",
+        "status": "反例",
+        "logit": 1.0986122886681098,
+        "numpy": [
+          0.75,
+          0.25
+        ],
+        "torch": [
+          0.25,
+          0.75
+        ],
+        "torch_opposite_sign": [
+          0.75,
+          0.25
+        ]
+      },
+      {
+        "id": "CM-time-law",
+        "status": "观察",
+        "identity_gap": 0.75,
+        "composition_gap": 0.375
+      },
+      {
+        "id": "CM-density",
+        "status": "通过",
+        "trace": 0.9999999999999998,
+        "eigenvalues": [
+          0.4999999999999999,
+          0.4999999999999999
+        ],
+        "returned_energy": 0.4999999999999999
+      },
+      {
+        "id": "LM-causal",
+        "status": "通过",
+        "prefix_error": 0.0
+      },
+      {
+        "id": "LM-dynamic",
+        "status": "通过",
+        "error": 6.522560269672795e-16,
+        "lengths": [
+          37,
+          37
+        ]
+      },
+      {
+        "id": "LM-static",
+        "status": "通过",
+        "error": 6.522560269672795e-16,
+        "lengths": [
+          37,
+          37
+        ]
+      },
+      {
+        "id": "LM-capacity",
+        "status": "通过",
+        "rejected": true
+      },
+      {
+        "id": "LM-boolean",
+        "status": "通过",
+        "valid_logit_error": 3.3306690738754696e-16,
+        "finite": true
+      },
+      {
+        "id": "LM-additive",
+        "status": "通过",
+        "valid_logit_error": 3.3306690738754696e-16,
+        "finite": true
+      },
+      {
+        "id": "LM-binary-int",
+        "status": "观察",
+        "valid_logit_error": 0.506505561228838,
+        "finite": true
+      },
+      {
+        "id": "LM-omitted",
+        "status": "观察",
+        "valid_logit_error": 0.5178962148143453,
+        "finite": true
+      },
+      {
+        "id": "LM-padded-generate",
+        "status": "观察",
+        "solo": [
+          75,
+          30,
+          190,
+          143,
+          20
+        ],
+        "batch": [
+          75,
+          141,
+          141,
+          129,
+          19
+        ]
+      },
+      {
+        "id": "LM-mask-rows",
+        "status": "通过",
+        "sliced_error": 4.0939474033052647e-16,
+        "full_matrix_error": 0.49224684801455865
+      },
+      {
+        "id": "LM-padded-gradient",
+        "status": "通过",
+        "finite": true,
+        "pad_embedding_gradient": 0.0
+      },
+      {
+        "id": "MOA-chunks",
+        "status": "通过",
+        "error": 6.938893903907228e-17,
+        "prefix_error": 0.0,
+        "cache_length": 37
+      },
+      {
+        "id": "MOA-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 2.0816681711721685e-17,
+        "full_prefix_norm": 0.106377454999709,
+        "split_prefix_norm": 0.106377454999709
+      },
+      {
+        "id": "VL-chunks",
+        "status": "通过",
+        "error": 6.938893903907228e-17,
+        "prefix_error": 0.0,
+        "stream_length": 37
+      },
+      {
+        "id": "VL-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 2.7755575615628914e-17,
+        "full_prefix_norm": 0.02375676378603728,
+        "split_prefix_norm": 0.02375676378603728
+      },
+      {
+        "id": "LOCAL-chunks",
+        "status": "通过",
+        "error": 1.3322676295501878e-15,
+        "prefix_error": 0.0,
+        "stream_length": 37
+      },
+      {
+        "id": "LOCAL-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 8.881784197001252e-16,
+        "full_prefix_norm": 2.8087596554011912e-09,
+        "split_prefix_norm": 2.8087596554011925e-09
+      },
+      {
+        "id": "VL-right-padding",
+        "status": "观察",
+        "valid_error": 0.01930405751893238
+      },
+      {
+        "id": "DDE-active",
+        "status": "反例",
+        "first": 0.0,
+        "last": 0.1191626638174057,
+        "state": 0.13162735639488427,
+        "prefix_dx": 0.14754661014221837,
+        "suffix_dx": 0.05024586090465766
+      },
+      {
+        "id": "DDE-disabled",
+        "status": "通过",
+        "first": 0.0,
+        "last": 0.0,
+        "state": 6.661338147750939e-16,
+        "prefix_dx": 6.661338147750939e-16,
+        "suffix_dx": 4.440892098500626e-16
+      },
+      {
+        "id": "CHIRAL-state",
+        "status": "反例",
+        "first": 0.0,
+        "last": 0.019587993621826172,
+        "state": 0.33137286811335387,
+        "prefix_dx": 0.019967693183512714,
+        "suffix_dx": 0.02761270295809315
+      },
+      {
+        "id": "CM-float64",
+        "status": "通过",
+        "output": [
+          0.8775825618903728,
+          -0.47942553860420295
+        ],
+        "max_error": 5.551115123125783e-17,
+        "energy": 1.0,
+        "finite_gradient": true,
+        "tolerance": 1e-10,
+        "output_dtype": "torch.float64"
+      },
+      {
+        "id": "CM-float32",
+        "status": "通过",
+        "output": [
+          0.8775877952575684,
+          -0.479400634765625
+        ],
+        "max_error": 2.4903838578005377e-05,
+        "energy": 0.9999853069987239,
+        "finite_gradient": true,
+        "tolerance": 0.0001,
+        "output_dtype": "torch.float32"
+      },
+      {
+        "id": "CM-float16",
+        "status": "反例",
+        "output": [
+          -21072.0,
+          20.625
+        ],
+        "max_error": 21072.87758256189,
+        "energy": 444029609.390625,
+        "finite_gradient": false,
+        "tolerance": 0.01,
+        "output_dtype": "torch.float16"
+      },
+      {
+        "id": "CM-bfloat16",
+        "status": "反例",
+        "output": [
+          -1.2973611611710785e+30,
+          4174708211712.0
+        ],
+        "max_error": 1.2973611611710785e+30,
+        "energy": 1.6831459825151692e+60,
+        "finite_gradient": false,
+        "tolerance": 0.01,
+        "output_dtype": "torch.bfloat16"
+      },
+      {
+        "id": "CM-autocast",
+        "status": "通过",
+        "output": [
+          0.87890625,
+          -0.478515625
+        ],
+        "max_error": 0.0013236881096272413,
+        "energy": 1.0014533996582031,
+        "finite_gradient": true,
+        "tolerance": 0.01,
+        "output_dtype": "torch.float32"
+      },
+      {
+        "id": "ZERO-read-none",
+        "status": "通过",
+        "active": 14,
+        "saved": 14,
+        "max_update_error": 0.0
+      },
+      {
+        "id": "ZERO-read-numpy",
+        "status": "通过",
+        "active": 14,
+        "saved": 14,
+        "max_update_error": 0.0
+      },
+      {
+        "id": "ZERO-read-torch",
+        "status": "反例",
+        "active": 0,
+        "saved": 14,
+        "max_update_error": 0.020413067464596313
+      },
+      {
+        "id": "ZERO-restore",
+        "status": "通过",
+        "local_shape_mismatches": 14,
+        "local_load_rejected": true,
+        "gathered_output_error": 0.0
+      },
+      {
+        "id": "ATTN-193",
+        "status": "通过",
+        "error_output_dx": [
+          0.0,
+          0.0
+        ],
+        "saved_tensor_bytes": [
+          1625769,
+          1625962
+        ],
+        "peak_extra_bytes": [],
+        "nodes": [
+          [
+            "SoftmaxBackward0"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      },
+      {
+        "id": "ATTN-385",
+        "status": "通过",
+        "error_output_dx": [
+          0.0,
+          0.0
+        ],
+        "saved_tensor_bytes": [
+          5633577,
+          5633962
+        ],
+        "peak_extra_bytes": [],
+        "nodes": [
+          [
+            "SoftmaxBackward0"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      },
+      {
+        "id": "ATTN-769",
+        "status": "通过",
+        "error_output_dx": [
+          0.0,
+          0.0
+        ],
+        "saved_tensor_bytes": [
+          20948265,
+          20949034
+        ],
+        "peak_extra_bytes": [],
+        "nodes": [
+          [
+            "SoftmaxBackward0"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      }
+    ]
+  },
+  "probe_gpu": {
+    "revision": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+    "seed": 20261220,
+    "device": "cuda",
+    "hardware": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "python": "3.12.10",
+    "torch": "2.14.1+cu132",
+    "numpy": "2.5.1",
+    "groups": [
+      "cross",
+      "streams",
+      "numerics"
+    ],
+    "counts": {
+      "通过": 26,
+      "反例": 10,
+      "观察": 6,
+      "异常": 0
+    },
+    "items": [
+      {
+        "id": "CM-rank",
+        "status": "反例",
+        "identity": [
+          3.0,
+          0.0
+        ],
+        "partial": [
+          2.0,
+          1.0
+        ],
+        "expected": [
+          [
+            3,
+            3
+          ],
+          [
+            3,
+            2
+          ]
+        ]
+      },
+      {
+        "id": "CM-fiber",
+        "status": "观察",
+        "variance": [
+          0.0,
+          0.0
+        ],
+        "energy": 16.0,
+        "penalty": 0.0
+      },
+      {
+        "id": "CM-normal",
+        "status": "通过",
+        "dt": 0.25,
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": 0.778800783071405,
+          "torch": 0.778800783071405
+        }
+      },
+      {
+        "id": "CM-negative-rate",
+        "status": "反例",
+        "dt": 0.25,
+        "gamma": -1.0,
+        "energy_ratios": {
+          "numpy": "拒绝",
+          "torch": 1.648721270700128
+        }
+      },
+      {
+        "id": "CM-negative-time",
+        "status": "通过",
+        "dt": -0.25,
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": "拒绝",
+          "torch": "拒绝"
+        }
+      },
+      {
+        "id": "CM-nan-time",
+        "status": "反例",
+        "dt": "nan",
+        "gamma": 0.5,
+        "energy_ratios": {
+          "numpy": 1.0,
+          "torch": "nan"
+        }
+      },
+      {
+        "id": "CM-nan-rate",
+        "status": "反例",
+        "dt": 0.25,
+        "gamma": "nan",
+        "energy_ratios": {
+          "numpy": 1.0,
+          "torch": "nan"
+        }
+      },
+      {
+        "id": "CM-paired",
+        "status": "通过",
+        "shape": [
+          2,
+          2
+        ],
+        "other_gradient": [
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "CM-broadcast",
+        "status": "反例",
+        "a": [
+          2,
+          1,
+          2
+        ],
+        "b": [
+          2,
+          2
+        ],
+        "shape": [
+          2,
+          2,
+          2
+        ],
+        "other_gradient": [
+          0.5,
+          0.5
+        ],
+        "energy_ratio": 1.5
+      },
+      {
+        "id": "CM-logit-zero",
+        "status": "通过",
+        "logit": 0.0,
+        "numpy": [
+          0.5,
+          0.5
+        ],
+        "torch": [
+          0.5,
+          0.5
+        ],
+        "torch_opposite_sign": [
+          0.5,
+          0.5
+        ]
+      },
+      {
+        "id": "CM-logit-positive",
+        "status": "反例",
+        "logit": 1.0986122886681098,
+        "numpy": [
+          0.75,
+          0.25
+        ],
+        "torch": [
+          0.25,
+          0.75
+        ],
+        "torch_opposite_sign": [
+          0.75,
+          0.25
+        ]
+      },
+      {
+        "id": "CM-time-law",
+        "status": "观察",
+        "identity_gap": 0.75,
+        "composition_gap": 0.375
+      },
+      {
+        "id": "CM-density",
+        "status": "通过",
+        "trace": 0.9999999999999998,
+        "eigenvalues": [
+          0.4999999999999999,
+          0.4999999999999999
+        ],
+        "returned_energy": 0.4999999999999999
+      },
+      {
+        "id": "LM-causal",
+        "status": "通过",
+        "prefix_error": 0.0
+      },
+      {
+        "id": "LM-dynamic",
+        "status": "通过",
+        "error": 3.174543961037557e-16,
+        "lengths": [
+          37,
+          37
+        ]
+      },
+      {
+        "id": "LM-static",
+        "status": "通过",
+        "error": 3.174543961037557e-16,
+        "lengths": [
+          37,
+          37
+        ]
+      },
+      {
+        "id": "LM-capacity",
+        "status": "通过",
+        "rejected": true
+      },
+      {
+        "id": "LM-boolean",
+        "status": "通过",
+        "valid_logit_error": 3.3306690738754696e-16,
+        "finite": true
+      },
+      {
+        "id": "LM-additive",
+        "status": "通过",
+        "valid_logit_error": 3.3306690738754696e-16,
+        "finite": true
+      },
+      {
+        "id": "LM-binary-int",
+        "status": "观察",
+        "valid_logit_error": 0.5065055612288382,
+        "finite": true
+      },
+      {
+        "id": "LM-omitted",
+        "status": "观察",
+        "valid_logit_error": 0.5178962148143454,
+        "finite": true
+      },
+      {
+        "id": "LM-padded-generate",
+        "status": "观察",
+        "solo": [
+          75,
+          30,
+          190,
+          143,
+          20
+        ],
+        "batch": [
+          75,
+          141,
+          141,
+          129,
+          19
+        ]
+      },
+      {
+        "id": "LM-mask-rows",
+        "status": "通过",
+        "sliced_error": 3.3306690738754696e-16,
+        "full_matrix_error": 0.4922468480145586
+      },
+      {
+        "id": "LM-padded-gradient",
+        "status": "通过",
+        "finite": true,
+        "pad_embedding_gradient": 0.0
+      },
+      {
+        "id": "MOA-chunks",
+        "status": "通过",
+        "error": 2.7755575615628914e-17,
+        "prefix_error": 0.0,
+        "cache_length": 37
+      },
+      {
+        "id": "MOA-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 0.0,
+        "full_prefix_norm": 0.10637745499970898,
+        "split_prefix_norm": 0.10637745499970898
+      },
+      {
+        "id": "VL-chunks",
+        "status": "通过",
+        "error": 5.551115123125783e-17,
+        "prefix_error": 0.0,
+        "stream_length": 37
+      },
+      {
+        "id": "VL-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 2.0816681711721685e-17,
+        "full_prefix_norm": 0.023756763786037288,
+        "split_prefix_norm": 0.023756763786037288
+      },
+      {
+        "id": "LOCAL-chunks",
+        "status": "通过",
+        "error": 8.881784197001252e-16,
+        "prefix_error": 0.0,
+        "stream_length": 37
+      },
+      {
+        "id": "LOCAL-chunk-grad",
+        "status": "通过",
+        "input_gradient_error": 1.1102230246251565e-15,
+        "full_prefix_norm": 2.808759655401192e-09,
+        "split_prefix_norm": 2.808759655401192e-09
+      },
+      {
+        "id": "VL-right-padding",
+        "status": "观察",
+        "valid_error": 0.04797387077614121
+      },
+      {
+        "id": "DDE-active",
+        "status": "反例",
+        "first": 0.0,
+        "last": 0.11597882211208344,
+        "state": 0.15707167879990114,
+        "prefix_dx": 0.1068664504376238,
+        "suffix_dx": 0.03551270210815005
+      },
+      {
+        "id": "DDE-disabled",
+        "status": "通过",
+        "first": 0.0,
+        "last": 0.0,
+        "state": 0.0,
+        "prefix_dx": 0.0,
+        "suffix_dx": 0.0
+      },
+      {
+        "id": "CHIRAL-state",
+        "status": "反例",
+        "first": 0.0,
+        "last": 0.03722597658634186,
+        "state": 0.33633068281400447,
+        "prefix_dx": 0.0244866235048391,
+        "suffix_dx": 0.02270501528420321
+      },
+      {
+        "id": "CM-float64",
+        "status": "通过",
+        "output": [
+          0.8775825618903728,
+          -0.47942553860420295
+        ],
+        "max_error": 5.551115123125783e-17,
+        "energy": 1.0,
+        "finite_gradient": true,
+        "tolerance": 1e-10,
+        "output_dtype": "torch.float64"
+      },
+      {
+        "id": "CM-float32",
+        "status": "通过",
+        "output": [
+          0.8775877952575684,
+          -0.479400634765625
+        ],
+        "max_error": 2.4903838578005377e-05,
+        "energy": 0.9999853069987239,
+        "finite_gradient": true,
+        "tolerance": 0.0001,
+        "output_dtype": "torch.float32"
+      },
+      {
+        "id": "CM-float16",
+        "status": "反例",
+        "output": [
+          -21072.0,
+          20.625
+        ],
+        "max_error": 21072.87758256189,
+        "energy": 444029609.390625,
+        "finite_gradient": false,
+        "tolerance": 0.01,
+        "output_dtype": "torch.float16"
+      },
+      {
+        "id": "CM-bfloat16",
+        "status": "反例",
+        "output": [
+          -1.2973611611710785e+30,
+          4174708211712.0
+        ],
+        "max_error": 1.2973611611710785e+30,
+        "energy": 1.6831459825151692e+60,
+        "finite_gradient": false,
+        "tolerance": 0.01,
+        "output_dtype": "torch.bfloat16"
+      },
+      {
+        "id": "CM-autocast",
+        "status": "通过",
+        "output": [
+          0.87744140625,
+          -0.4794921875
+        ],
+        "max_error": 0.00014115564037275874,
+        "energy": 0.9998161792755127,
+        "finite_gradient": true,
+        "tolerance": 0.01,
+        "output_dtype": "torch.float32"
+      },
+      {
+        "id": "ATTN-193",
+        "status": "通过",
+        "error_output_dx": [
+          3.5762786865234375e-07,
+          1.9073486328125e-06
+        ],
+        "saved_tensor_bytes": [
+          398096,
+          1625962
+        ],
+        "peak_extra_bytes": [
+          694272,
+          3337216
+        ],
+        "nodes": [
+          [
+            "_FlashAttentionBackward"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      },
+      {
+        "id": "ATTN-385",
+        "status": "通过",
+        "error_output_dx": [
+          1.4901161193847656e-07,
+          1.7508864402770996e-06
+        ],
+        "saved_tensor_bytes": [
+          745232,
+          5633962
+        ],
+        "peak_extra_bytes": [
+          1325056,
+          12637696
+        ],
+        "nodes": [
+          [
+            "_FlashAttentionBackward"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      },
+      {
+        "id": "ATTN-769",
+        "status": "通过",
+        "error_output_dx": [
+          1.7881393432617188e-07,
+          2.7418136596679688e-06
+        ],
+        "saved_tensor_bytes": [
+          1439504,
+          20949034
+        ],
+        "peak_extra_bytes": [
+          2639872,
+          49154560
+        ],
+        "nodes": [
+          [
+            "_FlashAttentionBackward"
+          ],
+          [
+            "SoftmaxBackward0"
+          ]
+        ]
+      }
+    ]
+  },
+  "control_cpu": {
+    "revision": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+    "seed": 20261220,
+    "device": "cpu",
+    "hardware": "AMD64",
+    "python": "3.12.10",
+    "torch": "2.14.1+cu132",
+    "numpy": "2.5.1",
+    "groups": [
+      "controls"
+    ],
+    "counts": {
+      "通过": 5,
+      "反例": 3,
+      "观察": 14,
+      "异常": 0
+    },
+    "items": [
+      {
+        "id": "CLOCK-reset",
+        "status": "反例",
+        "offset": 0.0,
+        "output": 0.018177688121795654,
+        "terminal": 0.3342374191492866,
+        "input_gradient": 0.03759911126627996
+      },
+      {
+        "id": "CLOCK-advance",
+        "status": "通过",
+        "offset": 0.9749999978143814,
+        "output": 0.0,
+        "terminal": 4.440892098500626e-16,
+        "input_gradient": 4.440892098500626e-16
+      },
+      {
+        "id": "CACHE-SchwingerZPEWavePacketOp",
+        "status": "观察",
+        "error_for_A": 3.3057682987454693,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 4.095974357762973
+      },
+      {
+        "id": "CACHE-SymplecticDampedHarmonicHamiltonianOp",
+        "status": "观察",
+        "error_for_A": 7.820618795550997,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 0.0
+      },
+      {
+        "id": "CACHE-ReactionDiffusionField2DOp",
+        "status": "观察",
+        "error_for_A": 2.2592718949585624,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 4.973411491677101
+      },
+      {
+        "id": "CACHE-DBIGaugeMembraneDampingOp",
+        "status": "观察",
+        "error_for_A": 8.076551794998712,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 14.251391814612516
+      },
+      {
+        "id": "CACHE-StormerVerletSymplecticMegakernelOp",
+        "status": "观察",
+        "error_for_A": 8.721494824776224,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 0.0
+      },
+      {
+        "id": "CACHE-CrankNicolsonIMEX2DMegakernelOp",
+        "status": "观察",
+        "error_for_A": 1.7268348015930088,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 3.555383731149603
+      },
+      {
+        "id": "CACHE-RungeKuttaMidpointZPEWaveOp",
+        "status": "观察",
+        "error_for_A": 4.1422717558875295,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 0.0
+      },
+      {
+        "id": "CACHE-DBIRelativisticVerletGaugeOp",
+        "status": "观察",
+        "error_for_A": 8.076551794998712,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 14.251391814612516
+      },
+      {
+        "id": "CACHE-CheckpointedAdaptiveStormerVerletOp",
+        "status": "观察",
+        "error_for_A": 11.861246398448483,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 3.23751372589898
+      },
+      {
+        "id": "CACHE-AdaptiveCrankNicolsonIMEX2DOp",
+        "status": "观察",
+        "error_for_A": 2.408417718738834,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 4.517702048219331
+      },
+      {
+        "id": "CACHE-AdaptiveEmbeddedRK21ZPEWaveOp",
+        "status": "观察",
+        "error_for_A": 3.950038698186755,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 0.0
+      },
+      {
+        "id": "CACHE-AdaptiveDBIGaugeMembraneOp",
+        "status": "观察",
+        "error_for_A": 8.076551794998712,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 14.251391814612516
+      },
+      {
+        "id": "CACHE-DistributedSequenceParallelEngine",
+        "status": "观察",
+        "error_for_A": 10.396145354598808,
+        "error_for_B": 0.0,
+        "buffer_reuse_error": 0.0
+      },
+      {
+        "id": "EXP-torch.float16-torch.float16",
+        "status": "反例",
+        "error": 21072.87758256189,
+        "gradient_finite": false,
+        "output": [
+          -21072.0,
+          20.625
+        ]
+      },
+      {
+        "id": "EXP-torch.float16-torch.float32",
+        "status": "通过",
+        "error": 0.00014115564037275874,
+        "gradient_finite": true,
+        "output": [
+          0.87744140625,
+          -0.4794921875
+        ]
+      },
+      {
+        "id": "EXP-torch.float16-torch.float64",
+        "status": "通过",
+        "error": 0.00014115564037275874,
+        "gradient_finite": true,
+        "output": [
+          0.87744140625,
+          -0.4794921875
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.bfloat16",
+        "status": "反例",
+        "error": 1.2973611611710785e+30,
+        "gradient_finite": false,
+        "output": [
+          -1.2973611611710785e+30,
+          4174708211712.0
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.float32",
+        "status": "通过",
+        "error": 0.0013236881096272413,
+        "gradient_finite": true,
+        "output": [
+          0.87890625,
+          -0.478515625
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.float64",
+        "status": "通过",
+        "error": 0.0013236881096272413,
+        "gradient_finite": true,
+        "output": [
+          0.87890625,
+          -0.478515625
+        ]
+      },
+      {
+        "id": "WAVE-gate",
+        "status": "观察",
+        "output_error": 0.0,
+        "y_gradient": null,
+        "gate_error": 0.10964330181278231,
+        "gate_gradient": -0.09379164981918862,
+        "gate_shape": [
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  "control_gpu": {
+    "revision": "9f011b898ce207fb0384a1b474b3422ebca1c367",
+    "seed": 20261220,
+    "device": "cuda",
+    "hardware": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "python": "3.12.10",
+    "torch": "2.14.1+cu132",
+    "numpy": "2.5.1",
+    "groups": [
+      "controls"
+    ],
+    "counts": {
+      "通过": 5,
+      "反例": 3,
+      "观察": 1,
+      "异常": 0
+    },
+    "items": [
+      {
+        "id": "CLOCK-reset",
+        "status": "反例",
+        "offset": 0.0,
+        "output": 0.018177688121795654,
+        "terminal": 0.3342374191492862,
+        "input_gradient": 0.037599077346553156
+      },
+      {
+        "id": "CLOCK-advance",
+        "status": "通过",
+        "offset": 0.9749999978143814,
+        "output": 0.0,
+        "terminal": 2.220446049250313e-16,
+        "input_gradient": 4.440892098500626e-16
+      },
+      {
+        "id": "EXP-torch.float16-torch.float16",
+        "status": "反例",
+        "error": 21072.87758256189,
+        "gradient_finite": false,
+        "output": [
+          -21072.0,
+          20.625
+        ]
+      },
+      {
+        "id": "EXP-torch.float16-torch.float32",
+        "status": "通过",
+        "error": 0.00014115564037275874,
+        "gradient_finite": true,
+        "output": [
+          0.87744140625,
+          -0.4794921875
+        ]
+      },
+      {
+        "id": "EXP-torch.float16-torch.float64",
+        "status": "通过",
+        "error": 0.00014115564037275874,
+        "gradient_finite": true,
+        "output": [
+          0.87744140625,
+          -0.4794921875
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.bfloat16",
+        "status": "反例",
+        "error": 1.2973611611710785e+30,
+        "gradient_finite": false,
+        "output": [
+          -1.2973611611710785e+30,
+          4174708211712.0
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.float32",
+        "status": "通过",
+        "error": 0.0013236881096272413,
+        "gradient_finite": true,
+        "output": [
+          0.87890625,
+          -0.478515625
+        ]
+      },
+      {
+        "id": "EXP-torch.bfloat16-torch.float64",
+        "status": "通过",
+        "error": 0.0013236881096272413,
+        "gradient_finite": true,
+        "output": [
+          0.87890625,
+          -0.478515625
+        ]
+      },
+      {
+        "id": "WAVE-gate",
+        "status": "观察",
+        "output_error": 0.0,
+        "y_gradient": null,
+        "gate_error": 0.10964330181278237,
+        "gate_gradient": -0.09379164981918865,
+        "gate_shape": [
+          1,
+          1,
+          1
+        ]
+      }
+    ]
+  },
+  "dist2": {
+    "ranks": [
+      [
+        {
+          "id": "read-none",
+          "pass": true,
+          "retained": 14,
+          "step_size": 0.062119878114269944,
+          "error": 0.0
+        },
+        {
+          "id": "read-numpy",
+          "pass": true,
+          "retained": 14,
+          "step_size": 0.062119878114269944,
+          "error": 0.0
+        },
+        {
+          "id": "read-torch",
+          "pass": false,
+          "retained": 0,
+          "step_size": 0.0,
+          "error": 0.062119878114269944
+        },
+        {
+          "id": "disjoint",
+          "pass": false,
+          "error": 2.0,
+          "got": {
+            "s0_omega_raw": [
+              3.0,
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "expected": {
+            "s0_omega_raw": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s0_m_gap_raw": [
+              2.0,
+              2.0,
+              2.0,
+              2.0
+            ]
+          }
+        },
+        {
+          "id": "ring-4-4",
+          "pass": true,
+          "error": 1.7763568394002505e-15,
+          "local_dx_norm": 3.231231291768313
+        },
+        {
+          "id": "ring-3-4",
+          "pass": true,
+          "error": 2.220446049250313e-16,
+          "local_dx_norm": 1.784679089701392
+        }
+      ],
+      [
+        {
+          "id": "read-none",
+          "pass": true,
+          "retained": 14,
+          "step_size": 0.05629626686516587,
+          "error": 0.0
+        },
+        {
+          "id": "read-numpy",
+          "pass": true,
+          "retained": 14,
+          "step_size": 0.05629626686516587,
+          "error": 0.0
+        },
+        {
+          "id": "read-torch",
+          "pass": false,
+          "retained": 0,
+          "step_size": 0.0,
+          "error": 0.05629626686516587
+        },
+        {
+          "id": "disjoint",
+          "pass": false,
+          "error": 1.0,
+          "got": {
+            "s0_m_gap_raw": [
+              3.0,
+              3.0,
+              3.0,
+              3.0
+            ]
+          },
+          "expected": {
+            "s0_omega_raw": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "s0_m_gap_raw": [
+              2.0,
+              2.0,
+              2.0,
+              2.0
+            ]
+          }
+        },
+        {
+          "id": "ring-4-4",
+          "pass": true,
+          "error": 1.7763568394002505e-15,
+          "local_dx_norm": 5.437301377736579
+        },
+        {
+          "id": "ring-3-4",
+          "pass": true,
+          "error": 2.220446049250313e-16,
+          "local_dx_norm": 4.250401940394529
+        }
+      ]
+    ]
+  },
+  "replay_cpu": {
+    "device": "cpu",
+    "replay": {
+      "source": [
+        "README.md",
+        "NOTICE",
+        "LICENSE"
+      ],
+      "sha256": "ca8e5c9f6d0b923e2199bc42aba5cdce176ad97069c43f12ded71234bdc2d7c5",
+      "lengths": [
+        3,
+        5,
+        8,
+        11,
+        14,
+        17,
+        23,
+        24,
+        26,
+        31,
+        37,
+        41,
+        44,
+        48,
+        57,
+        64
+      ],
+      "cases": {
+        "left": {
+          "logits": {
+            "valid": {
+              "max": 8.326672684688674e-16,
+              "changed": 0
+            },
+            "int": {
+              "max": 0.6180351799368715,
+              "changed": 15
+            },
+            "absent": {
+              "max": 0.6554293769273555,
+              "changed": 15
+            }
+          },
+          "changed_rows": 15,
+          "changed_tokens": 56,
+          "full_length_matches": true
+        },
+        "right": {
+          "logits": {
+            "valid": {
+              "max": 5.134781488891349e-16,
+              "changed": 0
+            },
+            "int": {
+              "max": 4.597017211338539e-16,
+              "changed": 0
+            },
+            "absent": {
+              "max": 5.134781488891349e-16,
+              "changed": 0
+            }
+          },
+          "changed_rows": 15,
+          "changed_tokens": 54,
+          "full_length_matches": true
+        }
+      }
+    },
+    "kv": {
+      "sizes": [
+        {
+          "step": 8,
+          "length": 8,
+          "live_bytes": 2048,
+          "cumulative_returned_bytes": 9216
+        },
+        {
+          "step": 16,
+          "length": 16,
+          "live_bytes": 4096,
+          "cumulative_returned_bytes": 34816
+        },
+        {
+          "step": 32,
+          "length": 32,
+          "live_bytes": 8192,
+          "cumulative_returned_bytes": 135168
+        },
+        {
+          "step": 64,
+          "length": 64,
+          "live_bytes": 16384,
+          "cumulative_returned_bytes": 532480
+        },
+        {
+          "step": 128,
+          "length": 128,
+          "live_bytes": 32768,
+          "cumulative_returned_bytes": 2113536
+        }
+      ],
+      "error": 7.450580596923828e-08
+    },
+    "training": [
+      {
+        "dtype": "torch.float32",
+        "dt": 0.05,
+        "last": {
+          "step": 15,
+          "loss": 1.981250524520874,
+          "energy": 1.0000000304259342,
+          "finite_gradient": true,
+          "skew_max": 0.18749752640724182
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": true
+      },
+      {
+        "dtype": "torch.float16",
+        "dt": 0.05,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.04058837890625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.bfloat16",
+        "dt": 0.05,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.010009765625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.float32",
+        "dt": 0.5,
+        "last": {
+          "step": 15,
+          "loss": 0.5207018852233887,
+          "energy": 0.9999999910538158,
+          "finite_gradient": true,
+          "skew_max": 1.6650975942611694
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": true
+      },
+      {
+        "dtype": "torch.float16",
+        "dt": 0.5,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.406005859375
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.bfloat16",
+        "dt": 0.5,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.10009765625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      }
+    ]
+  },
+  "replay_gpu": {
+    "device": "cuda",
+    "replay": {
+      "source": [
+        "README.md",
+        "NOTICE",
+        "LICENSE"
+      ],
+      "sha256": "ca8e5c9f6d0b923e2199bc42aba5cdce176ad97069c43f12ded71234bdc2d7c5",
+      "lengths": [
+        3,
+        5,
+        8,
+        11,
+        14,
+        17,
+        23,
+        24,
+        26,
+        31,
+        37,
+        41,
+        44,
+        48,
+        57,
+        64
+      ],
+      "cases": {
+        "left": {
+          "logits": {
+            "valid": {
+              "max": 6.071532165918825e-16,
+              "changed": 0
+            },
+            "int": {
+              "max": 0.618035179936871,
+              "changed": 15
+            },
+            "absent": {
+              "max": 0.6554293769273549,
+              "changed": 15
+            }
+          },
+          "changed_rows": 15,
+          "changed_tokens": 56,
+          "full_length_matches": true
+        },
+        "right": {
+          "logits": {
+            "valid": {
+              "max": 3.3306690738754696e-16,
+              "changed": 0
+            },
+            "int": {
+              "max": 5.967448757360216e-16,
+              "changed": 0
+            },
+            "absent": {
+              "max": 3.3306690738754696e-16,
+              "changed": 0
+            }
+          },
+          "changed_rows": 15,
+          "changed_tokens": 54,
+          "full_length_matches": true
+        }
+      }
+    },
+    "kv": {
+      "sizes": [
+        {
+          "step": 8,
+          "length": 8,
+          "live_bytes": 2048,
+          "cumulative_returned_bytes": 9216
+        },
+        {
+          "step": 16,
+          "length": 16,
+          "live_bytes": 4096,
+          "cumulative_returned_bytes": 34816
+        },
+        {
+          "step": 32,
+          "length": 32,
+          "live_bytes": 8192,
+          "cumulative_returned_bytes": 135168
+        },
+        {
+          "step": 64,
+          "length": 64,
+          "live_bytes": 16384,
+          "cumulative_returned_bytes": 532480
+        },
+        {
+          "step": 128,
+          "length": 128,
+          "live_bytes": 32768,
+          "cumulative_returned_bytes": 2113536
+        }
+      ],
+      "error": 8.940696716308594e-08
+    },
+    "training": [
+      {
+        "dtype": "torch.float32",
+        "dt": 0.05,
+        "last": {
+          "step": 15,
+          "loss": 1.981250524520874,
+          "energy": 1.0000000304259342,
+          "finite_gradient": true,
+          "skew_max": 0.18749752640724182
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": true
+      },
+      {
+        "dtype": "torch.float16",
+        "dt": 0.05,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.04058837890625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.bfloat16",
+        "dt": 0.05,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.010009765625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.float32",
+        "dt": 0.5,
+        "last": {
+          "step": 15,
+          "loss": 0.5207018852233887,
+          "energy": 0.9999999910538158,
+          "finite_gradient": true,
+          "skew_max": 1.6650975942611694
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": true
+      },
+      {
+        "dtype": "torch.float16",
+        "dt": 0.5,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.406005859375
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      },
+      {
+        "dtype": "torch.bfloat16",
+        "dt": 0.5,
+        "last": {
+          "step": 1,
+          "loss": null,
+          "energy": null,
+          "finite_gradient": false,
+          "skew_max": 0.10009765625
+        },
+        "first": {
+          "step": 0,
+          "loss": 2.0,
+          "energy": 1.0,
+          "finite_gradient": true,
+          "skew_max": 0.0
+        },
+        "pass": false
+      }
+    ]
+  },
+  "blocks17": [
+    {
+      "name": "DelayedCorticospinalChaoticODEBlock",
+      "module": "corticospinal_chaotic_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": 1.7267076553917347,
+      "vjp": 1.6347628388423614,
+      "fd_error": 0.0532486297042066,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 11,
+      "control": {
+        "original": {
+          "0.01": 0.00012834983420792075,
+          "0.001": 0.0009531987893635041,
+          "0.0001": 0.005288801528830447,
+          "1e-05": 0.053248629695547486
+        },
+        "double_norm": {
+          "0.01": 3.855475114604458e-08,
+          "0.001": 3.8451222058414767e-10,
+          "0.0001": 3.16086618309755e-11,
+          "1e-05": 4.409046550881822e-11
+        }
+      },
+      "float64": {
+        "max": 1.5619309934201315e-07,
+        "key": "y",
+        "y": 1.5619309934201315e-07,
+        "dx": 1.3680584876831658e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_corticospinal_dde_bwd_kernel": 1,
+          "persistent_corticospinal_dde_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 1.0579824447631836e-06,
+        "key": "k_tdas",
+        "y": 1.366689619242615e-07,
+        "dx": 1.3020602760159455e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_corticospinal_dde_bwd_kernel": 1,
+          "persistent_corticospinal_dde_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "ChiralBoltzmannBaryogenesisBlock",
+      "module": "baryogenesis_parity_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.278209074089375,
+      "vjp": -0.3678695620754751,
+      "fd_error": 0.0896604879861001,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 12,
+      "control": {
+        "original": {
+          "0.01": 0.00033917532710975307,
+          "0.001": 0.0015012979155631379,
+          "0.0001": 0.008787838148195615,
+          "1e-05": 0.08966048739071525
+        },
+        "double_norm": {
+          "0.01": 2.912104413166361e-08,
+          "0.001": 2.9358337982898774e-10,
+          "0.0001": 1.9726498212691013e-11,
+          "1e-05": 2.716818991999048e-10
+        }
+      },
+      "float64": {
+        "max": 2.0366954646464007e-07,
+        "key": "omega_bar",
+        "y": 7.651402119438387e-08,
+        "dx": 1.3631221764522875e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_chiral_boltzmann_bwd_kernel": 1,
+          "persistent_chiral_boltzmann_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 6.212325855503728e-07,
+        "key": "delta_p",
+        "y": 1.147710317915758e-07,
+        "dx": 1.9584064498941383e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_chiral_boltzmann_bwd_kernel": 1,
+          "persistent_chiral_boltzmann_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "SplitStepSchrodingerTidalBlock",
+      "module": "quantum_tidal_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -2.1794758914950307,
+      "vjp": -2.2025255535489094,
+      "fd_error": 0.010465105395367148,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 13,
+      "control": {
+        "original": {
+          "0.01": 2.3766440526916905e-05,
+          "0.001": 0.00011305392390275129,
+          "0.0001": 0.009074697773318863,
+          "1e-05": 0.010465105645448674
+        },
+        "double_out": {
+          "0.01": 1.9661292397553425e-05,
+          "0.001": 3.8866294744706876e-05,
+          "0.0001": 0.004356068877990343,
+          "1e-05": 0.011122912756767005
+        },
+        "double_norm": {
+          "0.01": 9.335844928673765e-08,
+          "0.001": 9.306689262774871e-10,
+          "0.0001": 1.2295432436931072e-11,
+          "1e-05": 3.913163871641883e-10
+        }
+      },
+      "float64": {
+        "max": 1.651671358767072e-07,
+        "key": "v_ext_scale",
+        "y": 1.5178325593905114e-07,
+        "dx": 1.5615599056932332e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_schrodinger_kinetic_phase_bwd_kernel": 4,
+          "fused_schrodinger_kinetic_phase_fwd_kernel": 4,
+          "fused_schrodinger_potential_kick_bwd_kernel": 8,
+          "fused_schrodinger_potential_kick_fwd_kernel": 8
+        }
+      },
+      "float32": {
+        "max": 3.630247353876955e-06,
+        "key": "inv_mass_raw",
+        "y": 5.881600721273977e-07,
+        "dx": 7.28727962312133e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_schrodinger_kinetic_phase_bwd_kernel": 4,
+          "fused_schrodinger_kinetic_phase_fwd_kernel": 4,
+          "fused_schrodinger_potential_kick_bwd_kernel": 8,
+          "fused_schrodinger_potential_kick_fwd_kernel": 8
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "SymplecticRelativisticBraneBlock",
+      "module": "supermembrane_spacetime_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.6015163354078368,
+      "vjp": -0.8152099928337792,
+      "fd_error": 0.21369365742594237,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 14,
+      "control": {
+        "original": {
+          "0.01": 0.0004111594987289413,
+          "0.001": 0.0019230249849726544,
+          "0.0001": 0.010769121464094034,
+          "1e-05": 0.21369365708679788
+        },
+        "double_out": {
+          "0.01": 0.0001470146057606092,
+          "0.001": 0.0005960328854721642,
+          "0.0001": 0.0075351627582328495,
+          "1e-05": 0.08608067309946454
+        },
+        "double_norm": {
+          "0.01": 3.1416968377939725e-06,
+          "0.001": 3.1428149860346366e-08,
+          "0.0001": 2.9009794566547953e-10,
+          "1e-05": 1.4095102862654585e-10
+        }
+      },
+      "float64": {
+        "max": 8.556724043424969e-07,
+        "key": "w_kk",
+        "y": 1.252188120478779e-07,
+        "dx": 3.500749215760702e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_brane_relativistic_drift_bwd_kernel": 8,
+          "fused_brane_relativistic_drift_fwd_kernel": 8,
+          "fused_brane_symplectic_kick_bwd_kernel": 9,
+          "fused_brane_symplectic_kick_fwd_kernel": 9
+        }
+      },
+      "float32": {
+        "max": 9.465658826419222e-07,
+        "key": "c_light_raw",
+        "y": 1.9565438157500463e-07,
+        "dx": 4.784358461873097e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_brane_relativistic_drift_bwd_kernel": 8,
+          "fused_brane_relativistic_drift_fwd_kernel": 8,
+          "fused_brane_symplectic_kick_bwd_kernel": 9,
+          "fused_brane_symplectic_kick_fwd_kernel": 9
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "GaussianQuantumOpticsZPEBlock",
+      "module": "vacuum_zpe_fluctuation_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -3.330789975386494,
+      "vjp": -3.3241984705541507,
+      "fd_error": 0.0019789614118729953,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 10,
+      "control": {
+        "original": {
+          "0.01": 4.843732070249658e-05,
+          "0.001": 0.0002546093260589083,
+          "0.0001": 0.0023312091112391645,
+          "1e-05": 0.0019789615121386665
+        },
+        "double_norm": {
+          "0.01": 2.358711699294942e-07,
+          "0.001": 2.358250256527315e-09,
+          "0.0001": 3.109948657431149e-11,
+          "1e-05": 8.514795830334675e-11
+        }
+      },
+      "float64": {
+        "max": 1.2677880241443696e-07,
+        "key": "alpha_cas",
+        "y": 7.81096099659114e-08,
+        "dx": 5.381225785302784e-08,
+        "mismatch": [],
+        "kernels": {
+          "fused_gaussian_quantum_channel_bwd_kernel": 1,
+          "fused_gaussian_quantum_channel_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 6.690643471943779e-07,
+        "key": "m_gap",
+        "y": 2.538562125606023e-07,
+        "dx": 2.46238174635516e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_gaussian_quantum_channel_bwd_kernel": 1,
+          "fused_gaussian_quantum_channel_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "LindbladBlochResourceBlock",
+      "module": "quantum_resource_phasing_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": 2.149417264440956,
+      "vjp": 2.1494172641493963,
+      "fd_error": 1.3564591209121652e-10,
+      "alone_error": 1.4537115381369808e-16,
+      "unused": [],
+      "parameter_grads": 8,
+      "float64": {
+        "max": 1.1262802651014526e-15,
+        "key": "in_proj.weight",
+        "y": 2.1461731286132757e-16,
+        "dx": 2.4757953852682282e-16,
+        "mismatch": [],
+        "kernels": {
+          "_lindblad_bloch_scan_bwd_kernel": 1,
+          "_lindblad_bloch_scan_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 4.7029666716876433e-07,
+        "key": "in_proj.weight",
+        "y": 1.5362905235993043e-07,
+        "dx": 1.9937739755474256e-07,
+        "mismatch": [],
+        "kernels": {
+          "_lindblad_bloch_scan_bwd_kernel": 1,
+          "_lindblad_bloch_scan_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "SpinalCPGReflexODEBlock",
+      "module": "spinal_cord_pathway_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.49109513655665177,
+      "vjp": -0.491095135515234,
+      "fd_error": 1.041417785341281e-09,
+      "alone_error": 1.6118262222063096e-16,
+      "unused": [],
+      "parameter_grads": 14,
+      "float64": {
+        "max": 6.656339220988155e-16,
+        "key": "in_proj.weight",
+        "y": 3.17231637367712e-16,
+        "dx": 2.7274168351001906e-16,
+        "mismatch": [],
+        "kernels": {
+          "_spinal_cpg_renshaw_ode_bwd_kernel": 1,
+          "_spinal_cpg_renshaw_ode_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 7.851539230849929e-07,
+        "key": "in_proj.bias",
+        "y": 1.703124458459645e-07,
+        "dx": 1.4642706610603647e-07,
+        "mismatch": [],
+        "kernels": {
+          "_spinal_cpg_renshaw_ode_bwd_kernel": 1,
+          "_spinal_cpg_renshaw_ode_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "CorticolimbicBistableMemoryBlock",
+      "module": "dissociative_trauma_neuro_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": 0.4044062052344088,
+      "vjp": 0.4044062055179355,
+      "fd_error": 2.835267021161769e-10,
+      "alone_error": 2.6377648139951755e-16,
+      "unused": [],
+      "parameter_grads": 15,
+      "float64": {
+        "max": 1.540732839435877e-15,
+        "key": "theta_c",
+        "y": 2.623976506128512e-16,
+        "dx": 2.2086774534482596e-16,
+        "mismatch": [],
+        "kernels": {
+          "_corticolimbic_bistable_mem_bwd_kernel": 1,
+          "_corticolimbic_bistable_mem_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 6.966073134015405e-07,
+        "key": "w_cc_raw",
+        "y": 1.0565525380962909e-07,
+        "dx": 1.1857745942101472e-07,
+        "mismatch": [],
+        "kernels": {
+          "_corticolimbic_bistable_mem_bwd_kernel": 1,
+          "_corticolimbic_bistable_mem_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "ImplicitFixedPointRooflineBlock",
+      "module": "cpu_gpu_self_bootstrapping_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.2677542742191008,
+      "vjp": -0.26775427355906567,
+      "fd_error": 6.60035137656223e-10,
+      "alone_error": 1.3698884044317202e-16,
+      "unused": [],
+      "parameter_grads": 9,
+      "float64": {
+        "max": 5.551115123125783e-16,
+        "key": "gqq_raw",
+        "y": 1.36988840443172e-16,
+        "dx": 2.1782111195279794e-16,
+        "mismatch": [],
+        "kernels": {
+          "_implicit_fixedpoint_ift_bwd_kernel": 1,
+          "_implicit_fixedpoint_newton_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 2.980232238769531e-07,
+        "key": "gqq_raw",
+        "y": 7.354532134819165e-08,
+        "dx": 1.1694180344374901e-07,
+        "mismatch": [],
+        "kernels": {
+          "_implicit_fixedpoint_ift_bwd_kernel": 1,
+          "_implicit_fixedpoint_newton_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "TwoCompartmentDendriticFHNBlock",
+      "module": "neuro_nonlinear_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -1.1590681426199012,
+      "vjp": -1.1590681428528362,
+      "fd_error": 2.0096748069087386e-10,
+      "alone_error": 1.4827646324960165e-16,
+      "unused": [],
+      "parameter_grads": 15,
+      "float64": {
+        "max": 7.762276858797394e-16,
+        "key": "in_proj.weight",
+        "y": 2.224146948744025e-16,
+        "dx": 2.1295812760979643e-16,
+        "mismatch": [],
+        "kernels": {
+          "_two_comp_dendritic_fhn_stp_bwd_kernel": 1,
+          "_two_comp_dendritic_fhn_stp_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.333871475754045e-07,
+        "key": "in_proj.weight",
+        "y": 1.5921063367822336e-07,
+        "dx": 1.1433101550065609e-07,
+        "mismatch": [],
+        "kernels": {
+          "_two_comp_dendritic_fhn_stp_bwd_kernel": 1,
+          "_two_comp_dendritic_fhn_stp_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "ActiveInferenceMultiAgentBlock",
+      "module": "tulpa_neuro_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.2772629095204593,
+      "vjp": -0.27726290957931443,
+      "fd_error": 5.88551429814288e-11,
+      "alone_error": 6.574756649106484e-17,
+      "unused": [],
+      "parameter_grads": 22,
+      "float64": {
+        "max": 5.481767047962533e-16,
+        "key": "in_proj.weight",
+        "y": 2.629902659642593e-16,
+        "dx": 2.204357689460407e-16,
+        "mismatch": [],
+        "kernels": {
+          "_active_inference_star_cn_bwd_kernel": 1,
+          "_active_inference_star_cn_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 2.943001419998185e-07,
+        "key": "in_proj.weight",
+        "y": 1.4119182561454094e-07,
+        "dx": 1.1834556217751574e-07,
+        "mismatch": [],
+        "kernels": {
+          "_active_inference_star_cn_bwd_kernel": 1,
+          "_active_inference_star_cn_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "WakeSleepConsolidationOp",
+      "module": "sleep_subconscious_neuro_operators",
+      "shape": [
+        2,
+        32
+      ],
+      "fd": -0.13174313142627625,
+      "vjp": -0.1317431314229049,
+      "fd_error": 3.3713587477279816e-12,
+      "alone_error": 0.0,
+      "unused": [
+        "dream_gen.enc.0.weight",
+        "dream_gen.enc.0.bias",
+        "dream_gen.enc.1.weight",
+        "dream_gen.enc.1.bias",
+        "dream_gen.enc.3.weight",
+        "dream_gen.enc.3.bias",
+        "dream_gen.enc_mu.weight",
+        "dream_gen.enc_mu.bias",
+        "dream_gen.enc_logvar.weight",
+        "dream_gen.enc_logvar.bias",
+        "dream_gen.dec.0.weight",
+        "dream_gen.dec.0.bias",
+        "dream_gen.dec.1.weight",
+        "dream_gen.dec.1.bias",
+        "dream_gen.dec.3.weight",
+        "dream_gen.dec.3.bias",
+        "dream_gen.dec.5.weight",
+        "dream_gen.dec.5.bias"
+      ],
+      "parameter_grads": 10,
+      "float64": {
+        "max": 1.097913969901101e-15,
+        "key": "neo_enc.3.weight",
+        "y": 4.440892098500626e-16,
+        "dx": 6.106226635438361e-16,
+        "mismatch": [],
+        "kernels": {}
+      },
+      "float32": {
+        "max": 5.07147483052399e-07,
+        "key": "neo_enc.1.weight",
+        "y": 2.682209014892578e-07,
+        "dx": 1.9371509552001953e-07,
+        "mismatch": [],
+        "kernels": {}
+      },
+      "pass": true
+    },
+    {
+      "name": "UnifiedPhysicalWaveDynamicsModule",
+      "module": "physical_wave_dynamics_operators",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.9376974148267435,
+      "vjp": -0.9376974140813955,
+      "fd_error": 7.453480055374939e-10,
+      "alone_error": 0.0,
+      "unused": [
+        "kappa_shut_raw"
+      ],
+      "parameter_grads": 22,
+      "float64": {
+        "max": 5.4207672264793925e-16,
+        "key": "op_ham.dt_raw",
+        "y": 3.2804363663261276e-16,
+        "dx": 2.46116975446028e-16,
+        "mismatch": [],
+        "kernels": {
+          "dbi_gauge_membrane_damping_bwd_kernel": 1,
+          "dbi_gauge_membrane_damping_fwd_kernel": 1,
+          "persistent_symplectic_harmonic_adjoint_bwd_kernel": 1,
+          "persistent_symplectic_harmonic_sram_fwd_kernel": 1,
+          "reaction_diffusion_2d_adjoint_bwd_kernel": 1,
+          "reaction_diffusion_2d_stencil_fwd_kernel": 1,
+          "schwinger_zpe_wave_bwd_kernel": 1,
+          "schwinger_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.485704313280231e-07,
+        "key": "op_ham.kappa_raw",
+        "y": 8.805853990839447e-08,
+        "dx": 1.321330368267987e-07,
+        "mismatch": [],
+        "kernels": {
+          "dbi_gauge_membrane_damping_bwd_kernel": 1,
+          "dbi_gauge_membrane_damping_fwd_kernel": 1,
+          "persistent_symplectic_harmonic_adjoint_bwd_kernel": 1,
+          "persistent_symplectic_harmonic_sram_fwd_kernel": 1,
+          "reaction_diffusion_2d_adjoint_bwd_kernel": 1,
+          "reaction_diffusion_2d_stencil_fwd_kernel": 1,
+          "schwinger_zpe_wave_bwd_kernel": 1,
+          "schwinger_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "UnifiedHighOrderPhysicsMegakernelModule",
+      "module": "high_order_pde_ode_megakernels",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.4272114161096851,
+      "vjp": -0.4272114171756648,
+      "fd_error": 1.0659796934042731e-09,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 25,
+      "float64": {
+        "max": 7.542897328040098e-16,
+        "key": "op_verlet.kappa_raw",
+        "y": 2.511845748071185e-16,
+        "dx": 2.0588541072261357e-16,
+        "mismatch": [],
+        "kernels": {
+          "crank_nicolson_imex_2d_bwd_kernel": 1,
+          "crank_nicolson_imex_2d_fwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_bwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_fwd_kernel": 1,
+          "persistent_stormer_verlet_adjoint_bwd_kernel": 1,
+          "persistent_stormer_verlet_sram_fwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_bwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 4.872129012558906e-07,
+        "key": "op_verlet.kappa_raw",
+        "y": 8.990245314126812e-08,
+        "dx": 1.4737850484506835e-07,
+        "mismatch": [],
+        "kernels": {
+          "crank_nicolson_imex_2d_bwd_kernel": 1,
+          "crank_nicolson_imex_2d_fwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_bwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_fwd_kernel": 1,
+          "persistent_stormer_verlet_adjoint_bwd_kernel": 1,
+          "persistent_stormer_verlet_sram_fwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_bwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "CheckpointedAdaptiveStormerVerletModule",
+      "module": "adaptive_checkpointed_adjoint_megakernels",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": 0.7351883706263606,
+      "vjp": 0.7351883697869976,
+      "fd_error": 8.393629125080793e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 6,
+      "float64": {
+        "max": 9.389977090452609e-16,
+        "key": "y",
+        "y": 9.389977090452609e-16,
+        "dx": 5.055288890182759e-16,
+        "mismatch": [],
+        "kernels": {
+          "checkpointed_adaptive_verlet_adjoint_bwd_kernel": 1,
+          "checkpointed_adaptive_verlet_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 6.304320342122148e-07,
+        "key": "y",
+        "y": 6.304320342122148e-07,
+        "dx": 3.256844883751807e-07,
+        "mismatch": [],
+        "kernels": {
+          "checkpointed_adaptive_verlet_adjoint_bwd_kernel": 1,
+          "checkpointed_adaptive_verlet_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "DistributedSequenceParallelModule",
+      "module": "distributed_sequence_parallel_adjoint",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": 1.5278346818803354,
+      "vjp": 1.5278346816612265,
+      "fd_error": 1.4341142782127178e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 8,
+      "float64": {
+        "max": 9.708609019632683e-16,
+        "key": "lam_raw",
+        "y": 4.918705878757204e-16,
+        "dx": 3.6873022083209723e-16,
+        "mismatch": [],
+        "kernels": {
+          "ring_delta_oja_chunk_bwd_kernel": 1,
+          "ring_delta_oja_chunk_fwd_kernel": 1,
+          "ring_verlet_chunk_bwd_kernel": 1,
+          "ring_verlet_chunk_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 4.780261979602091e-07,
+        "key": "gamma_raw",
+        "y": 2.462502821509812e-07,
+        "dx": 1.6496710951757283e-07,
+        "mismatch": [],
+        "kernels": {
+          "ring_delta_oja_chunk_bwd_kernel": 1,
+          "ring_delta_oja_chunk_fwd_kernel": 1,
+          "ring_verlet_chunk_bwd_kernel": 1,
+          "ring_verlet_chunk_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "HybridPhysicalMoABlock",
+      "module": "deepspeed_megatron_physics_plugin",
+      "shape": [
+        2,
+        17,
+        32
+      ],
+      "fd": -0.49755034083887034,
+      "vjp": -0.49755034290301614,
+      "fd_error": 2.064145798730266e-09,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 14,
+      "float64": {
+        "max": 1.0921824505128376e-15,
+        "key": "s1_gamma_raw",
+        "y": 2.6330317545181814e-16,
+        "dx": 2.306141446410329e-16,
+        "mismatch": [],
+        "kernels": {
+          "fused_stage0_schwinger_zpe_bwd_kernel": 1,
+          "fused_stage0_schwinger_zpe_kernel": 1,
+          "fused_stage1_symplectic_reflex_bwd_kernel": 1,
+          "fused_stage1_symplectic_reflex_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_bwd_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_kernel": 1,
+          "fused_stage6_dbi_membrane_bwd_kernel": 1,
+          "fused_stage6_dbi_membrane_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 4.1045260961078303e-07,
+        "key": "s1_gamma_raw",
+        "y": 1.4135980927169094e-07,
+        "dx": 1.238100231766173e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_stage0_schwinger_zpe_bwd_kernel": 1,
+          "fused_stage0_schwinger_zpe_kernel": 1,
+          "fused_stage1_symplectic_reflex_bwd_kernel": 1,
+          "fused_stage1_symplectic_reflex_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_bwd_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_kernel": 1,
+          "fused_stage6_dbi_membrane_bwd_kernel": 1,
+          "fused_stage6_dbi_membrane_kernel": 1
+        }
+      },
+      "pass": true
+    }
+  ],
+  "blocks32": [
+    {
+      "name": "DelayedCorticospinalChaoticODEBlock",
+      "module": "corticospinal_chaotic_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -0.8740345961655293,
+      "vjp": -0.9958837318476176,
+      "fd_error": 0.12184913568208833,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 11,
+      "control": {
+        "original": {
+          "0.01": 0.00023356204934998903,
+          "0.001": 0.0005130518494305125,
+          "0.0001": 0.020380197385656884,
+          "1e-05": 0.12184913470046332
+        },
+        "double_norm": {
+          "0.01": 3.4332757525845636e-08,
+          "0.001": 3.363861411642688e-10,
+          "0.0001": 2.044620028840427e-11,
+          "1e-05": 1.3161038925346702e-10
+        }
+      },
+      "float64": {
+        "max": 1.3930774082965003e-07,
+        "key": "y",
+        "y": 1.3930774082965003e-07,
+        "dx": 1.1454413062420475e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_corticospinal_dde_bwd_kernel": 1,
+          "persistent_corticospinal_dde_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 8.460040058289676e-07,
+        "key": "out_proj.weight",
+        "y": 1.7413467603706254e-07,
+        "dx": 1.6383109625612086e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_corticospinal_dde_bwd_kernel": 1,
+          "persistent_corticospinal_dde_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "ChiralBoltzmannBaryogenesisBlock",
+      "module": "baryogenesis_parity_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.189012328239869,
+      "vjp": -1.2038156812507395,
+      "fd_error": 0.012297026232030852,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 12,
+      "control": {
+        "original": {
+          "0.01": 0.0001879076206004075,
+          "0.001": 0.00016227665983028434,
+          "0.0001": 0.0089687849711211,
+          "1e-05": 0.012297025474580501
+        },
+        "double_norm": {
+          "0.01": 1.835322090482069e-08,
+          "0.001": 1.8589825763463922e-10,
+          "0.0001": 5.63865755142732e-13,
+          "1e-05": 1.0087100911620712e-09
+        }
+      },
+      "float64": {
+        "max": 2.851526900108371e-07,
+        "key": "delta_p",
+        "y": 1.5412952690943558e-07,
+        "dx": 1.3752396919838105e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_chiral_boltzmann_bwd_kernel": 1,
+          "persistent_chiral_boltzmann_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 1.3802587571091952e-06,
+        "key": "mass_m",
+        "y": 1.5412953878739202e-07,
+        "dx": 2.0344726470577862e-07,
+        "mismatch": [],
+        "kernels": {
+          "persistent_chiral_boltzmann_bwd_kernel": 1,
+          "persistent_chiral_boltzmann_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "SplitStepSchrodingerTidalBlock",
+      "module": "quantum_tidal_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -2.03970479581983,
+      "vjp": -1.9398150479906042,
+      "fd_error": 0.04897264939217664,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 13,
+      "control": {
+        "original": {
+          "0.01": 0.00013184265447412658,
+          "0.001": 0.0004093965156737546,
+          "0.0001": 0.018226619236390115,
+          "1e-05": 0.04897264879960135
+        },
+        "double_out": {
+          "0.01": 7.348421547570973e-05,
+          "0.001": 0.00024213301834613945,
+          "0.0001": 0.003281131472255505,
+          "1e-05": 0.0245756919967207
+        },
+        "double_norm": {
+          "0.01": 3.305927774713479e-08,
+          "0.001": 3.293266362546975e-10,
+          "0.0001": 2.447050383380387e-11,
+          "1e-05": 2.859696670326509e-10
+        }
+      },
+      "float64": {
+        "max": 1.6828307429610578e-07,
+        "key": "harm_weights",
+        "y": 1.4252148440116605e-07,
+        "dx": 1.477927948394472e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_schrodinger_kinetic_phase_bwd_kernel": 4,
+          "fused_schrodinger_kinetic_phase_fwd_kernel": 4,
+          "fused_schrodinger_potential_kick_bwd_kernel": 8,
+          "fused_schrodinger_potential_kick_fwd_kernel": 8
+        }
+      },
+      "float32": {
+        "max": 2.9314259247697366e-06,
+        "key": "inv_mass_raw",
+        "y": 1.0154654316326675e-06,
+        "dx": 7.600774445723377e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_schrodinger_kinetic_phase_bwd_kernel": 4,
+          "fused_schrodinger_kinetic_phase_fwd_kernel": 4,
+          "fused_schrodinger_potential_kick_bwd_kernel": 8,
+          "fused_schrodinger_potential_kick_fwd_kernel": 8
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "SymplecticRelativisticBraneBlock",
+      "module": "supermembrane_spacetime_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.5277276270708737,
+      "vjp": -2.12881346699643,
+      "fd_error": 0.28235721412155285,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 14,
+      "control": {
+        "original": {
+          "0.01": 0.0002289919026310657,
+          "0.001": 0.0009599031589069695,
+          "0.0001": 0.001184594638498085,
+          "1e-05": 0.28235721397428715
+        },
+        "double_out": {
+          "0.01": 0.00013576705137371888,
+          "0.001": 0.000767211396675002,
+          "0.0001": 0.005873491084489008,
+          "1e-05": 0.11811703828558114
+        },
+        "double_norm": {
+          "0.01": 1.5431553971928586e-08,
+          "0.001": 1.5756534571532767e-10,
+          "0.0001": 2.0945156621667083e-11,
+          "1e-05": 2.0788804331699953e-10
+        }
+      },
+      "float64": {
+        "max": 4.896879671546693e-07,
+        "key": "dx",
+        "y": 2.2849569856847444e-07,
+        "dx": 4.896879671546693e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_brane_relativistic_drift_bwd_kernel": 8,
+          "fused_brane_relativistic_drift_fwd_kernel": 8,
+          "fused_brane_symplectic_kick_bwd_kernel": 9,
+          "fused_brane_symplectic_kick_fwd_kernel": 9
+        }
+      },
+      "float32": {
+        "max": 7.964170335399657e-07,
+        "key": "pi_proj.weight",
+        "y": 2.856196014563096e-07,
+        "dx": 4.080733892241529e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_brane_relativistic_drift_bwd_kernel": 8,
+          "fused_brane_relativistic_drift_fwd_kernel": 8,
+          "fused_brane_symplectic_kick_bwd_kernel": 9,
+          "fused_brane_symplectic_kick_fwd_kernel": 9
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "GaussianQuantumOpticsZPEBlock",
+      "module": "vacuum_zpe_fluctuation_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -2.930109954135673,
+      "vjp": -3.273465984722641,
+      "fd_error": 0.10489066701454068,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 10,
+      "control": {
+        "original": {
+          "0.01": 0.0006024257712911146,
+          "0.001": 0.0004282807380600686,
+          "0.0001": 0.005900566308621428,
+          "1e-05": 0.10489066684132618
+        },
+        "double_norm": {
+          "0.01": 0.0005459798833575281,
+          "0.001": 5.451903044134921e-06,
+          "0.0001": 5.448460499340092e-08,
+          "1e-05": 6.611977287430853e-10
+        }
+      },
+      "float64": {
+        "max": 1.457781304960633e-07,
+        "key": "y",
+        "y": 1.457781304960633e-07,
+        "dx": 1.198645474886355e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_gaussian_quantum_channel_bwd_kernel": 1,
+          "fused_gaussian_quantum_channel_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 8.95816643771584e-07,
+        "key": "gamma_raw",
+        "y": 3.6444532624015824e-07,
+        "dx": 4.656926983296721e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_gaussian_quantum_channel_bwd_kernel": 1,
+          "fused_gaussian_quantum_channel_fwd_kernel": 1
+        }
+      },
+      "pass": false
+    },
+    {
+      "name": "LindbladBlochResourceBlock",
+      "module": "quantum_resource_phasing_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": 0.31839552434576035,
+      "vjp": 0.31839552405870597,
+      "fd_error": 2.870543802657721e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 8,
+      "float64": {
+        "max": 9.295989662991844e-16,
+        "key": "in_proj.weight",
+        "y": 2.6756460104810857e-16,
+        "dx": 3.0210114022847094e-16,
+        "mismatch": [],
+        "kernels": {
+          "_lindblad_bloch_scan_bwd_kernel": 1,
+          "_lindblad_bloch_scan_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 1.0979640452708543e-06,
+        "key": "in_proj.weight",
+        "y": 1.4364764611425575e-07,
+        "dx": 1.6218932229840436e-07,
+        "mismatch": [],
+        "kernels": {
+          "_lindblad_bloch_scan_bwd_kernel": 1,
+          "_lindblad_bloch_scan_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "SpinalCPGReflexODEBlock",
+      "module": "spinal_cord_pathway_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -2.315301194144581,
+      "vjp": -2.3153011927562908,
+      "fd_error": 5.996154517875224e-10,
+      "alone_error": 1.4581934383582017e-16,
+      "unused": [],
+      "parameter_grads": 14,
+      "float64": {
+        "max": 9.29265795856046e-16,
+        "key": "out_proj.weight",
+        "y": 2.7173987728086344e-16,
+        "dx": 2.591460423012269e-16,
+        "mismatch": [],
+        "kernels": {
+          "_spinal_cpg_renshaw_ode_bwd_kernel": 1,
+          "_spinal_cpg_renshaw_ode_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 9.598372116089111e-07,
+        "key": "in_proj.bias",
+        "y": 1.4588923170426852e-07,
+        "dx": 1.3912797645175522e-07,
+        "mismatch": [],
+        "kernels": {
+          "_spinal_cpg_renshaw_ode_bwd_kernel": 1,
+          "_spinal_cpg_renshaw_ode_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "CorticolimbicBistableMemoryBlock",
+      "module": "dissociative_trauma_neuro_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -0.5682094599279708,
+      "vjp": -0.5682094600208129,
+      "fd_error": 9.284206736737133e-11,
+      "alone_error": 1.414670246514479e-16,
+      "unused": [],
+      "parameter_grads": 15,
+      "float64": {
+        "max": 1.2441638610619564e-15,
+        "key": "theta_c",
+        "y": 2.829340493028958e-16,
+        "dx": 2.6350116678741053e-16,
+        "mismatch": [],
+        "kernels": {
+          "_corticolimbic_bistable_mem_bwd_kernel": 1,
+          "_corticolimbic_bistable_mem_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 6.327997846793266e-07,
+        "key": "in_proj.bias",
+        "y": 1.518990648941666e-07,
+        "dx": 1.414661266433059e-07,
+        "mismatch": [],
+        "kernels": {
+          "_corticolimbic_bistable_mem_bwd_kernel": 1,
+          "_corticolimbic_bistable_mem_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "ImplicitFixedPointRooflineBlock",
+      "module": "cpu_gpu_self_bootstrapping_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.1103505570986272,
+      "vjp": -1.1103505563728926,
+      "fd_error": 6.53608519309634e-10,
+      "alone_error": 1.3466283907456325e-16,
+      "unused": [],
+      "parameter_grads": 9,
+      "float64": {
+        "max": 9.556396388143507e-16,
+        "key": "alpha_raw",
+        "y": 2.693256781491265e-16,
+        "dx": 2.4727441780513467e-16,
+        "mismatch": [],
+        "kernels": {
+          "_implicit_fixedpoint_ift_bwd_kernel": 1,
+          "_implicit_fixedpoint_newton_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.731309868866846e-07,
+        "key": "alpha_raw",
+        "y": 1.4459311749774092e-07,
+        "dx": 1.327544531153753e-07,
+        "mismatch": [],
+        "kernels": {
+          "_implicit_fixedpoint_ift_bwd_kernel": 1,
+          "_implicit_fixedpoint_newton_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "TwoCompartmentDendriticFHNBlock",
+      "module": "neuro_nonlinear_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.4328015691233984,
+      "vjp": -1.4328015683195279,
+      "fd_error": 5.610480495164174e-10,
+      "alone_error": 1.3208127158700792e-16,
+      "unused": [],
+      "parameter_grads": 15,
+      "float64": {
+        "max": 1.269038437483223e-15,
+        "key": "a_fhn",
+        "y": 1.9812190738051186e-16,
+        "dx": 2.1749007730189156e-16,
+        "mismatch": [],
+        "kernels": {
+          "_two_comp_dendritic_fhn_stp_bwd_kernel": 1,
+          "_two_comp_dendritic_fhn_stp_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 4.607931000699413e-07,
+        "key": "tau_s_raw",
+        "y": 2.127317694900947e-07,
+        "dx": 2.3352817756828743e-07,
+        "mismatch": [],
+        "kernels": {
+          "_two_comp_dendritic_fhn_stp_bwd_kernel": 1,
+          "_two_comp_dendritic_fhn_stp_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "ActiveInferenceMultiAgentBlock",
+      "module": "tulpa_neuro_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -0.421904643843618,
+      "vjp": -0.4219046441469928,
+      "fd_error": 3.033748252612156e-10,
+      "alone_error": 6.724156795962199e-17,
+      "unused": [],
+      "parameter_grads": 22,
+      "float64": {
+        "max": 4.1174671713881893e-16,
+        "key": "in_proj.weight",
+        "y": 2.689662718384879e-16,
+        "dx": 2.4954822527469513e-16,
+        "mismatch": [],
+        "kernels": {
+          "_active_inference_star_cn_bwd_kernel": 1,
+          "_active_inference_star_cn_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.738598116927946e-07,
+        "key": "a3_0",
+        "y": 1.4440016172818115e-07,
+        "dx": 1.3397519958285482e-07,
+        "mismatch": [],
+        "kernels": {
+          "_active_inference_star_cn_bwd_kernel": 1,
+          "_active_inference_star_cn_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "WakeSleepConsolidationOp",
+      "module": "sleep_subconscious_neuro_operators",
+      "shape": [
+        2,
+        32
+      ],
+      "fd": -0.13174313142627625,
+      "vjp": -0.1317431314229049,
+      "fd_error": 3.3713587477279816e-12,
+      "alone_error": 0.0,
+      "unused": [
+        "dream_gen.enc.0.weight",
+        "dream_gen.enc.0.bias",
+        "dream_gen.enc.1.weight",
+        "dream_gen.enc.1.bias",
+        "dream_gen.enc.3.weight",
+        "dream_gen.enc.3.bias",
+        "dream_gen.enc_mu.weight",
+        "dream_gen.enc_mu.bias",
+        "dream_gen.enc_logvar.weight",
+        "dream_gen.enc_logvar.bias",
+        "dream_gen.dec.0.weight",
+        "dream_gen.dec.0.bias",
+        "dream_gen.dec.1.weight",
+        "dream_gen.dec.1.bias",
+        "dream_gen.dec.3.weight",
+        "dream_gen.dec.3.bias",
+        "dream_gen.dec.5.weight",
+        "dream_gen.dec.5.bias"
+      ],
+      "parameter_grads": 10,
+      "float64": {
+        "max": 1.097913969901101e-15,
+        "key": "neo_enc.3.weight",
+        "y": 4.440892098500626e-16,
+        "dx": 6.106226635438361e-16,
+        "mismatch": [],
+        "kernels": {}
+      },
+      "float32": {
+        "max": 5.07147483052399e-07,
+        "key": "neo_enc.1.weight",
+        "y": 2.682209014892578e-07,
+        "dx": 1.9371509552001953e-07,
+        "mismatch": [],
+        "kernels": {}
+      },
+      "pass": true
+    },
+    {
+      "name": "UnifiedPhysicalWaveDynamicsModule",
+      "module": "physical_wave_dynamics_operators",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.8046594469467434,
+      "vjp": -1.804659447125595,
+      "fd_error": 9.910545753187048e-11,
+      "alone_error": 0.0,
+      "unused": [
+        "kappa_shut_raw"
+      ],
+      "parameter_grads": 22,
+      "float64": {
+        "max": 1.884719537701453e-15,
+        "key": "op_ham.dt_raw",
+        "y": 3.280661143039588e-16,
+        "dx": 3.0021013510918336e-16,
+        "mismatch": [],
+        "kernels": {
+          "dbi_gauge_membrane_damping_bwd_kernel": 1,
+          "dbi_gauge_membrane_damping_fwd_kernel": 1,
+          "persistent_symplectic_harmonic_adjoint_bwd_kernel": 1,
+          "persistent_symplectic_harmonic_sram_fwd_kernel": 1,
+          "reaction_diffusion_2d_adjoint_bwd_kernel": 1,
+          "reaction_diffusion_2d_stencil_fwd_kernel": 1,
+          "schwinger_zpe_wave_bwd_kernel": 1,
+          "schwinger_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.9102766286098143e-07,
+        "key": "op_ham.kappa_raw",
+        "y": 1.7612914634429867e-07,
+        "dx": 1.0073380142047553e-07,
+        "mismatch": [],
+        "kernels": {
+          "dbi_gauge_membrane_damping_bwd_kernel": 1,
+          "dbi_gauge_membrane_damping_fwd_kernel": 1,
+          "persistent_symplectic_harmonic_adjoint_bwd_kernel": 1,
+          "persistent_symplectic_harmonic_sram_fwd_kernel": 1,
+          "reaction_diffusion_2d_adjoint_bwd_kernel": 1,
+          "reaction_diffusion_2d_stencil_fwd_kernel": 1,
+          "schwinger_zpe_wave_bwd_kernel": 1,
+          "schwinger_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "UnifiedHighOrderPhysicsMegakernelModule",
+      "module": "high_order_pde_ode_megakernels",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -1.9196226929807378,
+      "vjp": -1.919622693183595,
+      "fd_error": 1.0567548779245604e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 25,
+      "float64": {
+        "max": 1.5712564484482653e-15,
+        "key": "op_verlet.dt_raw",
+        "y": 3.3845158966844365e-16,
+        "dx": 3.061379188738452e-16,
+        "mismatch": [],
+        "kernels": {
+          "crank_nicolson_imex_2d_bwd_kernel": 1,
+          "crank_nicolson_imex_2d_fwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_bwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_fwd_kernel": 1,
+          "persistent_stormer_verlet_adjoint_bwd_kernel": 1,
+          "persistent_stormer_verlet_sram_fwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_bwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 1.0009994423320885e-06,
+        "key": "gate_verlet",
+        "y": 1.8170481453253301e-07,
+        "dx": 1.6435653962755328e-07,
+        "mismatch": [],
+        "kernels": {
+          "crank_nicolson_imex_2d_bwd_kernel": 1,
+          "crank_nicolson_imex_2d_fwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_bwd_kernel": 1,
+          "dbi_relativistic_verlet_gauge_fwd_kernel": 1,
+          "persistent_stormer_verlet_adjoint_bwd_kernel": 1,
+          "persistent_stormer_verlet_sram_fwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_bwd_kernel": 1,
+          "rk2_midpoint_zpe_wave_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "CheckpointedAdaptiveStormerVerletModule",
+      "module": "adaptive_checkpointed_adjoint_megakernels",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": 0.18679318758429983,
+      "vjp": 0.1867931872334145,
+      "fd_error": 3.5088532079896595e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 6,
+      "float64": {
+        "max": 2.712022967582949e-15,
+        "key": "gamma_raw",
+        "y": 2.1054643487076373e-15,
+        "dx": 1.816779560975838e-15,
+        "mismatch": [],
+        "kernels": {
+          "checkpointed_adaptive_verlet_adjoint_bwd_kernel": 1,
+          "checkpointed_adaptive_verlet_fwd_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 5.980025881552015e-07,
+        "key": "gamma_raw",
+        "y": 4.586978315584239e-07,
+        "dx": 3.721829727470687e-07,
+        "mismatch": [],
+        "kernels": {
+          "checkpointed_adaptive_verlet_adjoint_bwd_kernel": 1,
+          "checkpointed_adaptive_verlet_fwd_kernel": 1
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "DistributedSequenceParallelModule",
+      "module": "distributed_sequence_parallel_adjoint",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -0.8561708620291596,
+      "vjp": -0.8561708622991537,
+      "fd_error": 2.6999413815786966e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 8,
+      "float64": {
+        "max": 8.217058037635937e-16,
+        "key": "oja_eta_raw",
+        "y": 4.592583409826589e-16,
+        "dx": 4.408890863801759e-16,
+        "mismatch": [],
+        "kernels": {
+          "ring_delta_oja_chunk_bwd_kernel": 2,
+          "ring_delta_oja_chunk_fwd_kernel": 2,
+          "ring_verlet_chunk_bwd_kernel": 2,
+          "ring_verlet_chunk_fwd_kernel": 2
+        }
+      },
+      "float32": {
+        "max": 6.182137899509843e-07,
+        "key": "lam_raw",
+        "y": 2.970735118832692e-07,
+        "dx": 2.958756706761765e-07,
+        "mismatch": [],
+        "kernels": {
+          "ring_delta_oja_chunk_bwd_kernel": 2,
+          "ring_delta_oja_chunk_fwd_kernel": 2,
+          "ring_verlet_chunk_bwd_kernel": 2,
+          "ring_verlet_chunk_fwd_kernel": 2
+        }
+      },
+      "pass": true
+    },
+    {
+      "name": "HybridPhysicalMoABlock",
+      "module": "deepspeed_megatron_physics_plugin",
+      "shape": [
+        2,
+        32,
+        32
+      ],
+      "fd": -2.282887514581944,
+      "vjp": -2.2828875129309,
+      "fd_error": 7.23226061564014e-10,
+      "alone_error": 0.0,
+      "unused": [],
+      "parameter_grads": 14,
+      "float64": {
+        "max": 1.6653345369377348e-15,
+        "key": "gate_stage6",
+        "y": 1.8901066603562985e-16,
+        "dx": 2.239384678504336e-16,
+        "mismatch": [],
+        "kernels": {
+          "fused_stage0_schwinger_zpe_bwd_kernel": 1,
+          "fused_stage0_schwinger_zpe_kernel": 1,
+          "fused_stage1_symplectic_reflex_bwd_kernel": 1,
+          "fused_stage1_symplectic_reflex_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_bwd_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_kernel": 1,
+          "fused_stage6_dbi_membrane_bwd_kernel": 1,
+          "fused_stage6_dbi_membrane_kernel": 1
+        }
+      },
+      "float32": {
+        "max": 3.637438334053243e-07,
+        "key": "s0_m_gap_raw",
+        "y": 6.76495515105333e-08,
+        "dx": 1.2022604901736245e-07,
+        "mismatch": [],
+        "kernels": {
+          "fused_stage0_schwinger_zpe_bwd_kernel": 1,
+          "fused_stage0_schwinger_zpe_kernel": 1,
+          "fused_stage1_symplectic_reflex_bwd_kernel": 1,
+          "fused_stage1_symplectic_reflex_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_bwd_kernel": 1,
+          "fused_stage3_crossmodal_fastweight_kernel": 1,
+          "fused_stage6_dbi_membrane_bwd_kernel": 1,
+          "fused_stage6_dbi_membrane_kernel": 1
+        }
+      },
+      "pass": true
+    }
+  ],
+  "dispatch": [
+    {
+      "name": "VacuumZPE",
+      "pass": true,
+      "max": 5.824881915081377e-07,
+      "key": "dx",
+      "y": 2.6594266435722057e-07,
+      "dx": 5.824881915081377e-07,
+      "kernels": {
+        "fused_vacuum_zpe_casimir_schwinger_bwd_kernel": 1,
+        "fused_vacuum_zpe_casimir_schwinger_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "ParityBaryogenesis",
+      "pass": true,
+      "max": 5.141220589519087e-07,
+      "key": "dx",
+      "y": 4.964432676690188e-07,
+      "dx": 5.141220589519087e-07,
+      "kernels": {
+        "fused_parity_cp_annihilation_baryogenesis_bwd_kernel": 1,
+        "fused_parity_cp_annihilation_baryogenesis_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "Supermembrane",
+      "pass": true,
+      "max": 1.1383503027412674e-06,
+      "key": "w_kk",
+      "y": 4.4193888014750154e-07,
+      "dx": 5.328917863044253e-07,
+      "kernels": {
+        "fused_supermembrane_dbi_warped_bwd_kernel": 1,
+        "fused_supermembrane_dbi_warped_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "QuantumTidal",
+      "pass": true,
+      "max": 6.146060230647982e-05,
+      "key": "state_proj.weight",
+      "y": 5.159433592220812e-07,
+      "dx": 3.3147529645920105e-05,
+      "kernels": {
+        "fused_quantum_tidal_wave_bwd_kernel": 1,
+        "fused_quantum_tidal_wave_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "QuantumResource",
+      "pass": true,
+      "max": 5.714736906370989e-07,
+      "key": "pair_gamma",
+      "y": 3.510986931404444e-07,
+      "dx": 3.542497500413764e-07,
+      "kernels": {
+        "fused_quantum_resource_phasing_bwd_kernel": 1,
+        "fused_quantum_resource_phasing_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "SpinalCord",
+      "pass": true,
+      "max": 6.550335617362581e-07,
+      "key": "y",
+      "y": 6.550335617362581e-07,
+      "dx": 6.33357899702868e-07,
+      "kernels": {
+        "fused_spinal_dorsal_reflex_renshaw_bwd_kernel": 1,
+        "fused_spinal_dorsal_reflex_renshaw_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "CorticospinalChaos",
+      "pass": true,
+      "max": 8.410473394308464e-07,
+      "key": "lyapunov_temp",
+      "y": 5.106535288869238e-07,
+      "dx": 4.100050126041398e-07,
+      "kernels": {
+        "fused_corticospinal_chaotic_manifold_bwd_kernel": 1,
+        "fused_corticospinal_chaotic_manifold_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "DissociativeTrauma",
+      "pass": true,
+      "max": 7.092800211989612e-07,
+      "key": "y",
+      "y": 7.092800211989612e-07,
+      "dx": 4.4626636821363663e-07,
+      "kernels": {
+        "fused_corticolimbic_dissociative_dpdr_bwd_kernel": 1,
+        "fused_corticolimbic_dissociative_dpdr_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "CrossModalVL",
+      "pass": true,
+      "max": 3.4420213531990284e-07,
+      "key": "beta_bilin",
+      "y": 1.4901161193847656e-07,
+      "dx": 1.341104507446289e-07,
+      "kernels": {
+        "_moa_vl_bilinear_bwd_kernel": 1,
+        "_moa_vl_bilinear_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "CorticalDendritic",
+      "pass": true,
+      "max": 6.274747342069316e-07,
+      "key": "presynaptic_rate_proj.weight",
+      "y": 4.474419742333082e-07,
+      "dx": 4.166400314646552e-07,
+      "kernels": {
+        "fused_dendritic_nmda_shunting_fhn_bwd_kernel": 1,
+        "fused_dendritic_nmda_shunting_fhn_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "SynapticDeltaOja",
+      "pass": true,
+      "max": 4.915108041223994e-07,
+      "key": "lambda_oja",
+      "y": 4.218927161980435e-07,
+      "dx": 2.4304259328391376e-07,
+      "kernels": {
+        "fused_local_self_mod_weight_bwd_kernel": 1,
+        "fused_local_self_mod_weight_fwd_kernel": 1,
+        "persistent_delta_oja_sram_fused_bwd_kernel": 1,
+        "persistent_delta_oja_sram_fused_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "Tulpa",
+      "pass": true,
+      "max": 9.915265995911316e-07,
+      "key": "alpha_cd",
+      "y": 2.834340587119481e-07,
+      "dx": 5.7586824134638e-07,
+      "kernels": {
+        "fused_tulpa_corollary_agency_dialogue_bwd_kernel": 1,
+        "fused_tulpa_corollary_agency_dialogue_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "Sleep",
+      "pass": true,
+      "max": 6.384854660392482e-07,
+      "key": "dx",
+      "y": 3.5309834261993746e-07,
+      "dx": 6.384854660392482e-07,
+      "kernels": {
+        "fused_sleep_subconscious_shy_swr_pgo_bwd_kernel": 1,
+        "fused_sleep_subconscious_shy_swr_pgo_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "CPUGPU",
+      "pass": true,
+      "max": 5.531839671059602e-07,
+      "key": "kappa_arm",
+      "y": 2.6226742780171114e-07,
+      "dx": 3.453239298174005e-07,
+      "kernels": {
+        "fused_cpu_gpu_bootstrap_bwd_kernel": 1,
+        "fused_cpu_gpu_bootstrap_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "AdaptiveCrankNicolsonIMEX2DModule",
+      "pass": true,
+      "max": 2.4779988804401056e-07,
+      "key": "kappa_raw",
+      "y": 1.1920928955078125e-07,
+      "dx": 1.4887137632182895e-07,
+      "kernels": {
+        "adaptive_crank_nicolson_2d_bwd_kernel": 1,
+        "adaptive_crank_nicolson_2d_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "AdaptiveEmbeddedRK21ZPEWaveModule",
+      "pass": true,
+      "max": 2.158463295007899e-07,
+      "key": "dx",
+      "y": 1.5965139797948385e-07,
+      "dx": 2.158463295007899e-07,
+      "kernels": {
+        "adaptive_rk21_zpe_wave_bwd_kernel": 1,
+        "adaptive_rk21_zpe_wave_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "AdaptiveDBIGaugeMembraneModule",
+      "pass": true,
+      "max": 2.4850706275710386e-07,
+      "key": "beta_raw",
+      "y": 6.652566773143216e-08,
+      "dx": 1.564853800925559e-07,
+      "kernels": {
+        "adaptive_dbi_gauge_membrane_bwd_kernel": 1,
+        "adaptive_dbi_gauge_membrane_fwd_kernel": 1
+      }
+    },
+    {
+      "name": "wake_sleep",
+      "pass": true,
+      "max": 1.1175870895385742e-08,
+      "wake": 1.1175870895385742e-08,
+      "downscale": 3.725290298461914e-09,
+      "kernels": {
+        "triton_shy_glymphatic_downscale_kernel": 1,
+        "triton_wake_delta_oja_update_kernel": 1
+      }
+    },
+    {
+      "name": "language",
+      "pass": true,
+      "max": 1.3322676295501878e-15,
+      "kernels": {
+        "_flash_bwd_dkdv_kernel": 1,
+        "_flash_bwd_dq_kernel": 1,
+        "_flash_fwd_kernel": 1,
+        "_norm_rope_bwd_kernel": 1,
+        "_norm_rope_fwd_kernel": 2,
+        "_rmsnorm_bwd_kernel": 4,
+        "_rmsnorm_fwd_kernel": 4,
+        "_rope_apply_kernel": 4,
+        "_rope_table_kernel": 3,
+        "_swiglu_act_bwd_kernel": 2,
+        "_swiglu_act_fwd_kernel": 2
+      }
+    },
+    {
+      "name": "spin_cases",
+      "pass": true,
+      "max": 2.1316282072803006e-14,
+      "kernels": {
+        "_seq_bwd_kernel": 1,
+        "_seq_bwd_tv_kernel": 1,
+        "_seq_fwd_wide": 1,
+        "_seq_fwd_wide_tv": 1
+      }
+    },
+    {
+      "name": "tiles",
+      "pass": true,
+      "self_test": true,
+      "kernels": {
+        "_persistent_moa_norm_sparse_topk_bwd_kernel": 2,
+        "fused_cross_modal_vl_bilinear_bwd_kernel": 2,
+        "fused_cross_modal_vl_bilinear_fwd_kernel": 2,
+        "persistent_moa_norm_sparse_topk_megakernel": 2
+      }
+    },
+    {
+      "name": "chunked",
+      "pass": true,
+      "max": 1.1102230246251565e-15,
+      "kernels": {
+        "_moa_heterogeneous_attn_bwd_dkv_kernel": 6,
+        "_moa_heterogeneous_attn_bwd_dq_kernel": 6,
+        "_moa_heterogeneous_attn_fwd_kernel": 7,
+        "_moa_vl_bilinear_bwd_kernel": 6,
+        "_moa_vl_bilinear_fwd_kernel": 7,
+        "fused_local_self_mod_weight_bwd_kernel": 6,
+        "fused_local_self_mod_weight_fwd_kernel": 7,
+        "persistent_delta_oja_sram_fused_bwd_kernel": 6,
+        "persistent_delta_oja_sram_fused_fwd_kernel": 7
+      }
+    }
+  ],
+  "norm_devices": [
+    {
+      "name": "DelayedCorticospinalChaoticODEBlock",
+      "length": 17,
+      "original": {
+        "max": 1.5619309934201315e-07,
+        "key": "y",
+        "y": 1.5619309934201315e-07,
+        "dx": 1.3680584876831658e-07,
+        "parameters": 11,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 1.6884863259654873e-15,
+        "key": "b_spin",
+        "y": 2.909323538442447e-16,
+        "dx": 3.6379147354578997e-16,
+        "parameters": 11,
+        "unused": []
+      }
+    },
+    {
+      "name": "ChiralBoltzmannBaryogenesisBlock",
+      "length": 17,
+      "original": {
+        "max": 2.0366954646464007e-07,
+        "key": "omega_bar",
+        "y": 7.651402119438387e-08,
+        "dx": 1.3631221764522875e-07,
+        "parameters": 12,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 1.8298897103121068e-15,
+        "key": "delta_p",
+        "y": 2.1377771099852748e-16,
+        "dx": 3.647816265061884e-16,
+        "parameters": 12,
+        "unused": []
+      }
+    },
+    {
+      "name": "SplitStepSchrodingerTidalBlock",
+      "length": 17,
+      "original": {
+        "max": 1.651671358767072e-07,
+        "key": "v_ext_scale",
+        "y": 1.5178325593905114e-07,
+        "dx": 1.5615599056932332e-07,
+        "parameters": 13,
+        "unused": []
+      },
+      "double_out": {
+        "max": 1.3128514354746462e-07,
+        "key": "v_ext_scale",
+        "y": 2.8262600348078447e-08,
+        "dx": 5.6660453976124436e-08,
+        "parameters": 13,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 7.352702761370454e-15,
+        "key": "inv_mass_raw",
+        "y": 1.1352908196587226e-15,
+        "dx": 1.6159066716495161e-15,
+        "parameters": 13,
+        "unused": []
+      }
+    },
+    {
+      "name": "SymplecticRelativisticBraneBlock",
+      "length": 17,
+      "original": {
+        "max": 8.556724043424969e-07,
+        "key": "w_kk",
+        "y": 1.252188120478779e-07,
+        "dx": 3.500749215760702e-07,
+        "parameters": 14,
+        "unused": []
+      },
+      "double_out": {
+        "max": 7.07498063097041e-07,
+        "key": "w_kk",
+        "y": 8.90245952347471e-08,
+        "dx": 3.4701175235373444e-07,
+        "parameters": 14,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 2.494489412131806e-15,
+        "key": "w_kk",
+        "y": 3.498573279916924e-16,
+        "dx": 1.2606597784041432e-15,
+        "parameters": 14,
+        "unused": []
+      }
+    },
+    {
+      "name": "GaussianQuantumOpticsZPEBlock",
+      "length": 17,
+      "original": {
+        "max": 1.2677880241443696e-07,
+        "key": "alpha_cas",
+        "y": 7.81096099659114e-08,
+        "dx": 5.381225785302784e-08,
+        "parameters": 10,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 8.757391721297031e-16,
+        "key": "drive_proj.weight",
+        "y": 4.36471455746316e-16,
+        "dx": 3.335668174234139e-16,
+        "parameters": 10,
+        "unused": []
+      }
+    },
+    {
+      "name": "DelayedCorticospinalChaoticODEBlock",
+      "length": 32,
+      "original": {
+        "max": 1.3930774082965003e-07,
+        "key": "y",
+        "y": 1.3930774082965003e-07,
+        "dx": 1.1454413062420475e-07,
+        "parameters": 11,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 1.3354667797746475e-15,
+        "key": "in_proj.weight",
+        "y": 2.594809065293704e-16,
+        "dx": 2.5429933521359694e-16,
+        "parameters": 11,
+        "unused": []
+      }
+    },
+    {
+      "name": "ChiralBoltzmannBaryogenesisBlock",
+      "length": 32,
+      "original": {
+        "max": 2.851526900108371e-07,
+        "key": "delta_p",
+        "y": 1.5412952690943558e-07,
+        "dx": 1.3752396919838105e-07,
+        "parameters": 12,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 2.2120594420858524e-15,
+        "key": "delta_p",
+        "y": 2.8708863552155524e-16,
+        "dx": 3.789501173625256e-16,
+        "parameters": 12,
+        "unused": []
+      }
+    },
+    {
+      "name": "SplitStepSchrodingerTidalBlock",
+      "length": 32,
+      "original": {
+        "max": 1.6828307429610578e-07,
+        "key": "harm_weights",
+        "y": 1.4252148440116605e-07,
+        "dx": 1.477927948394472e-07,
+        "parameters": 13,
+        "unused": []
+      },
+      "double_out": {
+        "max": 1.2620143642833334e-07,
+        "key": "wave_im_proj.weight",
+        "y": 2.999812087028485e-08,
+        "dx": 5.4711662431530886e-08,
+        "parameters": 13,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 5.268632802912286e-15,
+        "key": "inv_mass_raw",
+        "y": 1.260968025809212e-15,
+        "dx": 1.4681897260938274e-15,
+        "parameters": 13,
+        "unused": []
+      }
+    },
+    {
+      "name": "SymplecticRelativisticBraneBlock",
+      "length": 32,
+      "original": {
+        "max": 4.896879671546693e-07,
+        "key": "dx",
+        "y": 2.2849569856847444e-07,
+        "dx": 4.896879671546693e-07,
+        "parameters": 14,
+        "unused": []
+      },
+      "double_out": {
+        "max": 3.700320810822081e-07,
+        "key": "phi_proj.weight",
+        "y": 9.299552541222864e-08,
+        "dx": 2.490829148172547e-07,
+        "parameters": 14,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 1.4501707631491104e-15,
+        "key": "phi_proj.weight",
+        "y": 4.965408089658941e-16,
+        "dx": 9.12115068808972e-16,
+        "parameters": 14,
+        "unused": []
+      }
+    },
+    {
+      "name": "GaussianQuantumOpticsZPEBlock",
+      "length": 32,
+      "original": {
+        "max": 1.457781304960633e-07,
+        "key": "y",
+        "y": 1.457781304960633e-07,
+        "dx": 1.198645474886355e-07,
+        "parameters": 10,
+        "unused": []
+      },
+      "double_norm": {
+        "max": 1.320966280390926e-15,
+        "key": "gamma_raw",
+        "y": 4.0729940138888467e-16,
+        "dx": 3.035909236140979e-16,
+        "parameters": 10,
+        "unused": []
+      }
+    }
+  ]
+}

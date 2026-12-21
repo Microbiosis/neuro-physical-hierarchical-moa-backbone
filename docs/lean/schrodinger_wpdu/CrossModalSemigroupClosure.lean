@@ -15,14 +15,12 @@ orthogonal fiber), complementing `RiemannianMSAThryRemedies.lean` and
 Main results:
 1. `info_state_unitary_norm_sq`: Unitary evolution `Uᴴ * U = 1` preserves squared ℓ² norm.
 2. `doubly_stochastic_mixing_contraction`: Real doubly stochastic mixing is ℓ²-contractive.
-3. `cptp_dissipation_preserves_psd`: Kraus channel `∑ Kᵢ * ρ * Kᵢᴴ` preserves `PosSemidef`.
-4. `cptp_dissipation_preserves_trace`: Trace-preserving Kraus family preserves `Matrix.trace`.
-5. `semigroup_depth_k_contraction`: Arbitrary-depth `K`-layer `U → D → Φ` stack contracts ℓ² norm.
-6. `negative_dt_dissipation_blowup`: Negative `dt < 0` causes `exp(-γ * dt) > 1` (guards `dt ≥ 0`).
-7. `common_support_sr_conformal_invariance`: Zero-ridge Rayleigh quotient ratio is invariant under
-   independent positive modality scalings `c₁ > 0, c₂ > 0`.
-8. `private_fiber_energy_preserved`: Shared-base updates leave the orthogonal private fiber energy
-   strictly invariant (preventing cross-modal fiber collapse).
+3. `cptp_dissipation_preserves_psd`: Kraus channel `∑ Kᵢ * ρ * Kᵢᴴ` preserves `PosSemidef` on the full density matrix `ρ` (not dominant-eigenmode vector extraction).
+4. `cptp_dissipation_preserves_trace`: Trace-preserving Kraus family preserves `Matrix.trace` on the full density matrix `ρ` (dominant-eigenmode readout in Python has squared norm `λ_max ≤ trace`).
+5. `semigroup_depth_k_contraction`: Arbitrary-depth `K`-layer iteration of a single contractive step contracts ℓ² norm (does not establish continuous-time semigroup composition `T(dt₁ + dt₂) = T(dt₁) ∘ T(dt₂)` when mixing is active).
+6. `negative_dt_dissipation_blowup`: Negative `dt < 0` with `γ > 0` causes `exp(-γ * dt) > 1` (symmetrically `γ < 0` with `dt > 0` also blows up; runtime checks guard both).
+7. `common_support_sr_conformal_invariance`: Zero-ridge scalar Rayleigh quotient ratio is invariant under independent positive modality scalings `c₁ > 0, c₂ > 0` (algebraic cancellation only; eigenspace intersection/SVD stability is validated numerically).
+8. `private_fiber_energy_preserved`: Syntactic invariance placeholder (`rfl`) noting an update `f` that only touches `zShared` leaves an unrelated `zPriv` unchanged (Python orthogonality and aliasing must be checked separately).
 -/
 
 namespace CrossModalSemigroupClosure

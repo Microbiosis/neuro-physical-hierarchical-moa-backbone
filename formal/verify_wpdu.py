@@ -22,10 +22,11 @@ AUDIT = (
     "prefix_budget",
     "trace_unshifted",
 )
-# 合并请求 #1 的清单，防止删除整份证明或漏检部分声明。
+# 合并请求 #1/#2 的清单，防止删除整份证明或漏检部分声明。
 EXPECTED = {
     "AdvancedMathToolsAnalysis": 13,
     "CompositionalSynergyVerification": 8,
+    "CrossModalSemigroupClosure": 8,
     "ExactRemediationsVerification": 16,
     "HybridInterleavedFeasibility": 9,
     "NonIdealizedErrorBounds": 6,
