@@ -17,7 +17,7 @@ from inventory import kernels, modules, sources
 from hybrid_moa_vl_operator_suite.adaptive_checkpointed_adjoint_megakernels import adaptive_checkpointed_adjoint_megakernels as adaptive
 from hybrid_moa_vl_operator_suite.llm_hierarchy_operators import llm_hierarchy_operators as llm
 from hybrid_moa_vl_operator_suite.moa_triton_kernels import moa_triton_kernels as tile
-from hybrid_moa_vl_operator_suite.spin_chirality import operator as spin
+from tests.physics_checks.spin_chirality import physics_audit as spin
 from viz import check_gpu_launch as viz
 import streams
 
@@ -53,7 +53,8 @@ def wake_sleep():
 def language():
     cfg = llm.LLMHierarchyConfig(dim=64, n_heads=4, n_kv_heads=2, n_layers=1,
                                  ffn_dim=128, vocab_size=257, flash_min_len=192)
-    values = llm._check_triton_equivalence(cfg)
+    from tests.physics_checks import llm_hierarchy_operators as llm_check
+    values = llm_check._check_triton_equivalence(cfg)
     if not values.pop("available"):
         raise RuntimeError("未启用融合实现")
     model = llm.LLMHierarchyOperator(cfg).double().cuda()
@@ -74,10 +75,11 @@ def spin_cases():
 
 
 def tiles():
-    from hybrid_moa_vl_operator_suite.audit.operator_independence_verification import _check_cli_output
+    from tests.audit.operator_independence_verification import _check_cli_output
+    from tests.physics_checks import moa_triton_kernels as tile_check
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        tile.run_triton_kernel_verification()
+        tile_check.run_triton_kernel_verification()
     _check_cli_output(buf.getvalue())
     return {"self_test": True}
 

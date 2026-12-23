@@ -15,7 +15,13 @@ import numpy as np
 
 def saturate(value, half=0.5):
     """饱和：没有底物时趋近 0，给足时趋近 1。"""
-    return value / (half + value)
+    if not np.isfinite(half) or half <= 0.0:
+        raise ValueError(f"half must be finite and strictly positive, got {half}")
+    arr = np.asarray(value, dtype=float)
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError("saturate value must be finite and non-negative")
+    res = arr / (half + arr)
+    return float(res) if np.ndim(value) == 0 else res
 
 
 def normalise(adjacency):
@@ -27,6 +33,8 @@ def normalise(adjacency):
 def shannon(weights):
     """Shannon 多样性；权重和不为 1 时先归一。"""
     weights = np.asarray(weights, dtype=float)
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+        raise ValueError("shannon weights must be finite and non-negative")
     total = weights.sum()
     if total <= 0:
         return 0.0
@@ -46,15 +54,45 @@ def ring(hosts, neighbours=1):
     return adjacency
 
 
+def _ensure_connected(adjacency: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """若随机图存在多个连通分量，补最小桥边确保全局连通且不产生孤立节点。"""
+    n = adjacency.shape[0]
+    visited = np.zeros(n, dtype=bool)
+    comps = []
+    for start in range(n):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        comp = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in np.nonzero((adjacency[u] > 0.0) | (adjacency[:, u] > 0.0))[0]:
+                if not visited[v]:
+                    visited[v] = True
+                    stack.append(int(v))
+        comps.append(comp)
+    for idx in range(len(comps) - 1):
+        a = int(rng.choice(comps[idx]))
+        b = int(rng.choice(comps[idx + 1]))
+        adjacency[a, b] = adjacency[b, a] = 1.0
+    return adjacency
+
+
 def random_graph(hosts, mean_degree=4, seed=0):
+    if hosts < 2:
+        raise ValueError(f"hosts must be >= 2 for random_graph, got {hosts}")
     rng = np.random.default_rng(seed)
     adjacency = np.zeros((hosts, hosts))
     edges = max(hosts, hosts * mean_degree // 2)
+    max_edges = hosts * (hosts - 1) // 2
+    edges = min(edges, max_edges)
     while adjacency.sum() // 2 < edges:
         i, j = rng.integers(0, hosts, 2)
         if i != j:
             adjacency[i, j] = adjacency[j, i] = 1.0
-    return adjacency
+    return _ensure_connected(adjacency, rng)
 
 
 def smallworld(hosts, mean_degree=4, rewire=0.25, seed=0):
@@ -125,7 +163,13 @@ GRAPHS = {
 
 def bisect(outbreaks, low, high, target, rounds=9):
     """找"越过 target"的最小参数：outbreaks(x) 返回 0..1 的比例。"""
-    for _ in range(rounds):
+    if not (np.isfinite(low) and np.isfinite(high) and low <= high):
+        raise ValueError(f"bisect bounds must be finite with low <= high, got ({low}, {high})")
+    if not (np.isfinite(target) and 0.0 <= target <= 1.0):
+        raise ValueError(f"bisect target must lie in [0, 1], got {target}")
+    if int(rounds) < 1:
+        raise ValueError(f"bisect rounds must be >= 1, got {rounds}")
+    for _ in range(int(rounds)):
         middle = 0.5 * (low + high)
         if outbreaks(middle) >= target:
             high = middle
@@ -133,20 +177,6 @@ def bisect(outbreaks, low, high, target, rounds=9):
             low = middle
     return high
 
-
-# ---------------------------------------------------------------- 判据
-
-
-def report(checks, title=None):
-    """统一的判据打印；返回退出码。"""
-    if title:
-        print(title)
-    failures = 0
-    for label, ok in checks:
-        print(f"[{'PASS' if ok else 'FAIL'}] {label}")
-        failures += 0 if ok else 1
-    print(f"判据 {len(checks)} 条，失败 {failures} 条")
-    return 1 if failures else 0
 
 
 __all__ = [
@@ -162,5 +192,4 @@ __all__ = [
     "feed",
     "GRAPHS",
     "bisect",
-    "report",
 ]

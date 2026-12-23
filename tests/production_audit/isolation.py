@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from inventory import ROOT, modules, sources
-from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+from tests.audit import operator_independence_verification as audit
 
 NEW = "schrodinger_wpdu_operators/cross_modal_semigroup.py"
 

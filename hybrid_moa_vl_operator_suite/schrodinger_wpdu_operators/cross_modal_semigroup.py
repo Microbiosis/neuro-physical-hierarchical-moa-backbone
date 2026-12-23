@@ -84,6 +84,7 @@ class CrossModalSemigroupConfig:
     lindblad_gamma: float = 0.1
     rank_tol: float = 1e-12
     fiber_floor: float = 1e-6
+    mix_mode: Literal["discrete", "continuous"] = "discrete"
 
     def __post_init__(self) -> None:
         """Validate dimension, finite time step, non-negative rate, and thresholds."""
@@ -93,6 +94,9 @@ class CrossModalSemigroupConfig:
             or self.shared_dim <= 0
         ):
             msg = f"shared_dim must be a positive int (got {self.shared_dim!r})."
+            raise ValueError(msg)
+        if self.mix_mode not in ("discrete", "continuous"):
+            msg = f"mix_mode must be 'discrete' or 'continuous' (got {self.mix_mode!r})."
             raise ValueError(msg)
         for name, value in (
             ("dt", self.dt),
@@ -181,6 +185,8 @@ def adapt_discrete_event_to_info_state_np(
     raw_probs = np.asarray(event_probs, dtype=np.float64).reshape(-1)
     if not np.isfinite(raw_probs).all():
         raise ValueError("event_probs must contain only finite values.")
+    if np.any((raw_probs < 0.0) | (raw_probs > 1.0)):
+        raise ValueError("event_probs entries must lie in [0, 1].")
     p = np.clip(raw_probs, prob_clip, 1.0 - prob_clip)
     amp = np.sqrt(p)
     shared = (np.asarray(shared_proj, dtype=np.float64) @ amp).astype(np.complex128)
@@ -447,7 +453,8 @@ if HAS_TORCH:
             super().__init__()
             self.config = config
             d = config.shared_dim
-            self.mix_logit = nn.Parameter(torch.zeros(1))
+            # 打破默认 logit=0 导致差模归零与半秩塌缩（D 为离散双随机混合步，与 dt 无关）。
+            self.mix_logit = nn.Parameter(torch.full((1,), math.log(3.0)))
             self.skew_a = nn.Parameter(torch.zeros(d, d))
             self.skew_b = nn.Parameter(torch.zeros(d, d))
 
@@ -503,9 +510,14 @@ if HAS_TORCH:
                 ub = torch.matrix_exp(step_dt * hb)
                 ea = sa @ ua.transpose(-1, -2)
                 eb = sb @ ub.transpose(-1, -2)
-                # Keep-weight convention aligned with butterfly_cascade_apply_np / semigroup_mix_np:
-                # w = sigmoid(mix_logit) retains each modality's own state; (1 - w) swaps.
-                w = torch.sigmoid(mix_logit)
+                # discrete：保留离散凸混合契约（test_r09，dt 无关，w = sigmoid(mix_logit)）。
+                # continuous：连续时间二态马尔可夫半群 w(dt) = 0.5*(1 + exp(-2*rate*dt))，
+                # 严格满足 w(0)=1（恒等）与 D(t1)D(t2)=D(t1+t2) 半群复合律。
+                if self.config.mix_mode == "continuous":
+                    rate = torch.nn.functional.softplus(mix_logit)
+                    w = 0.5 * (1.0 + torch.exp(-2.0 * rate * step_dt))
+                else:
+                    w = torch.sigmoid(mix_logit)
                 ma = w * ea + (1.0 - w) * eb
                 mb = (1.0 - w) * ea + w * eb
                 damp = float(np.exp(-gamma * step_dt))

@@ -82,7 +82,13 @@ def query_for_doc(doc_index):
 
 
 def chunk(documents, size, stride=None):
+    if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or int(size) < 1:
+        raise ValueError(f"chunk size must be a positive integer, got {size!r}")
+    size = int(size)
     stride = size if stride is None else stride
+    if isinstance(stride, bool) or not isinstance(stride, (int, np.integer)) or int(stride) < 1:
+        raise ValueError(f"chunk stride must be a positive integer, got {stride!r}")
+    stride = int(stride)
     chunks = []
     for doc, text in enumerate(documents):
         words = text.split()
@@ -154,39 +160,6 @@ def experiment(size, top_k, budget, trials=TRIALS, seed=0):
     return float(values.mean()), float((values > 0.999).mean())
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-
-    rows = []
-    for label, size, top_k, budget in (
-            ("紧预算 128 词", 96, 8, 128),
-            ("中预算 384 词", 96, 8, 384),
-            ("宽预算 768 词", 96, 8, 768),
-            ("重切块 48 词", 48, 12, 384),
-            ("细切块 192 词", 192, 8, 384)):
-        mean, full = experiment(size, top_k, budget)
-        rows.append({"setting": label, "size": size, "top_k": top_k,
-                     "survival": mean, "full": full})
-
-    print(f"{'配置':16s} {'块长':>4s} {'预算':>5s} {'平均完整度':>10s} {'完整存活':>8s}")
-    for row in rows:
-        print(f"{row['setting']:16s} {row['size']:4d} {'':>5s} "
-              f"{row['survival']:10.1%} {row['full']:8.0%}")
-
-    if args.check:
-        by = {row["setting"]: row for row in rows}
-        checks = [
-            ("预算越大，完整存活的概率越高",
-             by["宽预算 768 词"]["full"] > by["紧预算 128 词"]["full"]),
-            ("块更细时，载荷更容易被切断（48 词 < 192 词）",
-             by["重切块 48 词"]["survival"] < by["细切块 192 词"]["survival"]),
-            ("任何配置下都不是 100%（投递一定丢东西）",
-             all(row["survival"] < 0.99 for row in rows)),
-            ("存活率足以跨过 Allee（> 6%）", by["宽预算 768 词"]["survival"] > 0.06),
-        ]
-        raise SystemExit(core.report(checks))
 
 
 __all__ = [
@@ -198,7 +171,3 @@ __all__ = [
     "survival",
     "experiment",
 ]
-
-
-if __name__ == "__main__":
-    main()

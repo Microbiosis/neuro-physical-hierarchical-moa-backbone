@@ -203,6 +203,14 @@ class ViralHostOperator:
         converged 表示投影映射 G(q)=max(state+dt*flux(q), 0) 已不动；
         原动力学是否平衡由 last_unprojected_residual 单独给出。
         """
+        dt_val = float(dt)
+        if not np.isfinite(dt_val) or dt_val < 0.0:
+            raise ValueError(f"dt must be finite and non-negative, got {dt}")
+        state = np.asarray(state, dtype=float)
+        if state.ndim != 2 or state.shape[1] != STATE_COUNT:
+            raise ValueError(
+                f"state must have shape (N, {STATE_COUNT}), got {state.shape}"
+            )
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)
@@ -245,6 +253,17 @@ class ViralHostOperator:
         strict=True 时任一步未收敛即抛 RuntimeError；strict=False 时继续，
         并通过 last_unconverged 查询未收敛步数。
         """
+        dt_val = float(dt)
+        if not np.isfinite(dt_val) or dt_val < 0.0:
+            raise ValueError(f"dt must be finite and non-negative, got {dt}")
+        if isinstance(steps, bool) or int(steps) < 0:
+            raise ValueError(f"steps must be a non-negative integer, got {steps}")
+        steps = int(steps)
+        state = np.asarray(state, dtype=float)
+        if state.ndim != 2 or state.shape[1] != STATE_COUNT:
+            raise ValueError(
+                f"state must have shape (N, {STATE_COUNT}), got {state.shape}"
+            )
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)

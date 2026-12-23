@@ -44,8 +44,11 @@ STEALTH_LOCI = slice(4, 8)
 
 
 def traits(alleles):
-    gain = 1.0 + 3.0 * alleles[..., GAIN_LOCI].mean(axis=-1)
-    stealth = alleles[..., STEALTH_LOCI].mean(axis=-1)
+    arr = np.asarray(alleles, dtype=float)
+    if arr.ndim < 1 or arr.shape[-1] < LOCI:
+        raise ValueError(f"alleles last dimension must be >= {LOCI}, got shape {arr.shape}")
+    gain = 1.0 + 3.0 * arr[..., GAIN_LOCI].mean(axis=-1)
+    stealth = arr[..., STEALTH_LOCI].mean(axis=-1)
     return gain, stealth
 
 
@@ -195,30 +198,6 @@ def run(name, steps, allow_recombination, guard=0.20):
     return end
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--steps", type=int, default=400)
-    args = parser.parse_args()
-
-    rows = [run("① 允许重组", args.steps, True),
-            run("② 禁止重组（只靠点突变）", args.steps, False)]
-
-    print(f"{'情形':30s} {'谱系':>4s} {'平均增益':>8s} {'平均隐蔽':>8s} {'最优组合占比':>10s} {'首次出现':>8s} {'重组子':>6s}")
-    for row in rows:
-        first = row["first_winner_time"] if row["first_winner_time"] is not None else "—"
-        print(f"{row['scenario']:30s} {row['lineages']:4d} {row['gain']:8.2f} {row['stealth']:8.3f} "
-              f"{row['winner_share']:10.1%} {str(first):>8s} {row['recombinants']:6d}")
-
-    if args.check:
-        with_recomb, without = rows
-        checks = [
-            ("重组造出父母都不具备的组合", with_recomb["winner_share"] > 0.2),
-            ("重组比纯点突变更快拿到这个组合",
-             (with_recomb["first_winner_time"] or 10 ** 9) < (without["first_winner_time"] or 10 ** 9)),
-            ("产生的重组子确实活着", with_recomb["recombinants"] >= 1),
-        ]
-        raise SystemExit(core.report(checks))
 
 
 __all__ = [
@@ -227,7 +206,3 @@ __all__ = [
     "GAIN_LOCI",
     "STEALTH_LOCI",
 ]
-
-
-if __name__ == "__main__":
-    main()

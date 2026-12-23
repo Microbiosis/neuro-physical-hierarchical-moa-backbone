@@ -2,13 +2,14 @@
 Interdisciplinary Hybrid MoA Operator Suite (`hybrid_moa_vl_operator_suite`).
 
 Organizes each standalone operator into its own subpackage directory alongside grouped
-families (`payload/`, `spin_chirality/`) and the 5D verification suite (`audit/`);
-there is no orchestration layer - every module is independently importable and carries
-its own verification suite.
+families (`payload/`, `schrodinger_wpdu_operators/`); there is no orchestration layer
+and no test/audit scripts bundled inside the operator package. All tests, physical
+self-checks (P1–P45 and 14 lattice/QFT verification modules), and the 5D independence
+audit live under `tests/`.
 
 Zero-hardcoded-table dynamic package initializer:
 1. Recursively discovers all leaf `.py` operator/kernel modules across subpackages via
-   `pkgutil.iter_modules` (ordering `moa_*` first and `audit.*` verification modules last).
+   `pkgutil.iter_modules` (ordering `moa_*` first).
 2. Dynamically scans each module's `__all__` (or inspects objects defined in `mod.__name__`)
    and resolves every symbol via `getattr` with fault-tolerant fallback to nested `*Kernels`,
    `*Simulator`, and `*Engine` classes.
@@ -58,8 +59,6 @@ def _discover_leaf_modules() -> List[Tuple[str, str, str]]:
             return (1, rel_path)
         if "architecture" in leaf_name:
             return (2, rel_path)
-        if subpkg_name == "audit":
-            return (4, rel_path)
         return (3, rel_path)
 
     return sorted(entries, key=_sort_key)
@@ -122,19 +121,15 @@ def _bootstrap_package_namespace() -> None:
 
         subpkg_mod = g.get(subpkg_name) if subpkg_name else None
         if subpkg_name == "spin_chirality" and subpkg_mod is not None:
-            if leaf_name == "operator":
-                mod_symbols = [
-                    str(s)
-                    for s in getattr(subpkg_mod, "__all__", ())
-                    if isinstance(s, str)
-                    and not s.startswith("_")
-                    and not isinstance(getattr(subpkg_mod, s, None), ModuleType)
-                ]
-            elif leaf_name == "lattice4d":
-                mod_symbols = _discover_module_symbols(mod)
-            else:
-                mod_symbols = []
-            symbol_source = subpkg_mod if leaf_name == "operator" else mod
+            mod_symbols = [
+                str(s)
+                for s in getattr(subpkg_mod, "__all__", ())
+                if isinstance(s, str)
+                and not s.startswith("_")
+                and s != "__version__"
+                and not isinstance(getattr(subpkg_mod, s, None), ModuleType)
+            ]
+            symbol_source = subpkg_mod
         else:
             mod_symbols = _discover_module_symbols(mod)
             symbol_source = mod

@@ -128,18 +128,14 @@ end OperatorGoals.V05
 """
 
 
-# 2026-12-13 完整环境下的隔离计划。仅这九个库模块按计划只检查导入。
-# 计划独立于待验日志，lattice4d 在这份计划中必须实际执行 SciPy 自检。
+# 2026-12-23 剥离测试与审计后的隔离计划：仅以下两个库模块按计划只检查导入。
 IMPORT_ONLY = {
-    "spin_chirality/ks_lanczos.py", "spin_chirality/ks_mps.py",
-    "spin_chirality/ks_photon.py", "spin_chirality/ks_photon_weight.py",
-    "spin_chirality/ks_photon_mass.py", "spin_chirality/ks_dispersion.py",
-    "spin_chirality/ks_omega.py", "payload/payload_core.py", "payload/viral_operator.py",
+    "payload/payload_core.py", "payload/viral_operator.py",
 }
 
 
 def read_archive(path: Path, *, check_plan: bool = False) -> str:
-    from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+    from tests.audit import operator_independence_verification as audit
 
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     expected = audit.STANDALONE_OPERATOR_FILES
@@ -311,7 +307,7 @@ end OperatorGoals.Coverage
 
 
 def measure_spin() -> str:
-    from hybrid_moa_vl_operator_suite.spin_chirality import operator as spin
+    from tests.physics_checks.spin_chirality import physics_audit as spin
 
     identifiers = [name.split()[0] for name, _ in spin._AUDIT_CHECKS]
     if len(identifiers) != 45 or set(identifiers) != {f"P{i}" for i in range(1, 46)}:

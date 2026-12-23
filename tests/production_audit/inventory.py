@@ -92,7 +92,7 @@ def main():
         print(json.dumps({"minimal_imports": rows, "exports": len(pkg.__all__)}))
         return
     import smoke_test
-    from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+    from tests.audit import operator_independence_verification as audit
 
     declarations = {}
     for p in sorted((ROOT / "formal").glob("*.lean")) + sorted((ROOT / "docs/lean").rglob("*.lean")):

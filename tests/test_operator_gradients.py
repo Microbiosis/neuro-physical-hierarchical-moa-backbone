@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 import hybrid_moa_vl_operator_suite as ops
-from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+from tests.audit import operator_independence_verification as audit
 
 try:
     import torch

@@ -294,7 +294,7 @@ if HAS_TRITON:
                 dp_hat = dy_k * (gamma * scale_n)
                 c_mean = tl.sum(dp_hat * p_hat, axis=0) / D_MODEL
                 dp_raw = inv_rms * (dp_hat - p_hat * c_mean)
-                tl.store(
+                tl.atomic_add(
                     GradProposals_ptr + p_off,
                     dp_raw.to(GradProposals_ptr.dtype.element_ty),
                     mask=mask,
@@ -457,7 +457,7 @@ if HAS_TRITON:
         w_c = topk_weights.contiguous()
         dout_c = grad_out.contiguous()
 
-        d_proposals = torch.zeros_like(p_c, memory_format=torch.contiguous_format)
+        d_proposals = torch.zeros_like(p_c, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_gamma = torch.zeros_like(gamma, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_scale = torch.zeros_like(scale, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_topk_w = torch.empty_like(w_c, memory_format=torch.contiguous_format)
@@ -486,7 +486,7 @@ if HAS_TRITON:
             ACC=tl_acc,
         )
         return (
-            d_proposals,
+            d_proposals.to(p_c.dtype),
             d_gamma.to(gamma.dtype),
             d_scale.to(scale.dtype),
             d_topk_w,
@@ -603,18 +603,27 @@ class TritonTileSimulator:
         top_k: int = 2,
         eps: float = 1e-6,
         bytes_per_elem: int = 2,
+        tie_mode: str = "symmetric",
     ) -> Tuple[np.ndarray, KernelOptimizationReport]:
+        if tie_mode not in ("symmetric", "first"):
+            raise ValueError(f"Unsupported tie_mode {tie_mode!r}; expected 'symmetric' or 'first'.")
         B, N, L, D = proposals.shape
         k_eff = min(max(int(top_k), 1), N)
 
-        # Tie-aware symmetric Top-K routing weights
-        v_thresh = np.partition(router_logits, N - k_eff, axis=-1)[..., N - k_eff : N - k_eff + 1]
-        strict_mask = (router_logits > v_thresh + 1e-12).astype(np.float64)
-        tie_mask = (np.abs(router_logits - v_thresh) <= 1e-12).astype(np.float64)
-        num_strict = np.sum(strict_mask, axis=-1, keepdims=True)
-        num_tie = np.maximum(np.sum(tie_mask, axis=-1, keepdims=True), 1.0)
-        rem_k = np.maximum(float(k_eff) - num_strict, 0.0)
-        selection_mask = strict_mask + tie_mask * (rem_k / num_tie)
+        if tie_mode == "first":
+            # 与 GPU torch.topk(k) 同分取先出现索引的硬截断口径一致。
+            selection_mask = np.zeros_like(router_logits, dtype=np.float64)
+            order = np.argsort(-router_logits, axis=-1, kind="stable")[..., :k_eff]
+            np.put_along_axis(selection_mask, order, 1.0, axis=-1)
+        else:
+            # Tie-aware symmetric Top-K routing weights
+            v_thresh = np.partition(router_logits, N - k_eff, axis=-1)[..., N - k_eff : N - k_eff + 1]
+            strict_mask = (router_logits > v_thresh + 1e-12).astype(np.float64)
+            tie_mask = (np.abs(router_logits - v_thresh) <= 1e-12).astype(np.float64)
+            num_strict = np.sum(strict_mask, axis=-1, keepdims=True)
+            num_tie = np.maximum(np.sum(tie_mask, axis=-1, keepdims=True), 1.0)
+            rem_k = np.maximum(float(k_eff) - num_strict, 0.0)
+            selection_mask = strict_mask + tie_mask * (rem_k / num_tie)
 
         max_l = np.max(router_logits, axis=-1, keepdims=True)
         w_unnorm = selection_mask * np.exp(router_logits - max_l)
@@ -638,8 +647,10 @@ class TritonTileSimulator:
         out_ref = np.einsum("bln,bnld->bld", sparse_w, p_norm_ref)
         max_diff = float(np.max(np.abs(out - out_ref)))
 
+        # 统计同分平局展开后实际读取的活跃分支以及权重/缩放参数，避免低于真实 HBM 访存量。
+        active_proposal_reads = int(np.count_nonzero(sparse_w > 0.0)) * D
         eager_bytes = (4 * B * N * L * D + 2 * B * L * D) * bytes_per_elem
-        triton_bytes = (B * k_eff * L * D + B * L * D) * bytes_per_elem
+        triton_bytes = (active_proposal_reads + B * L * D + D + N * D + B * L * N) * bytes_per_elem
 
         report = KernelOptimizationReport(
             kernel_name="persistent_norm_sparse_topk_agg_kernel",
@@ -652,132 +663,6 @@ class TritonTileSimulator:
         return out, report
 
 
-def run_triton_kernel_verification() -> None:
-    rng = np.random.default_rng(2026)
-    B, N, L, D = 2, 4, 64, 128
-
-    v_vis = rng.standard_normal((B, L, D)) * 0.6
-    t_txt = rng.standard_normal((B, L, D)) * 0.6
-    c_align = rng.standard_normal((B, L, D)) * 0.4
-    a_v = np.full((D,), 0.8)
-    a_t = np.full((D,), 0.8)
-    b_b = np.full((D,), 0.65)
-
-    _, rep_vl = TritonTileSimulator.simulate_fused_cross_modal_vl_bilinear(
-        v_vis, t_txt, c_align, a_v, a_t, b_b
-    )
-
-    proposals = rng.standard_normal((B, N, L, D)) * 0.5
-    gamma = np.ones((D,))
-    scale = np.ones((N, D))
-    logits = rng.standard_normal((B, L, N))
-    _, rep_mega = TritonTileSimulator.simulate_persistent_norm_sparse_topk_megakernel(
-        proposals, gamma, scale, logits, top_k=2
-    )
-
-    print("=" * 92)
-    for r in [rep_vl, rep_mega]:
-        print(
-            f"Kernel: {r.kernel_name:40s} | Diff: {r.max_abs_diff_vs_ref:.2e} | "
-            f"Launches: {r.eager_launches}->{r.triton_launches} | "
-            f"HBM Saved: {r.bandwidth_reduction_pct:.1f}%  [PASS]"
-        )
-        assert r.max_abs_diff_vs_ref < 1e-14
-
-    if HAS_TRITON and torch.cuda.is_available():
-        for dt_name, np_dt, th_dt, tol in [
-            ("fp64", np.float64, torch.float64, 1e-13),
-            ("fp32", np.float32, torch.float32, 1e-5),
-        ]:
-            B_t, N_t, L_t, D_t, K_t = 2, 4, 16, 64, 2
-            vv_np = (rng.standard_normal((B_t, L_t, D_t)) * 0.6).astype(np_dt)
-            tt_np = (rng.standard_normal((B_t, L_t, D_t)) * 0.6).astype(np_dt)
-            ca_np = (rng.standard_normal((B_t, L_t, D_t)) * 0.4).astype(np_dt)
-            av_np = rng.uniform(0.3, 1.1, size=(D_t,)).astype(np_dt)
-            at_np = rng.uniform(0.3, 1.1, size=(D_t,)).astype(np_dt)
-            bb_np = rng.uniform(0.2, 0.9, size=(D_t,)).astype(np_dt)
-            dout_np = (rng.standard_normal((B_t, L_t, D_t)) * 0.5).astype(np_dt)
-            lam_val = 0.35
-
-            # PyTorch analytical reference
-            vv_ref = torch.tensor(vv_np, dtype=th_dt, device="cuda", requires_grad=True)
-            tt_ref = torch.tensor(tt_np, dtype=th_dt, device="cuda", requires_grad=True)
-            ca_ref = torch.tensor(ca_np, dtype=th_dt, device="cuda", requires_grad=True)
-            av_ref = torch.tensor(av_np, dtype=th_dt, device="cuda", requires_grad=True)
-            at_ref = torch.tensor(at_np, dtype=th_dt, device="cuda", requires_grad=True)
-            bb_ref = torch.tensor(bb_np, dtype=th_dt, device="cuda", requires_grad=True)
-            dout_gpu = torch.tensor(dout_np, dtype=th_dt, device="cuda")
-
-            g_ref = torch.sigmoid(av_ref.view(1, 1, -1) * vv_ref + at_ref.view(1, 1, -1) * tt_ref)
-            inv_ref = torch.rsqrt(1.0 + lam_val * (vv_ref.pow(2) + tt_ref.pow(2)))
-            out_ref = (
-                g_ref * vv_ref
-                + (1.0 - g_ref) * tt_ref
-                + bb_ref.view(1, 1, -1) * (vv_ref * tt_ref + ca_ref) * inv_ref
-            )
-            out_ref.backward(dout_gpu)
-
-            out_tri = launch_fused_cross_modal_vl_bilinear_triton(
-                vv_ref.detach(), tt_ref.detach(), ca_ref.detach(),
-                av_ref.detach(), at_ref.detach(), bb_ref.detach(), lam_norm=lam_val
-            )
-            dv_tri, dt_tri, dca_tri, dav_tri, dat_tri, dbb_tri = _launch_fused_cross_modal_vl_bilinear_bwd_triton(
-                dout_gpu, vv_ref.detach(), tt_ref.detach(), ca_ref.detach(),
-                av_ref.detach(), at_ref.detach(), bb_ref.detach(), lam_norm=lam_val
-            )
-            vl_fwd_err = float((out_ref.detach() - out_tri).abs().max().item())
-            vl_bwd_err = max(
-                float((vv_ref.grad - dv_tri).abs().max().item()),
-                float((tt_ref.grad - dt_tri).abs().max().item()),
-                float((ca_ref.grad - dca_tri).abs().max().item()),
-                float((av_ref.grad - dav_tri).abs().max().item()),
-                float((at_ref.grad - dat_tri).abs().max().item()),
-                float((bb_ref.grad - dbb_tri).abs().max().item()),
-            )
-
-            # Megakernel 3-way Fwd + Bwd parity
-            prop_np = (rng.standard_normal((B_t, N_t, L_t, D_t)) * 0.5).astype(np_dt)
-            gam_np = rng.uniform(0.6, 1.4, size=(D_t,)).astype(np_dt)
-            scl_np = rng.uniform(0.5, 1.3, size=(N_t, D_t)).astype(np_dt)
-            logits_t = torch.tensor(rng.standard_normal((B_t, L_t, N_t)), dtype=th_dt, device="cuda")
-            top_v, top_i = torch.topk(logits_t, k=K_t, dim=-1)
-            top_w_init = torch.softmax(top_v, dim=-1).detach()
-
-            prop_ref = torch.tensor(prop_np, dtype=th_dt, device="cuda", requires_grad=True)
-            gam_ref = torch.tensor(gam_np, dtype=th_dt, device="cuda", requires_grad=True)
-            scl_ref = torch.tensor(scl_np, dtype=th_dt, device="cuda", requires_grad=True)
-            top_w_ref = top_w_init.clone().requires_grad_(True)
-
-            inv_rms_p = torch.rsqrt(prop_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-            p_norm_all = (prop_ref * inv_rms_p) * gam_ref.view(1, 1, 1, D_t) * scl_ref.view(1, N_t, 1, D_t)
-            p_perm = p_norm_all.permute(0, 2, 1, 3)  # [B, L, N, D]
-            idx_exp = top_i.unsqueeze(-1).expand(B_t, L_t, K_t, D_t)
-            p_sel = torch.gather(p_perm, dim=2, index=idx_exp)
-            out_mega_ref = (top_w_ref.unsqueeze(-1) * p_sel).sum(dim=2)
-            out_mega_ref.backward(dout_gpu)
-
-            out_mega_tri = launch_persistent_moa_megakernel_triton(
-                prop_ref.detach(), gam_ref.detach(), scl_ref.detach(),
-                top_i, top_w_ref.detach(), eps=1e-6
-            )
-            dp_tri, dgam_tri, dscl_tri, dw_tri = _launch_persistent_moa_megakernel_bwd_triton(
-                dout_gpu, prop_ref.detach(), gam_ref.detach(), scl_ref.detach(),
-                top_i, top_w_ref.detach(), eps=1e-6
-            )
-            mega_fwd_err = float((out_mega_ref.detach() - out_mega_tri).abs().max().item())
-            mega_bwd_err = max(
-                float((prop_ref.grad - dp_tri).abs().max().item()),
-                float((gam_ref.grad - dgam_tri).abs().max().item()),
-                float((scl_ref.grad - dscl_tri).abs().max().item()),
-                float((top_w_ref.grad - dw_tri).abs().max().item()),
-            )
-            print(
-                f"   [{dt_name}] VL Bilinear Triton Fwd/Bwd: {vl_fwd_err:.2e} / {vl_bwd_err:.2e} | "
-                f"Megakernel Triton Fwd/Bwd: {mega_fwd_err:.2e} / {mega_bwd_err:.2e}  [PASS < {tol:.0e}]"
-            )
-            assert vl_fwd_err < tol and vl_bwd_err < tol
-            assert mega_fwd_err < tol and mega_bwd_err < tol
-    print("=" * 92)
 
 
 
@@ -792,8 +677,6 @@ __all__ = [
 ]
 
 
-if __name__ == "__main__":
-    run_triton_kernel_verification()
 
 # Top-level simulator aliases
 simulate_fused_cross_modal_vl_bilinear = TritonTileSimulator.simulate_fused_cross_modal_vl_bilinear

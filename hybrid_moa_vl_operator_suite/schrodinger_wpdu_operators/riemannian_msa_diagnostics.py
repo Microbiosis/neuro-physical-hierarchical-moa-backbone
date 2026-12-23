@@ -327,19 +327,31 @@ def common_subspace_spectral_ratio_np(
     r2 = int(np.sum(mask2))
     rank_mismatch = abs(r1 - r2)
 
-    q1 = evecs1[:, mask1]
-    q2 = evecs2[:, mask2]
-    # Orthonormal basis of the intersection im(G1) ∩ im(G2) via principal angles.
-    proj_mat = q1.T @ q2
-    u_svd, s_vals, _ = np.linalg.svd(proj_mat, full_matrices=False)
-    shared_mask = s_vals > 1.0 - 1e-6
+    # Joint-kernel matrix-pencil generalized eigenproblem on im(G1 + G2) = (ker G1 ∩ ker G2)^⊥.
+    # Whitening S = G1 + G2 preserves the exact Kronecker pencil under any invertible congruence
+    # H G_i H^T, eliminating the Schur-complement shear error of Euclidean im(G1) ∩ im(G2) projection.
+    s_sum = 0.5 * ((g1 + g2) + (g1 + g2).T)
+    evals_s, evecs_s = np.linalg.eigh(s_sum)
+    max_s = float(np.max(evals_s))
+    mask_s = evals_s > rank_tol * max_s
+    if not np.any(mask_s):
+        raise ValueError("Metrics share no common non-degenerate support subspace.")
+    inv_sqrt_s = 1.0 / np.sqrt(evals_s[mask_s])
+    whitener = evecs_s[:, mask_s] * inv_sqrt_s[None, :]
+    a1 = whitener.T @ g1 @ whitener
+    a1 = 0.5 * (a1 + a1.T)
+    mu = np.linalg.eigvalsh(a1)
+    pencil_tol = max(rank_tol, 1e-10)
+    shared_mask = (mu > pencil_tol) & (mu < 1.0 - pencil_tol)
     if not np.any(shared_mask):
         raise ValueError("Metrics share no common non-degenerate support subspace.")
-    q_common = q1 @ u_svd[:, shared_mask]
-    g1_sub = q_common.T @ g1 @ q_common
-    g2_sub = q_common.T @ g2 @ q_common
-    d_sr, _, _ = spectral_ratio_distance_np(g1_sub, g2_sub, ridge=0.0)
-    return d_sr, int(q_common.shape[1]), rank_mismatch
+    shared_mu = mu[shared_mask]
+    lambdas = shared_mu / (1.0 - shared_mu)
+    l_min = float(np.min(lambdas))
+    l_max = float(np.max(lambdas))
+    ratio = min(1.0, max(0.0, l_min / l_max))
+    d_sr = float(1.0 - np.sqrt(ratio))
+    return d_sr, int(shared_mu.size), rank_mismatch
 
 
 def spectral_ratio_similarity_np(

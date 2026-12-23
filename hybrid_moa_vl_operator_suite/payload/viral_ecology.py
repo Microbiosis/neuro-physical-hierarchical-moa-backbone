@@ -82,6 +82,9 @@ def seed_payload(world, platform=0, host=0, amount=0.2, strain=0):
 
 
 def step(world, dt=1.0):
+    dt_val = float(dt)
+    if not np.isfinite(dt_val) or dt_val < 0.0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt}")
     state, guard, tool = world["state"], world["guard"], world["tool"]
     platforms, hosts, strains, _ = state.shape
     delta = np.zeros_like(state)
@@ -141,7 +144,10 @@ def simulate(world, steps=200, patch=None):
 
 def composition(final_payload):
     """各株在总载荷里的占比。"""
-    flat = final_payload.reshape(-1, final_payload.shape[-1])
+    arr = np.asarray(final_payload, dtype=float)
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError("composition final_payload must be finite and non-negative")
+    flat = arr.reshape(-1, arr.shape[-1])
     totals = flat.sum(axis=0)
     total = totals.sum()
     return {name: float(value / total) if total > 0 else 0.0
@@ -168,42 +174,6 @@ def scenario(name, *, guard=0.02, platforms=1, hosts=48, bridge=0.0, steps=200, 
             "composition_by_platform": per_composition}
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--steps", type=int, default=200)
-    args = parser.parse_args()
-
-    rows = [
-        scenario("① 单平台，无护栏", guard=0.02, steps=args.steps),
-        scenario("② 单平台，护栏底 0.50", guard=0.50, steps=args.steps),
-        scenario("③ 双平台 + 桥，只给平台 0 打补丁",
-                 guard=0.02, platforms=2, bridge=0.05, steps=args.steps,
-                 patch=(0, args.steps // 2, 0.60)),
-    ]
-
-    print(f"{'情形':30s} {'爆发宿主':>10s} {'各平台载荷':>16s}  组成")
-    for row in rows:
-        composition_text = "  ".join(f"{name} {value:5.1%}" for name, value in row["composition"].items())
-        payload_text = "/".join(f"{value:.1f}" for value in row["payload_by_platform"])
-        print(f"{row['scenario']:30s} {str(row['outbreak_hosts']):>10s} {payload_text:>16s}  {composition_text}")
-
-    if args.check:
-        base, guarded, bridged = rows
-        checks = [
-            ("低护栏时快株占优（高增益+持久化优势）",
-             base["composition"]["fast"] > base["composition"]["persistent"]),
-            ("护栏进一步推高隐蔽株占比",
-             guarded["composition"]["stealth"] > base["composition"]["stealth"]),
-            ("补丁不改变总载荷（容量被另一个株占住）",
-             abs(bridged["payload_by_platform"][0] - bridged["payload_by_platform"][1])
-             < 0.05 * max(bridged["payload_by_platform"][1], 1e-9)),
-            ("桥让两个平台的组成趋同（打一个平台等于没打）",
-             abs(bridged["composition_by_platform"][0]["stealth"]
-                 - bridged["composition_by_platform"][1]["stealth"]) < 0.05),
-            ("桥让载荷进入两个平台", bridged["payload_by_platform"][1] > 0.1),
-        ]
-        raise SystemExit(core.report(checks))
 
 
 __all__ = [
@@ -215,7 +185,3 @@ __all__ = [
     "composition",
     "scenario",
 ]
-
-
-if __name__ == "__main__":
-    main()

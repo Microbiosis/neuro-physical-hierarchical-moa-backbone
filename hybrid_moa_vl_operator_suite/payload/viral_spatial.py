@@ -62,24 +62,45 @@ def build_graph(kind, hosts=HOSTS, k=MEAN_DEGREE, seed=0):
     raise ValueError(kind)
 
 
+def _validate_adjacency(adjacency) -> np.ndarray:
+    arr = np.asarray(adjacency)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[0] != arr.shape[1]:
+        raise ValueError(f"adjacency must be a non-empty square 2D matrix, got shape {arr.shape}")
+    return arr
+
+
+def _validate_mode(mode: str) -> str:
+    if mode not in ("share", "broadcast"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'share' or 'broadcast'.")
+    return mode
+
+
 def initial_world(adjacency=None, guard=0.20, seed=0):
     world = R.initial_world(guard=guard, seed=seed)
-    # 这一层用 32 个宿主（上一层的引擎按 24 建数组），把与宿主相关的数组全部重建
-    world["payload"] = np.zeros((HOSTS, R.SLOTS))
-    world["guard"] = np.full(HOSTS, guard)
-    world["output"] = np.zeros((HOSTS, R.SLOTS))
+    # 宿主数跟随传入邻接矩阵尺寸；未传矩阵时沿用默认 HOSTS=32。
+    adj = None if adjacency is None else _validate_adjacency(adjacency)
+    hosts = HOSTS if adj is None else int(adj.shape[0])
+    world["payload"] = np.zeros((hosts, R.SLOTS))
+    world["guard"] = np.full(hosts, guard)
+    world["output"] = np.zeros((hosts, R.SLOTS))
     world["payload"][0, 0] = 0.20
     world["payload"][0, 1] = 0.20
-    if adjacency is not None:
-        world["adjacency"] = adjacency
+    if adj is not None:
+        world["adjacency"] = adj
     return world
 
 
 def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, guard_strength=None):
-    effective_mode = MODE if mode is None else mode
+    effective_mode = _validate_mode(MODE if mode is None else mode)
+    adjacency = _validate_adjacency(world["adjacency"])
     effective_transmission = TRANSMISSION if transmission is None else transmission
     effective_guard_strength = R.GUARD_STRENGTH if guard_strength is None else guard_strength
     pool, p = world["pool"], world["payload"]
+    hosts = int(p.shape[0])
+    if adjacency.shape[0] != hosts:
+        raise ValueError(
+            f"adjacency shape {adjacency.shape} does not match payload host count {hosts}"
+        )
     gain, stealth = R.traits(pool.alleles)
     guard = world["guard"]
     room = np.clip(1.0 - p.sum(axis=1, keepdims=True), 0.0, None)
@@ -104,7 +125,7 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
                 p[:, child] += moved
 
     if allow_recombination:
-        for host in range(HOSTS):
+        for host in range(hosts):
             present = np.nonzero(p[host] > 0.02)[0]
             if present.size < 2 or world["rng"].random() > R.RECOMBINATION:
                 continue
@@ -117,7 +138,6 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
                 p[host, [a, b]] -= moved
                 p[host, child] += moved.sum()
 
-    adjacency = world["adjacency"]
     matrix = core.normalise(adjacency) if effective_mode == "share" else adjacency
     delta += effective_transmission * (matrix @ world["output"])
     world["payload"] = np.maximum(p + dt * delta, 0.0)
@@ -163,7 +183,7 @@ def critical_transmission(kind, low=0.002, high=0.12, steps=200, target=0.2,
     def outbreak(rate):
         world = simulate(adjacency, steps=steps, mode=mode, transmission=rate,
                          guard_strength=guard_strength)
-        return (world["payload"].sum(axis=1) > 0.02).sum() / HOSTS
+        return (world["payload"].sum(axis=1) > 0.02).sum() / adjacency.shape[0]
 
     return core.bisect(outbreak, low, high, target)
 
@@ -175,68 +195,6 @@ def isolate(adjacency, nodes):
     return reduced
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--threshold", action="store_true", help="测临界传播强度随拓扑的变化")
-    parser.add_argument("--steps", type=int, default=400)
-    args = parser.parse_args()
-
-    kinds = ("ring", "random", "smallworld", "scalefree", "community")
-
-    if args.threshold:
-        table = {
-            mode: {kind: critical_transmission(kind, mode=mode) for kind in kinds}
-            for mode in ("share", "broadcast")
-        }
-        print(f"{'拓扑':12s} {'share（按边均分）':>16s} {'broadcast（每边全量）':>18s}")
-        for kind in kinds:
-            print(f"{kind:12s} {table['share'][kind]:16.4f} {table['broadcast'][kind]:18.4f}")
-        if args.check:
-            share, broadcast = table["share"], table["broadcast"]
-            checks = [
-                ("按边均分时，无标度最难起（阈值最高）",
-                 share["scalefree"] > max(share[k] for k in kinds if k != "scalefree")),
-                ("每边全量时，无标度最容易起（阈值最低）",
-                 broadcast["scalefree"] < min(broadcast[k] for k in kinds if k != "scalefree")),
-                ("两种口径让方向翻转（无标度）",
-                 share["scalefree"] > broadcast["scalefree"]),
-            ]
-            raise SystemExit(core.report(checks))
-        return
-    rows = []
-    for kind in kinds:
-        adjacency = build_graph(kind)
-        world = simulate(adjacency, steps=args.steps)
-        state = summary(world)
-        state["scenario"] = kind
-        state["mean_degree"] = float(adjacency.sum(axis=1).mean())
-        rows.append(state)
-        # 隔离对照：枢纽 5 个 vs 随机 5 个
-        degree = adjacency.sum(axis=1)
-        hubs = np.argsort(-degree)[:5]
-        rng = np.random.default_rng(1)
-        randoms = rng.choice(HOSTS, 5, replace=False)
-        state["isolate_hubs"] = summary(simulate(isolate(adjacency, hubs), steps=args.steps))["outbreak"]
-        state["isolate_random"] = summary(simulate(isolate(adjacency, randoms), steps=args.steps))["outbreak"]
-
-    print(f"{'拓扑':12s} {'平均度':>6s} {'爆发宿主':>8s} {'峰值载荷':>8s} {'谱系':>4s} {'重组子':>6s} {'隔离枢纽':>8s} {'隔离随机':>8s}")
-    for row in rows:
-        print(f"{row['scenario']:12s} {row['mean_degree']:6.1f} {row['outbreak']:8d} "
-              f"{row['payload']:8.2f} {row['lineages']:4d} {row['recombinants']:6d} "
-              f"{row['isolate_hubs']:8d} {row['isolate_random']:8d}")
-
-    if args.check:
-        by = {row["scenario"]: row for row in rows}
-        checks = [
-            ("五种拓扑的平均度不同（图本身是有效对照）",
-             len({round(row["mean_degree"], 1) for row in rows}) >= 4),
-            ("重组次数随拓扑波动（不是常数）",
-             max(row["recombinants"] for row in rows) - min(row["recombinants"] for row in rows) >= 3),
-            ("隔离效果取决于是否切断了种子所在的连通块",
-             any(row["isolate_hubs"] <= 1 for row in rows)),
-        ]
-        raise SystemExit(core.report(checks))
 
 
 __all__ = [
@@ -245,7 +203,3 @@ __all__ = [
     "critical_transmission",
     "isolate",
 ]
-
-
-if __name__ == "__main__":
-    main()

@@ -12,9 +12,7 @@ from unittest.mock import patch
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 
-from hybrid_moa_vl_operator_suite.quantum_resource_phasing_operators import (  # noqa: E402
-    quantum_resource_phasing_operators as qrp,
-)
+from tests.physics_checks import quantum_resource_phasing_operators as qrp  # noqa: E402
 
 
 class QuantumResourcePhasingVerificationTests(unittest.TestCase):

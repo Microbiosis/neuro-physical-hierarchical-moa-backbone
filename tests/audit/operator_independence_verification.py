@@ -26,41 +26,26 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 _AUDIT_DIR = os.path.dirname(os.path.abspath(__file__))
-_SUITE_DIR = os.path.dirname(_AUDIT_DIR)
+_ROOT_DIR = os.path.dirname(os.path.dirname(_AUDIT_DIR))
+_SUITE_DIR = os.path.join(_ROOT_DIR, "hybrid_moa_vl_operator_suite")
 
-# Dual-mode imports
-if __package__:
-    from ..moa_operators.moa_operators import NumpyMoAOperatorKernels
-    from ..vacuum_zpe_fluctuation_operators.vacuum_zpe_fluctuation_operators import VacuumZPEAnalyticalKernels
-    from ..baryogenesis_parity_operators.baryogenesis_parity_operators import ParityBaryogenesisAnalyticalKernels
-    from ..supermembrane_spacetime_operators.supermembrane_spacetime_operators import SupermembraneAnalyticalKernels
-    from ..quantum_tidal_operators.quantum_tidal_operators import QuantumTidalAnalyticalKernels
-    from ..quantum_resource_phasing_operators.quantum_resource_phasing_operators import QuantumResourcePhasingAnalyticalKernels
-    from ..spinal_cord_pathway_operators.spinal_cord_pathway_operators import SpinalCordAnalyticalKernels
-    from ..corticospinal_chaotic_operators.corticospinal_chaotic_operators import CorticospinalChaoticAnalyticalKernels
-    from ..dissociative_trauma_neuro_operators.dissociative_trauma_neuro_operators import DissociativeTraumaAnalyticalKernels
-    from ..neuro_nonlinear_operators.neuro_nonlinear_operators import NeuroNonlinearAnalyticalKernels
-    from ..local_self_modifying_operators.local_self_modifying_operators import LocalSelfModifyingAnalyticalKernels
-    from ..tulpa_neuro_operators.tulpa_neuro_operators import TulpaAnalyticalKernels
-    from ..sleep_subconscious_neuro_operators.sleep_subconscious_neuro_operators import SleepSubconsciousAnalyticalKernels
-    from ..cpu_gpu_self_bootstrapping_operators.cpu_gpu_self_bootstrapping_operators import CPUGPUSelfBootstrappingAnalyticalKernels
-else:
-    if _SUITE_DIR not in sys.path:
-        sys.path.insert(0, _SUITE_DIR)
-    from moa_operators.moa_operators import NumpyMoAOperatorKernels
-    from vacuum_zpe_fluctuation_operators.vacuum_zpe_fluctuation_operators import VacuumZPEAnalyticalKernels
-    from baryogenesis_parity_operators.baryogenesis_parity_operators import ParityBaryogenesisAnalyticalKernels
-    from supermembrane_spacetime_operators.supermembrane_spacetime_operators import SupermembraneAnalyticalKernels
-    from quantum_tidal_operators.quantum_tidal_operators import QuantumTidalAnalyticalKernels
-    from quantum_resource_phasing_operators.quantum_resource_phasing_operators import QuantumResourcePhasingAnalyticalKernels
-    from spinal_cord_pathway_operators.spinal_cord_pathway_operators import SpinalCordAnalyticalKernels
-    from corticospinal_chaotic_operators.corticospinal_chaotic_operators import CorticospinalChaoticAnalyticalKernels
-    from dissociative_trauma_neuro_operators.dissociative_trauma_neuro_operators import DissociativeTraumaAnalyticalKernels
-    from neuro_nonlinear_operators.neuro_nonlinear_operators import NeuroNonlinearAnalyticalKernels
-    from local_self_modifying_operators.local_self_modifying_operators import LocalSelfModifyingAnalyticalKernels
-    from tulpa_neuro_operators.tulpa_neuro_operators import TulpaAnalyticalKernels
-    from sleep_subconscious_neuro_operators.sleep_subconscious_neuro_operators import SleepSubconsciousAnalyticalKernels
-    from cpu_gpu_self_bootstrapping_operators.cpu_gpu_self_bootstrapping_operators import CPUGPUSelfBootstrappingAnalyticalKernels
+# Import operator kernels from the standalone operator package (no tests live in the package)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+from hybrid_moa_vl_operator_suite.moa_operators.moa_operators import NumpyMoAOperatorKernels
+from hybrid_moa_vl_operator_suite.vacuum_zpe_fluctuation_operators.vacuum_zpe_fluctuation_operators import VacuumZPEAnalyticalKernels
+from hybrid_moa_vl_operator_suite.baryogenesis_parity_operators.baryogenesis_parity_operators import ParityBaryogenesisAnalyticalKernels
+from hybrid_moa_vl_operator_suite.supermembrane_spacetime_operators.supermembrane_spacetime_operators import SupermembraneAnalyticalKernels
+from hybrid_moa_vl_operator_suite.quantum_tidal_operators.quantum_tidal_operators import QuantumTidalAnalyticalKernels
+from hybrid_moa_vl_operator_suite.quantum_resource_phasing_operators.quantum_resource_phasing_operators import QuantumResourcePhasingAnalyticalKernels
+from hybrid_moa_vl_operator_suite.spinal_cord_pathway_operators.spinal_cord_pathway_operators import SpinalCordAnalyticalKernels
+from hybrid_moa_vl_operator_suite.corticospinal_chaotic_operators.corticospinal_chaotic_operators import CorticospinalChaoticAnalyticalKernels
+from hybrid_moa_vl_operator_suite.dissociative_trauma_neuro_operators.dissociative_trauma_neuro_operators import DissociativeTraumaAnalyticalKernels
+from hybrid_moa_vl_operator_suite.neuro_nonlinear_operators.neuro_nonlinear_operators import NeuroNonlinearAnalyticalKernels
+from hybrid_moa_vl_operator_suite.local_self_modifying_operators.local_self_modifying_operators import LocalSelfModifyingAnalyticalKernels
+from hybrid_moa_vl_operator_suite.tulpa_neuro_operators.tulpa_neuro_operators import TulpaAnalyticalKernels
+from hybrid_moa_vl_operator_suite.sleep_subconscious_neuro_operators.sleep_subconscious_neuro_operators import SleepSubconsciousAnalyticalKernels
+from hybrid_moa_vl_operator_suite.cpu_gpu_self_bootstrapping_operators.cpu_gpu_self_bootstrapping_operators import CPUGPUSelfBootstrappingAnalyticalKernels
 
 
 # 子包在临时目录中整族导入。每个文件执行独立的数值检查，不能以导入代替。
@@ -119,20 +104,6 @@ STANDALONE_OPERATOR_FILES: Tuple[str, ...] = (
     "deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py",
     "llm_hierarchy_operators/llm_hierarchy_operators.py",
     "spin_chirality/operator.py",
-    "spin_chirality/lattice4d.py",
-    "spin_chirality/lattice1d.py",
-    "spin_chirality/fock.py",
-    "spin_chirality/schwinger.py",
-    "spin_chirality/kogut_susskind.py",
-    "spin_chirality/ks_ed.py",
-    "spin_chirality/ks_basis.py",
-    "spin_chirality/ks_lanczos.py",
-    "spin_chirality/ks_mps.py",
-    "spin_chirality/ks_photon.py",
-    "spin_chirality/ks_photon_weight.py",
-    "spin_chirality/ks_photon_mass.py",
-    "spin_chirality/ks_dispersion.py",
-    "spin_chirality/ks_omega.py",
     "nbsc_omega_operator/nbsc_omega_operator.py",
     "payload/payload_core.py",
     "payload/payload_survival.py",
@@ -146,28 +117,12 @@ STANDALONE_OPERATOR_FILES: Tuple[str, ...] = (
     *_WPDU_FILES,
 )
 
-# 模块族：上游把 payload（9 件套）与 spin_chirality（15 个算子/格点/KS 子模块）各自做成内聚子包，
-# 族内通过相对/同族 import 互相引用（上游设计，不是跨族耦合）。
-# 因此：① 「兄弟依赖」检查不计族内互相引用；② 隔离测试整族拷贝。
+# 模块族：payload（9 件套）与 schrodinger_wpdu_operators（6 件套）各自做成内聚子包，
+# 族内通过相对/同族 import 互相引用（不是跨族耦合）。
+# spin_chirality 的测试与格点模块已移出本体包至 tests/physics_checks/spin_chirality/，
+# 因此 spin_chirality/operator.py 现在是纯粹的单文件独立算子。
 MODULE_FAMILIES: Tuple[Tuple[str, ...], ...] = (
     _WPDU_FILES,
-    (
-        "spin_chirality/operator.py",
-        "spin_chirality/lattice4d.py",
-        "spin_chirality/lattice1d.py",
-        "spin_chirality/fock.py",
-        "spin_chirality/schwinger.py",
-        "spin_chirality/kogut_susskind.py",
-        "spin_chirality/ks_ed.py",
-        "spin_chirality/ks_basis.py",
-        "spin_chirality/ks_lanczos.py",
-        "spin_chirality/ks_mps.py",
-        "spin_chirality/ks_photon.py",
-        "spin_chirality/ks_photon_weight.py",
-        "spin_chirality/ks_photon_mass.py",
-        "spin_chirality/ks_dispersion.py",
-        "spin_chirality/ks_omega.py",
-    ),
     (
         "payload/payload_core.py",
         "payload/payload_survival.py",
@@ -182,23 +137,49 @@ MODULE_FAMILIES: Tuple[Tuple[str, ...], ...] = (
 )
 
 
+_CHECKS_DIR = os.path.join(_ROOT_DIR, "tests", "physics_checks")
+
+_PAYLOAD_CLI_STEMS = {
+    "payload_survival",
+    "viral_channels",
+    "viral_ecology",
+    "viral_host_operator",
+    "viral_lineage",
+    "viral_recombination",
+    "viral_spatial",
+}
+
+
+def _external_check_path(rel_path: str) -> str | None:
+    """Return the relocated external check module path under tests/physics_checks/."""
+    if rel_path in _WPDU_FILES:
+        return None
+    if rel_path == "spin_chirality/operator.py":
+        return os.path.join(_CHECKS_DIR, "spin_chirality", "physics_audit.py")
+    if "/" not in rel_path:
+        return None
+    subpkg, fname = rel_path.split("/", 1)
+    stem = fname[:-3]
+    if subpkg == "payload":
+        if stem in _PAYLOAD_CLI_STEMS:
+            return os.path.join(_CHECKS_DIR, "payload", f"{stem}.py")
+        return None
+    candidate = os.path.join(_CHECKS_DIR, f"{stem}.py")
+    return candidate if os.path.exists(candidate) else None
+
+
 def _has_cli_entry(rel_path: str) -> bool:
-    """该文件是否是可独立运行的 CLI 层（有 __main__）。
-    族内的库模块（共用底座 payload_core / 算子类 viral_operator）没有 CLI，
-    只做 import 检查。"""
-    _p = os.path.join(_SUITE_DIR, rel_path)
-    try:
-        with open(_p, "r", encoding="utf-8") as _fh:
-            return '__main__' in _fh.read()
-    except OSError:
-        return False
+    """该文件是否有对应的外部自检脚本（已全部从算子本体剥离至 tests/physics_checks/）。"""
+    return _external_check_path(rel_path) is not None
 
 
 def _supports_check(rel_path: str) -> bool:
-    """该文件是否支持 --check 开关（上游 CLI 层用它输出判据）。"""
-    _p = os.path.join(_SUITE_DIR, rel_path)
+    """对应的外部自检脚本是否接受 --check 开关。"""
+    chk_path = _external_check_path(rel_path)
+    if chk_path is None:
+        return False
     try:
-        with open(_p, "r", encoding="utf-8") as _fh:
+        with open(chk_path, "r", encoding="utf-8") as _fh:
             return "--check" in _fh.read()
     except OSError:
         return False
@@ -727,58 +708,41 @@ def run_five_dimensional_operator_independence_verification() -> None:
                     raise ValueError(f"隔离自检失败 {rel_path} {result.stderr[-1000:]}")
                 _check_cli_output(result.stdout)
                 method += "+self-test"
-            elif rel_path.startswith("spin_chirality/"):
+            elif rel_path == "spin_chirality/operator.py":
                 sc_dst = os.path.join(iso_dir, "spin_chirality")
                 os.makedirs(sc_dst, exist_ok=True)
                 sc_src_dir = os.path.join(_SUITE_DIR, "spin_chirality")
-                for _extra in (("__init__.py", "__main__.py", "py.typed") if stem == "operator" else ("py.typed",)):
+                for _extra in ("__init__.py", "py.typed", "operator.py"):
                     _p_extra = os.path.join(sc_src_dir, _extra)
                     if os.path.exists(_p_extra):
                         shutil.copy2(_p_extra, os.path.join(sc_dst, _extra))
-                for _fam_rel in _family_of(rel_path):
-                    _fam_src = os.path.join(_SUITE_DIR, _fam_rel)
-                    if os.path.exists(_fam_src):
-                        shutil.copy2(_fam_src, os.path.join(sc_dst, os.path.basename(_fam_rel)))
-                if stem == "operator":
-                    method += "+self-test"
-                    _probe = (
-                        "import spin_chirality.operator as op; "
-                        "r21 = op._check_self_contained(); "
-                        "r43 = op._check_axis_smoothness(); "
-                        "r44 = op._check_strang_time_dependent(); "
-                        "r45 = op._check_real_wrapper_procrustes(); "
-                        "groups = (r21, r43, r44, r45); "
-                        "assert all(any(not k.endswith('_magnitude') and not k.startswith('skipped') "
-                        "for k in d) and op._audit_worst(d) < 1e-5 for d in groups), groups; "
-                        "print('[PASS]')"
-                    )
-                elif stem == "lattice4d":
-                    _probe = (
-                        "import spin_chirality.lattice4d as l4d; "
-                        "assert (not l4d.HAS_SCIPY) or abs(l4d.free_index(4)) < 1e-12; "
-                        "print('[PASS] self-test' if l4d.HAS_SCIPY else '[PASS] import')"
-                    )
-                elif stem in _SPIN_JSON_CHECKS:
-                    method += "+self-test"
-                    _probe = f"import runpy; runpy.run_module('spin_chirality.{stem}', run_name='__main__')"
-                else:
-                    _probe = f"import spin_chirality.{stem}; print('[PASS]')"
+                # 先在纯空隔离目录验证单文件可独立导入（无任何测试或兄弟文件），
+                # 再从外部 tests/physics_checks/spin_chirality/physics_audit.py 对隔离副本执行自检。
+                method += "+self-test"
+                _probe = (
+                    f"import sys; sys.path.insert(0, {iso_dir!r}); "
+                    "import spin_chirality.operator as op; "
+                    f"sys.path.insert(1, {_ROOT_DIR!r}); "
+                    "import tests.physics_checks.spin_chirality.physics_audit as pa; "
+                    "pa.operator = op; "
+                    "r21 = pa._check_self_contained(); "
+                    "r43 = pa._check_axis_smoothness(); "
+                    "r44 = pa._check_strang_time_dependent(); "
+                    "r45 = pa._check_real_wrapper_procrustes(); "
+                    "groups = (r21, r43, r44, r45); "
+                    "assert all(any(not k.endswith('_magnitude') and not k.startswith('skipped') "
+                    "for k in d) and pa._audit_worst(d) < 1e-5 for d in groups), groups; "
+                    "print('[PASS]')"
+                )
                 r_imp = subprocess.run(
-                    [sys.executable, "-c", _probe],
+                    [sys.executable, "-B", "-c", _probe],
                     cwd=iso_dir,
                     capture_output=True,
                     text=True,
+                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
                 )
                 assert r_imp.returncode == 0, f"隔离检查失败 {rel_path} {r_imp.stderr}"
-                if stem in _SPIN_JSON_CHECKS:
-                    try:
-                        _check_spin_output(r_imp.stdout, _SPIN_JSON_CHECKS[stem])
-                    except ValueError as exc:
-                        raise ValueError(f"{rel_path} {exc}") from exc
-                else:
-                    _check_cli_output(r_imp.stdout)
-                if stem == "lattice4d" and "[PASS] self-test" in r_imp.stdout:
-                    method += "+self-test"
+                _check_cli_output(r_imp.stdout)
             else:
                 dst = os.path.join(iso_dir, fname)
                 # 模块族（如 payload 共用 payload_core 底座）需要整族一起拷贝，
@@ -798,16 +762,37 @@ def run_five_dimensional_operator_independence_verification() -> None:
 
                 if _has_cli_entry(rel_path):
                     method += "+self-test"
-                    # 上游的 CLI 层把判据放在显式的 --check 开关后面（默认只打印结果表），
-                    # 所以这里按上游约定带上 --check，让输出含 [PASS]。
-                    _args = [sys.executable, dst]
-                    if _supports_check(rel_path):
-                        _args.append("--check")
+                    subpkg_name = rel_path.split("/", 1)[0]
+                    if subpkg_name == "payload":
+                        chk_mod = f"tests.physics_checks.payload.{stem}"
+                        _probe = (
+                            f"import sys; sys.path.insert(0, {iso_dir!r}); "
+                            f"import {stem} as iso_op, payload_core as iso_core; "
+                            f"sys.path.insert(1, {_ROOT_DIR!r}); "
+                            f"import {chk_mod} as chk; "
+                            "chk._bind_operator(iso_op, iso_core); "
+                            f"sys.argv = [{chk_mod!r}, '--check']; "
+                            "chk.main()"
+                        )
+                    else:
+                        chk_mod = f"tests.physics_checks.{stem}"
+                        _probe = (
+                            f"import sys; sys.path.insert(0, {iso_dir!r}); "
+                            f"import {stem} as iso_op; "
+                            f"sys.path.insert(1, {_ROOT_DIR!r}); "
+                            f"import {chk_mod} as chk; "
+                            "chk._bind_operator(iso_op); "
+                            "fn = getattr(chk, 'main', None); "
+                            "res = fn([]) if fn is not None else "
+                            "next(getattr(chk, n) for n in dir(chk) if n.startswith('run_') and 'verif' in n)(); "
+                            "raise SystemExit(res if isinstance(res, int) else 0)"
+                        )
                     r_run = subprocess.run(
-                        _args,
+                        [sys.executable, "-B", "-c", _probe],
                         cwd=iso_dir,
                         capture_output=True,
                         text=True,
+                        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
                     )
                     if r_run.returncode != 0:
                         raise ValueError(f"{rel_path} 自检退出码 {r_run.returncode} {r_run.stderr[-1000:]}")

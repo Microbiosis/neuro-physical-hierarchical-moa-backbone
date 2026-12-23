@@ -341,6 +341,27 @@ def birkhoff_b3_matrix_np(logits: np.ndarray) -> np.ndarray:
     return np.einsum("...k,kij->...ij", weights, _S3_BASIS_NP)
 
 
+def _birkhoff_b3_apply_np(psi: np.ndarray, m_b3: np.ndarray) -> np.ndarray:
+    """Apply exact ``3 x 3`` ``B_3`` doubly-stochastic mixing without rank-1 collapse.
+
+    For ``D >= 3``, applies ``m_b3`` identically to every disjoint 3-channel block
+    (preserving exact double stochasticity, ``l^2`` contraction, real/imag symmetry,
+    and full 4D polytope expressivity). For ``D < 3``, mixes ``[psi, conj(psi), i*psi]``.
+    """
+    dim = psi.shape[-1]
+    if dim < 3:
+        streams = np.stack([psi, np.conj(psi), 1.0j * psi], axis=0)
+        return np.einsum("ij,j...->i...", m_b3, streams)[0]
+    n_triplets = dim // 3
+    head_dim = n_triplets * 3
+    out = np.array(psi, copy=True)
+    tiled = out[..., :head_dim].reshape(*out.shape[:-1], n_triplets, 3)
+    out[..., :head_dim] = np.einsum("ij,...nj->...ni", m_b3, tiled).reshape(
+        *out.shape[:-1], head_dim
+    )
+    return out
+
+
 def unistochastic_matrix_np(u_unitary: np.ndarray) -> np.ndarray:
     """Construct exact unistochastic matrix ``M_{ij} = |U_{ij}|^2`` from unitary ``U``.
 
@@ -757,11 +778,8 @@ def compositional_synergy_step_np(
     m_but = butterfly_cascade_matrix_np(cfg.embed_dim, butterfly_logits)
     ds_err = max(doubly_stochastic_error_np(m_b3), doubly_stochastic_error_np(m_but))
 
-    # Build 3 complementary streams (unitary wave, phase-flipped, amplitude-envelope)
-    # and mix with exact B_3 doubly-stochastic matrix, then apply Butterfly on D.
-    streams = np.stack([psi_unitary, np.conj(psi_unitary), psi_unitary], axis=0)
-    mixed_streams = np.einsum("ij,jld->ild", m_b3, streams)
-    psi_micro = mixed_streams[0]
+    # Apply full 3x3 B_3 Birkhoff mixing across 3-channel blocks, then Butterfly on D.
+    psi_micro = _birkhoff_b3_apply_np(psi_unitary, m_b3)
     psi_mixed = butterfly_cascade_apply_np(psi_micro, butterfly_logits)
 
     # Stage 3: Strictly decoupled open-quantum channel (NEVER inside Yoshida).
@@ -964,9 +982,12 @@ if HAS_TORCH:
             super().__init__()
             self.embed_dim = embed_dim
             self.num_stages = max(1, math.ceil(math.log2(max(embed_dim, 2))))
-            self.b3_logits = nn.Parameter(torch.zeros(6))
+            # 打破全零对称锁死：B_3 顶点 logits 非均匀且蝶形默认偏置 ln(3)（c=0.75，满秩双随机）。
+            self.b3_logits = nn.Parameter(
+                torch.tensor([1.0, 0.2, 0.1, -0.1, -0.2, -0.3]),
+            )
             self.butterfly_logits = nn.Parameter(
-                torch.zeros(self.num_stages, max(1, embed_dim // 2)),
+                torch.full((self.num_stages, max(1, embed_dim // 2)), math.log(3.0)),
             )
             self.register_buffer(
                 "s3_basis",
@@ -977,15 +998,32 @@ if HAS_TORCH:
             """保留仅返回张量的接口，诊断模式同时返回实际使用的因子残差。"""
             b3_w = torch.softmax(self.b3_logits, dim=-1)
             m_b3 = torch.einsum("k,kij->ij", b3_w, self.s3_basis.to(psi.real.dtype))
-            streams = torch.stack([psi, psi.conj(), psi], dim=0)
-            mixed_real = torch.einsum("ij,j...->i...", m_b3, streams.real)[0]
-            mixed_imag = torch.einsum("ij,j...->i...", m_b3, streams.imag)[0]
-            out = torch.complex(mixed_real, mixed_imag)
+            dim = self.embed_dim
+            if dim < 3:
+                streams = torch.stack([psi, psi.conj(), 1.0j * psi], dim=0)
+                mixed_real = torch.einsum("ij,j...->i...", m_b3, streams.real)[0]
+                mixed_imag = torch.einsum("ij,j...->i...", m_b3, streams.imag)[0]
+                out = torch.complex(mixed_real, mixed_imag)
+            else:
+                n_triplets = dim // 3
+                head_dim = n_triplets * 3
+                head = psi[..., :head_dim].reshape(*psi.shape[:-1], n_triplets, 3)
+                head_real = torch.einsum("ij,...nj->...ni", m_b3, head.real).reshape(
+                    *psi.shape[:-1], head_dim
+                )
+                head_imag = torch.einsum("ij,...nj->...ni", m_b3, head.imag).reshape(
+                    *psi.shape[:-1], head_dim
+                )
+                head_mix = torch.complex(head_real, head_imag)
+                out = (
+                    head_mix
+                    if head_dim == dim
+                    else torch.cat([head_mix, psi[..., head_dim:]], dim=-1)
+                )
 
             probs = torch.sigmoid(self.butterfly_logits)
             if return_error:
                 error = _mixing_error(probs, m_b3)
-            dim = self.embed_dim
             for s in range(self.num_stages):
                 stride = 1 << s
                 if stride >= dim:
@@ -1071,7 +1109,12 @@ if HAS_TORCH:
             self.stage4_gate = MollifierDisARMGate(beta=cfg.mollifier_beta)
 
         def _open_channel(self, psi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-            """波函数分支与密度矩阵诊断分别对齐 NumPy 参考实现。"""
+            """开放量子通道分支与密度矩阵诊断（对齐 NumPy 参考实现）。
+
+            在 ``mode == "kraus"`` 下，密度矩阵 ``rho`` 对全部 ``r_K`` 个 Kraus 算符求和
+            （精确 CPTP ``∑_k K_k ρ K_k†``）；纯态波函数支路仅返回主收缩支路 ``K_0 ψ``，
+            以保证 ``||K_0 ψ|| ≤ ||ψ||``（直接相加 ``∑_k K_k ψ`` 不保持收缩/保迹）。
+            """
             mode = self.cfg.dissipation_mode
             if mode == "mcwf":
                 ops = self.stage3_kraus.kraus_operators()

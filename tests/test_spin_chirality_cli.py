@@ -17,11 +17,14 @@ from unittest.mock import patch
 
 import numpy as np
 
-_SUITE = Path(__file__).resolve().parents[1] / "hybrid_moa_vl_operator_suite"
-sys.path.insert(0, str(_SUITE))
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
-from spin_chirality import __main__ as cli  # noqa: E402
-from spin_chirality import ks_lanczos, ks_omega, lattice4d, operator  # noqa: E402
+from hybrid_moa_vl_operator_suite.spin_chirality import operator as spin_operator  # noqa: E402
+from tests.physics_checks.spin_chirality import __main__ as cli  # noqa: E402
+from tests.physics_checks.spin_chirality import ks_lanczos, ks_omega, lattice4d  # noqa: E402
+from tests.physics_checks.spin_chirality import physics_audit as operator  # noqa: E402
 
 
 @unittest.skipUnless(lattice4d.HAS_SCIPY, "需要 SciPy")
@@ -191,20 +194,22 @@ class AuditDecisionTests(unittest.TestCase):
                 self.assertEqual(cli.main([]), 1)
             self.assertIn("broken", stdout.getvalue())
 
-    @unittest.skipUnless(operator.HAS_TORCH, "需要 PyTorch")
+    @unittest.skipUnless(spin_operator.HAS_TORCH, "需要 PyTorch")
     def test_torch_only_keeps_analytic_sequence_checks(self):
-        # 重新加载模块以复验定义阶段的依赖条件，不能只改运行时布尔值。
-        spec = importlib.util.spec_from_file_location("spin_chirality._torch_only", operator.__file__)
+        # 重新加载算子本体以复验定义阶段的依赖条件，不能只改运行时布尔值。
+        spec = importlib.util.spec_from_file_location("spin_chirality._torch_only", spin_operator.__file__)
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"triton": None, spec.name: module}):
             spec.loader.exec_module(module)
         self.assertTrue(module.HAS_TORCH)
         self.assertFalse(module.HAS_TRITON)
         expected = {"P12", "P13", "P14", "P44", "P45"}
-        module._AUDIT_CHECKS = tuple(
-            (name, fn) for name, fn in module._AUDIT_CHECKS if name.split()[0] in expected
+        subset = tuple(
+            (name, fn) for name, fn in operator._AUDIT_CHECKS if name.split()[0] in expected
         )
-        report = module.run_physics_audit(verbose=False)
+        with patch.object(operator, "operator", module), \
+                patch.object(operator, "_AUDIT_CHECKS", subset):
+            report = operator.run_physics_audit(verbose=False)
         self.assertEqual({name.split()[0] for name in report}, expected)
         for name, entry in report.items():
             with self.subTest(check=name):
@@ -221,7 +226,7 @@ class AuditDecisionTests(unittest.TestCase):
                     self.assertTrue(entry["detail"])
 
     def test_missing_torch_gradcheck_is_explicit(self):
-        with patch.object(operator, "HAS_TORCH", False), \
+        with patch.object(spin_operator, "HAS_TORCH", False), \
                 patch.object(operator, "_AUDIT_CHECKS", [("P8", "_check_gradcheck")]):
             entry = operator.run_physics_audit(False)["P8"]
         self.assertTrue(entry["skipped"])
@@ -334,8 +339,8 @@ class KsOmegaSelfCheckTests(unittest.TestCase):
         def import_without_p35(name, globals=None, locals=None, fromlist=(), level=0):
             if level == 1 and "ks_lanczos" in (fromlist or ()):
                 raise ModuleNotFoundError(
-                    "No module named 'spin_chirality.ks_lanczos'",
-                    name="spin_chirality.ks_lanczos",
+                    "No module named 'tests.physics_checks.spin_chirality.ks_lanczos'",
+                    name="tests.physics_checks.spin_chirality.ks_lanczos",
                 )
             return real_import(name, globals, locals, fromlist, level)
 

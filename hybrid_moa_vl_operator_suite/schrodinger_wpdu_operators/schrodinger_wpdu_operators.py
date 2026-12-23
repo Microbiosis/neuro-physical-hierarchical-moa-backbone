@@ -786,7 +786,10 @@ class SchrodingerWPDUBlock(_MODULE_BASE):
             d_model, self.n_streams * self.n_streams, bias=False
         )
         nn.init.zeros_(self.m_dyn_proj.weight)
-        self.stream_readout_logits = nn.Parameter(torch.zeros(self.n_streams))
+        # 打破均匀读出落入双随机列和零空间的对称锁死，避免首步混合矩阵梯度归零。
+        self.stream_readout_logits = nn.Parameter(
+            torch.linspace(0.5, -0.5, self.n_streams)
+        )
 
     def _vq_symbol_collapse(self, h_wave_flat: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         z_e = self.to_code(h_wave_flat)
@@ -913,7 +916,10 @@ class WPDUOperator(_MODULE_BASE):
             d_model, self.n_streams * self.n_streams, bias=False
         )
         nn.init.zeros_(self.m_dyn_proj.weight)
-        self.stream_readout_logits = nn.Parameter(torch.zeros(self.n_streams))
+        # 打破均匀读出落入双随机列和零空间的对称锁死，避免首步混合矩阵梯度归零。
+        self.stream_readout_logits = nn.Parameter(
+            torch.linspace(0.5, -0.5, self.n_streams)
+        )
 
     def _safe_wave_params(
         self, dtype: torch.dtype

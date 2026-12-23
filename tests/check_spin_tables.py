@@ -6,7 +6,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from hybrid_moa_vl_operator_suite.spin_chirality import ks_omega as omega
+from tests.physics_checks.spin_chirality import ks_omega as omega
 
 
 def compare(name, actual, expected, tolerance, errors):

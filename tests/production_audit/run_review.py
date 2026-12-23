@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 HERE = "tests/production_audit/"
 ARCHIVE = "docs/operator_independence_2026-12-20.log"
-AUDIT = "hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py"
+AUDIT = "tests/audit/operator_independence_verification.py"
 GOALS = ["formal/verify_operator_goals.py", "--coverage", "--gates", "--half", "--scores", "--spin"]
 GROUPS = {
     "baseline": {
@@ -59,7 +59,7 @@ GROUPS = {
     "spin": {
         "spin_tables": ["tests/check_spin_tables.py"],
         "coverage": ["tests/check_operator_coverage.py", "--full-spin"],
-        "spin_full": ["-m", "hybrid_moa_vl_operator_suite.spin_chirality", "--require-full"],
+        "spin_full": ["-m", "tests.physics_checks.spin_chirality", "--require-full"],
     },
     "lean": {
         "lean_archive": [*GOALS, "--archive", ARCHIVE],

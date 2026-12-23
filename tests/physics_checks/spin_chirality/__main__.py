@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""`python -m spin_chirality` → 运行 P1–P45 物理自检。
+"""`python -m tests.physics_checks.spin_chirality` → 运行 P1–P45 物理自检。
 
 默认允许缺 torch / triton / CUDA 工具链 / scipy 的项标"跳过"，
 按全部已执行指标的最大残差判定，部分跳过不能掩盖同项中的失败。
@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import sys
 
-from . import operator
-from .operator import run_physics_audit
+from . import physics_audit
+from .physics_audit import run_physics_audit
 
 
-_USAGE = "usage: python -m spin_chirality [--require-full | --no-skip]"
+_USAGE = "usage: python -m tests.physics_checks.spin_chirality [--require-full | --no-skip]"
 
 
 def _check_ids(source, names):
@@ -52,14 +52,14 @@ def main(argv=None) -> int:
     report = run_physics_audit(verbose=True)
     complete = True
     if require_full:
-        registered = _check_ids("注册表", (name for name, _ in operator._AUDIT_CHECKS))
+        registered = _check_ids("注册表", (name for name, _ in physics_audit._AUDIT_CHECKS))
         complete = _check_ids("报告", report) and registered
     # 纯跳过项的残差为零。若有子检查已执行，保留其残差并拒绝任何非有限值。
     worst = 0.0
     skipped = []
     for name, entry in report.items():
         try:
-            value = operator._audit_worst({"worst": entry.get("worst")})
+            value = physics_audit._audit_worst({"worst": entry.get("worst")})
             if entry.get("skipped"):
                 skipped.append(name)
             elif require_full:
@@ -67,7 +67,7 @@ def main(argv=None) -> int:
                 if entry.get("exception") or any(k.startswith("skipped") for k in detail):
                     raise ValueError("含异常或跳过标记")
                 # 汇总值可能过期。先检查明细是否有限，再与已报告的最大值合并。
-                measured = operator._audit_worst(detail)
+                measured = physics_audit._audit_worst(detail)
                 value = max(value, measured)
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             print(f"{name} 检查结果无效，{exc}")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+from tests.audit import operator_independence_verification as audit
 
 
 class OperatorAuditTests(unittest.TestCase):
@@ -66,13 +66,13 @@ class OperatorAuditTests(unittest.TestCase):
 
     def test_log_requires_source_revision_unique_paths_and_method(self):
         a = "[ISOLATED PASS] moa_operators/moa_operators.py | standalone-import+self-test"
-        b = "[ISOLATED PASS] spin_chirality/fock.py | family-import+self-test"
+        b = "[ISOLATED PASS] payload/viral_host_operator.py | family-import+self-test"
         rev = "[SOURCE SHA256] abc"
-        expected = ("moa_operators/moa_operators.py", "spin_chirality/fock.py")
+        expected = ("moa_operators/moa_operators.py", "payload/viral_host_operator.py")
         check = audit._validate_isolation_log
         self.assertTrue(check([rev, b, a], "abc", expected))
         for lines in ([rev, a, a], [rev, a], [rev, b, b, a], [a, b],
-                      [rev, a, b.replace("fock.py", "c.py")],
+                      [rev, a, b.replace("viral_host_operator.py", "c.py")],
                       [rev, a, b.replace("family-import", "standalone-import")],
                       [rev, a.replace("standalone-import", "family-import"), b],
                       [rev, a, b.replace("family-import", "unknown")],
@@ -87,13 +87,13 @@ class OperatorAuditTests(unittest.TestCase):
 
     def test_self_test_plan_is_checked_per_path(self):
         tested = ("moa_operators/moa_operators.py", "spin_chirality/operator.py",
-                  "spin_chirality/fock.py")
-        imported = ("spin_chirality/ks_omega.py", "payload/viral_operator.py")
+                  "payload/viral_host_operator.py")
+        imported = ("payload/payload_core.py", "payload/viral_operator.py")
         expected = tested + imported
         for marked in (tested, (), expected, (tested[0], tested[1], imported[0])):
             rows = ["[SOURCE SHA256] abc"]
             for path in expected:
-                method = "standalone-import" if path == tested[0] else "family-import"
+                method = "standalone-import" if path in tested[:2] else "family-import"
                 if path in marked:
                     method += "+self-test"
                 rows.append(f"[ISOLATED PASS] {path} | {method}")

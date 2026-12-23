@@ -558,8 +558,9 @@ if HAS_TORCH:
             self.snn_cell = BoundedLeakySNNCell(cfg)
             self.lnn_cell = EventTriggeredLiquidCell(cfg)
             self.num_stages = max(1, math.ceil(math.log2(max(cfg.embed_dim, 2))))
+            # 打破 c=0.5 对称锁死，使液态蝶形支路默认满秩且仍严格双随机收缩。
             self.butterfly_logits = nn.Parameter(
-                torch.zeros(self.num_stages, max(1, cfg.embed_dim // 2)),
+                torch.full((self.num_stages, max(1, cfg.embed_dim // 2)), math.log(3.0)),
             )
             self.fusion_logit = nn.Parameter(torch.tensor(cfg.init_fusion_bias))
 

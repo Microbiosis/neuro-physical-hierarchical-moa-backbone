@@ -12,8 +12,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
-from hybrid_moa_vl_operator_suite.spin_chirality import __main__ as cli, operator as spin
+from tests.audit import operator_independence_verification as audit
+from tests.physics_checks.spin_chirality import __main__ as cli, physics_audit as spin
 from hybrid_moa_vl_operator_suite.vacuum_zpe_fluctuation_operators import (
     vacuum_zpe_fluctuation_operators as optics,
 )

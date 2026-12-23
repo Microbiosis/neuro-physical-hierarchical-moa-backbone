@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
-    from hybrid_moa_vl_operator_suite.audit import (
+    from tests.audit import (
         operator_independence_verification as audit,
     )
 

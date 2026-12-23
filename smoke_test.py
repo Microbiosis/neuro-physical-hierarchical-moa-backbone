@@ -74,20 +74,6 @@ SUBMODULES = [
     "deepspeed_megatron_physics_plugin.deepspeed_megatron_physics_plugin",
     "llm_hierarchy_operators.llm_hierarchy_operators",
     "spin_chirality.operator",
-    "spin_chirality.lattice4d",
-    "spin_chirality.lattice1d",
-    "spin_chirality.fock",
-    "spin_chirality.schwinger",
-    "spin_chirality.kogut_susskind",
-    "spin_chirality.ks_ed",
-    "spin_chirality.ks_basis",
-    "spin_chirality.ks_lanczos",
-    "spin_chirality.ks_mps",
-    "spin_chirality.ks_photon",
-    "spin_chirality.ks_photon_weight",
-    "spin_chirality.ks_photon_mass",
-    "spin_chirality.ks_dispersion",
-    "spin_chirality.ks_omega",
     "nbsc_omega_operator.nbsc_omega_operator",
     "payload.payload_core",
     "payload.payload_survival",
@@ -99,7 +85,7 @@ SUBMODULES = [
     "payload.viral_spatial",
     "payload.viral_channels",
 ]
-# 全部算子模块（编排层已于 2026-11-10 删除，按子包目录组织的全部 52 个算子/内核模块）
+# 全部算子模块（编排层、内置自检与审计脚本已剥离，按子包目录组织的 38 个纯算子/内核模块）
 STANDALONE = list(SUBMODULES)
 
 RESULTS: list[tuple[str, bool, str]] = []
@@ -162,12 +148,11 @@ def test_imports():
             importlib.import_module(f"{PKG}.{name}")
         except Exception as exc:  # noqa: BLE001
             bad.append(f"{name}: {exc}")
-    for subpkg in ("payload", "spin_chirality", "audit"):
+    for subpkg in ("payload", "spin_chirality"):
         try:
             importlib.import_module(f"{PKG}.{subpkg}")
         except Exception as exc:  # noqa: BLE001
             bad.append(f"{subpkg}: {exc}")
-    importlib.import_module(f"{PKG}.audit.operator_independence_verification")
 
     for legacy in (
         "viral_operator",
@@ -175,6 +160,9 @@ def test_imports():
         "spin_chirality_operators",
         "spin_chirality_lattice4d",
         "operator_independence_verification",
+        "audit",
+        "spin_chirality.ks_photon_mass",
+        "spin_chirality.ks_omega",
     ):
         assert not hasattr(pkg, legacy), f"legacy flat attribute leaked on package: {legacy}"
         try:
@@ -194,8 +182,9 @@ def test_no_silent_skips():
 
     背景：spin_chirality 的 P17（3+1D 格点指标）与 P21/P22/P27/P34/P41/P43–P45
     在包形态下若子模块解析错误会静默返回 skipped_no_*。"""
-    lattice4d = importlib.import_module(f"{PKG}.spin_chirality.lattice4d")
+    lattice4d = importlib.import_module("tests.physics_checks.spin_chirality.lattice4d")
 
+    audit_mod = importlib.import_module("tests.physics_checks.spin_chirality.physics_audit")
     spin = importlib.import_module(f"{PKG}.spin_chirality.operator")
     skips = []
     for name in (
@@ -209,7 +198,7 @@ def test_no_silent_skips():
         "_check_strang_time_dependent",
         "_check_real_wrapper_procrustes",
     ):
-        fn = getattr(spin, name, None)
+        fn = getattr(audit_mod, name, None)
         if fn is None:
             skips.append(f"{name}: missing")
             continue
@@ -235,9 +224,9 @@ def test_no_silent_skips():
 
 
 def test_module_isolation():
-    """52 个算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
+    """38 个纯算子/内核模块各自单独（或整族）放进空目录也能 import（零跨族依赖）。
 
-    payload、spin_chirality、schrodinger_wpdu_operators 分别按模块族拷贝。
+    payload 与 schrodinger_wpdu_operators 分别按模块族拷贝；spin_chirality/operator.py 单文件独立。
     """
     import shutil
 
@@ -245,23 +234,6 @@ def test_module_isolation():
     bad = []
     families = [
         WPDU_MODULES,
-        (
-            "spin_chirality.operator",
-            "spin_chirality.lattice4d",
-            "spin_chirality.lattice1d",
-            "spin_chirality.fock",
-            "spin_chirality.schwinger",
-            "spin_chirality.kogut_susskind",
-            "spin_chirality.ks_ed",
-            "spin_chirality.ks_basis",
-            "spin_chirality.ks_lanczos",
-            "spin_chirality.ks_mps",
-            "spin_chirality.ks_photon",
-            "spin_chirality.ks_photon_weight",
-            "spin_chirality.ks_photon_mass",
-            "spin_chirality.ks_dispersion",
-            "spin_chirality.ks_omega",
-        ),
         (
             "payload.payload_core",
             "payload.payload_survival",
@@ -573,7 +545,7 @@ def test_upstream_dissociative_suite():
     import contextlib
     import io
 
-    dt = importlib.import_module(f"{PKG}.dissociative_trauma_neuro_operators.dissociative_trauma_neuro_operators")
+    dt = importlib.import_module("tests.physics_checks.dissociative_trauma_neuro_operators")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         dt.run_dissociative_trauma_verification_suite()

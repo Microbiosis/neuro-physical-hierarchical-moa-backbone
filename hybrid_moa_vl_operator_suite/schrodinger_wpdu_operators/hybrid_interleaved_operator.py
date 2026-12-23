@@ -445,7 +445,15 @@ if HAS_TORCH:
             return raw_out * scale
 
     class HybridInterleavedBlock(nn.Module):
-        """Single convex-gated hybrid interleaved layer (Path B + Path A)."""
+        """Single convex-gated hybrid interleaved layer (Path B + Path A).
+
+        因果契约：块间严格因果（``is_block_causal = True``，切口 ``m * block_size``
+        反向泄密为 0）；块内 Path B 为 Woodbury Cayley 幺正混合，数学上下三角幺正阵必为
+        对角阵，因此非对角幺正混合天然在块内双向（``is_intra_block_causal = False``）。
+        """
+
+        is_block_causal: bool = True
+        is_intra_block_causal: bool = False
 
         def __init__(self, cfg: HybridInterleavedConfig) -> None:
             """Initialize Path B, relaxed Path A, and convex gate."""

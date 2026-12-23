@@ -9,7 +9,7 @@ import numpy as np
 
 def measure_scores():
     """沿用审计样本和原始算子，以增广最小二乘独立重算岭回归。"""
-    from hybrid_moa_vl_operator_suite.audit import operator_independence_verification as audit
+    from tests.audit import operator_independence_verification as audit
 
     rng = np.random.default_rng(2026)
     x = rng.standard_normal((8, 24, 32)) * 0.7

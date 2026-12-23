@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import smoke_test
 from hybrid_moa_vl_operator_suite import schrodinger_wpdu_operators as wp
-from hybrid_moa_vl_operator_suite.audit import (
+from tests.audit import (
     operator_independence_verification as audit,
 )
 from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators import (

@@ -655,7 +655,13 @@ def xi_from_corr(y, N: int, h: int = 2, fit_frac=(0.15, 0.55)):
     lo = max(1, int(fit_frac[0] * N))
     hi = max(lo + 3, int(fit_frac[1] * N))
     xs = np.arange(lo, min(hi, len(y)))
+    if xs.size == 0:
+        raise ValueError(f"empty correlation fitting window for len(y)={len(y)}, N={N}")
     ys = y[xs]
+    if not np.all(np.isfinite(ys)):
+        raise ValueError("correlation values in fitting window must be finite")
+    if float(np.max(np.abs(ys))) == 0.0:
+        raise ValueError("cannot fit correlation length xi from identically zero correlation window")
     best = None
     for xi in np.exp(np.linspace(np.log(0.5), np.log(0.5 * N), 4000)):
         f = np.exp(-xs / xi) + np.exp(-(N - xs) / xi)

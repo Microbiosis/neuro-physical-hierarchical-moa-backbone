@@ -57,10 +57,18 @@ def many_body_hamiltonian(H1: np.ndarray) -> np.ndarray:
 
 
 def occupancy_state(n_modes: int, occupied) -> np.ndarray:
-    """给定占据模式列表，返回对应的 Fock 基矢。"""
+    """给定占据模式列表，返回对应的 Fock 基矢（拒绝越界与重复占据以遵守泡利排斥）。"""
     n = 0
     for i in occupied:
-        n |= 1 << i
+        if isinstance(i, bool) or not isinstance(i, (int, np.integer)):
+            raise ValueError(f"mode index must be an integer, got {i!r}")
+        idx = int(i)
+        if idx < 0 or idx >= n_modes:
+            raise ValueError(f"mode index {idx} out of range [0, {n_modes})")
+        bit = 1 << idx
+        if n & bit:
+            raise ValueError(f"duplicate occupied fermion mode {idx} violates Pauli exclusion")
+        n |= bit
     v = np.zeros(1 << n_modes, dtype=complex)
     v[n] = 1.0
     return v

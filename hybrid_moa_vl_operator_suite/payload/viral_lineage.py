@@ -70,7 +70,10 @@ class Pool:
         return slot
 
     def mutate(self, parent, strength=1.0):
-        return self._spawn(parent, self.genome[parent] + self.rng.normal(0, NOISE) * strength)
+        s_val = float(strength)
+        if not np.isfinite(s_val) or s_val < 0.0:
+            raise ValueError(f"mutate strength must be finite and non-negative, got {strength}")
+        return self._spawn(parent, self.genome[parent] + self.rng.normal(0, NOISE) * s_val)
 
 
 def _make_ring(hosts):
@@ -104,6 +107,11 @@ def initial_world(pool_size=1, guard=0.02, seed=0):
 
 
 def step(world, dt=1.0, mutate=True, guard_floor=0.0):
+    dt_val = float(dt)
+    if not np.isfinite(dt_val) or dt_val < 0.0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    if not isinstance(mutate, bool):
+        raise ValueError(f"mutate must be a bool, got {mutate!r}")
     pool, p, guard = world["pool"], world["payload"], world["guard"]
     strains = SLOTS
     occupied = p.sum(axis=1, keepdims=True)
@@ -199,46 +207,9 @@ def run_environment(name, guard, steps, mutate=True, seed=0):
     return end
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--steps", type=int, default=400)
-    args = parser.parse_args()
-
-    rows = [
-        run_environment("① 无护栏（选择快）", guard=0.02, steps=args.steps),
-        run_environment("② 护栏 0.6（选择隐蔽）", guard=0.60, steps=args.steps),
-        run_environment("②b 护栏 0.8（强压）", guard=0.80, steps=args.steps),
-        run_environment("③ 无护栏 + 关掉突变（对照）", guard=0.02, steps=args.steps, mutate=False),
-    ]
-
-    print(f"{'环境':30s} {'谱系':>4s} {'平均增益':>8s} {'平均隐蔽':>8s} {'多样性':>7s} {'总载荷':>7s} {'主导深度':>8s}")
-    for row in rows:
-        print(f"{row['scenario']:30s} {row['lineages']:4d} {row['gain']:8.2f} {row['stealth']:8.3f} "
-              f"{row['diversity']:7.2f} {row['payload']:7.2f} {row['dominant_depth']:8d}")
-    print(f"初始谱系：增益 {INIT[0]:.2f}、隐蔽 {INIT[1]:.2f}")
-
-    if args.check:
-        free, guarded, strong, frozen = rows
-        checks = [
-            ("低护栏选可见、高护栏选隐蔽",
-             free["stealth"] > INIT[1] + 0.10 and guarded["stealth"] < INIT[1] - 0.30),
-            ("护栏越高，总载荷越低",
-             strong["payload"] <= guarded["payload"] < free["payload"]),
-            ("高护栏下谱系不减反增（选择换方向，不是减数量）",
-             guarded["lineages"] >= 0.8 * free["lineages"]),
-            ("突变产生了新谱系", free["lineages"] > len(SEED_VISIBILITIES)),
-            ("关掉突变就没有演化（增益基本不动）", abs(frozen["gain"] - INIT[0]) < 0.15),
-            ("有突变时多样性更高", free["diversity"] > frozen["diversity"]),
-        ]
-        raise SystemExit(core.report(checks))
 
 
 __all__ = [
     "lineage_depth",
     "run_environment",
 ]
-
-
-if __name__ == "__main__":
-    main()
