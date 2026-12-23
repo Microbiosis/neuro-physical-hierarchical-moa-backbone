@@ -141,7 +141,7 @@ python -B tests/production_audit/inventory.py --minimal
 | 模块路径 | 核心内容与第一性原理块 | 行数 |
 |---|---|---:|
 | `cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py` | Tri-ISA CPU + SIMT GPU 自举 + **`ImplicitFixedPointRooflineBlock`**（SRAM Newton-Raphson 隐式不动点 + $O(1)$ 精确 IFT 伴随 + 实时 Roofline 调度） | 2,923 |
-| `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 量子资源相位（Stage I.C）+ **`LindbladBlochResourceBlock`**（精确 Strang 分裂 CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） | 1,602 |
+| `quantum_resource_phasing_operators/quantum_resource_phasing_operators.py` | 量子资源相位 + **`LindbladBlochResourceBlock`**（精确 Strang 分裂 CPTP GKSL 通道：$SU(2)$ Rodrigues + GADC + PDC） | 1,602 |
 | `sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py` | Borbély/SHY/类淋巴/SWR-PGO + **`WakeSleepConsolidationOp`**（CA3 快记忆 + 生成式梦境回放 CLS 持续学习；含 `dream_gen.forward()`） | 2,065 |
 | `moa_operators/moa_operators.py` | 系统级 MoA：异构 proposer / **块稀疏 FlashAttention Triton 核** / 聚合 + 跨模态图文融合；支持可选 `max_cache_len` 硬上限 | 2,081 |
 | `corticospinal_chaotic_operators/corticospinal_chaotic_operators.py` | 皮质-脊髓混沌通路 + **`DelayedCorticospinalChaoticODEBlock`**（连续环缓冲分数时滞 Pyragas DDE + 3D 历史窗口续算与隔室形状校验） | 2,362 |
@@ -181,54 +181,26 @@ python -B tests/production_audit/inventory.py --minimal
 
 ---
 
-## 核心架构设计要点
+## 关键实现说明
 
-### 1. 7 阶段 / 13 域 / 14 核心算子 / 4 地层
+本仓库只交付 **38 个彼此独立的算子与基础设施模块**，没有统一编排层，也不存在“7 阶段 / 13 域 / 4 地层”的系统级流水线。下面仅说明当前源码中实际存在的关键机制：
 
-```text
-Stratum I   — 时空与量子资源基底
-  Stage 0.A   VacuumZPE              真空零点能基底（前时空 QFT）
-  Stage 0.B   ParityBaryogenesis     物质起源
-  Stage I.A   Supermembrane          11D DBI / RSKK
-  Stage I.B   QuantumTidal           WKB
-  Stage I.C   QuantumResourcePhasing DQI 块门控 / 1/R(ε) 可靠性
-
-Stratum II  — 皮质下与新皮层异构三柱
-  Stage II.A  SpinalCord             背角门控 / Renshaw
-  Stage II.B  CorticospinalChaotic   Pyragas 时滞反馈
-  Stage II.C  DissociativeTrauma     异态负荷门（正交防御旁路）
-  Stage III   Col0 跨模态 VL 联想 / Col1 锥体树突 NMDA-FHN / Col2 突触快权重 DeltaOja
-
-Stratum III — 硅基自举
-  Stage IV    Tri-ISA CPU + SIMT GPU 自举（x86-64 / ARM64 / RISC-V 仲裁 + warp 调度）
-
-Stratum IV  — 代理与睡眠
-  Stage V     Tulpa                  多智能体吸引子 / TPJ 对话
-  Stage VI    Sleep                  睡眠稳态 / 类淋巴清洗 / 潜意识巩固（SHY、SWR、PGO）
-```
-
-- **零距离衰减跨模态融合**（`CrossModalVisionLanguageFusionSubOp`）：通过 `R_anchor` 个共享潜锚点执行双向低秩共注意力（复杂度 $O(L \cdot R_{\text{anchor}} \cdot D)$），再做 Hadamard-Bilinear 门控合成：
+- **跨模态锚点共注意力与 Hadamard-Bilinear 融合**（`moa_operators/moa_operators.py` 中 `cross_modal_anchor_co_attention_forward` 与 `cross_modal_vl_bilinear_fusion_forward`）：通过 `R_anchor` 个共享潜锚点执行双向低秩共注意力（复杂度 $O(L \cdot R_{\text{anchor}} \cdot D)$），再做门控合成（`g_logit` 在 NumPy 核内裁剪至 `[-500, 500]`）：
 
   ```text
-  z_anchor[r] = Σ_l softmax_l(anchor[r]·(v+t)/√D) · v[l]
-  c_align[l]  = Σ_r softmax_r(t[l]·z_anchor[r]) · z_anchor[r]
+  joint_kv[l] = 0.5 · (v[l] + t[l])
+  z_anchor[r] = Σ_l softmax_l(anchor[r] · joint_kv[l] / √D) · v[l]
+  c_align[l]  = Σ_r softmax_r(t[l] · z_anchor[r] / √D) · z_anchor[r]
   G_cm        = sigmoid(α_vis·V + α_txt·T)
   Out         = G_cm·V + (1 - G_cm)·T + β_bilin·(V⊙T + C_align) / sqrt(1 + λ·(V²+T²))
   ```
 
-- **非创伤解耦与互补门控**（`G_shut = σ(-κ·E_excess)`）：
-
-  ```text
-  h_clean    = x + σ(gate)·spinal + σ(gate)·chaotic_bridge(x)   # 零创伤污染
-  trauma_out = CorticolimbicRegulator(s1_in)                    # 正交评估
-  Y          = h_clean + G_shut·MegaSyn(h_clean) + (1 - G_shut)·0.50·trauma_out
-  ```
-
-  常态输入下（`G_shut → 1`）合成域主导、创伤通路静默；极端冲击下（`G_shut → 0`）DPDR 防御接管；Stage 0/III/IV/V 与干净感觉运动流对创伤参数零梯度。
-
-- **动态包初始化器**（`hybrid_moa_vl_operator_suite/__init__.py`）：通过 `pkgutil.iter_modules` 自动发现 25 个子包中的 38 个纯算子模块，解析 `__all__` 与嵌套 `*Kernels`/`*Simulator`/`*Engine` 类并暴露 PEP 562 `__getattr__`，不修改 `sys.path`，不包含任何硬编码导出表或旧扁平别名。
-- **Triton 核双名兼容**：`persistent_moa_norm_sparse_topk_megakernel` 与 `persistent_norm_sparse_topk_agg_kernel` 指向同一内核对象。
-- **WPDU 算子族**（见[模块清单](docs/OPERATOR_MAP.md#wpdu)与[完备性审查](docs/WPDU_COMPLETENESS.md#repair)）：混合交插按块因果（块内允许双向）；四阶段协同默认按 Born 权重抽样（确定性分支使用 `dissipation_mode="kraus"`）；CPTP 保迹作用于完整密度矩阵 $\rho$；离散双随机混合 `D` 与连续演化 `U(dt)` 严格区分。
+- **单算子关闭门 `g_shut` / `g_shut_tensor`**：仅存在于各自单算子内部，不承担跨算子编排：
+  - `dissociative_trauma_neuro_operators.py`：旧类 `DissociativeTraumaNeuroOp` 及其 NumPy/Triton 核计算 `g_shut = sigmoid(-kappa * e_excess)` 并输出 `diagnostics["g_shut_tensor"]`；新块 `CorticolimbicBistableMemoryBlock` 中定义为 `g_shut_tensor = 1.0 - c`。
+  - `physical_wave_dynamics_operators.py`：`stages["g_shut_tensor"]` 仅作诊断或显式辅助损失挂接点。
+- **动态包初始化器**（`hybrid_moa_vl_operator_suite/__init__.py`）：通过 `pkgutil.iter_modules` 自动发现 25 个子包中的 38 个纯算子模块，解析 `__all__` 与嵌套 `*Kernels`/`*Simulator`/`*Engine` 类并暴露 PEP 562 `__getattr__`，不修改 `sys.path`，无硬编码导出表或旧扁平别名。
+- **Triton 核双名兼容**：`moa_triton_kernels.py` 的 Triton 路径与无 Triton stub 路径均绑定 `persistent_norm_sparse_topk_agg_kernel = persistent_moa_norm_sparse_topk_megakernel`（同一对象）。
+- **WPDU 算子族**（见[模块清单](docs/OPERATOR_MAP.md#wpdu)与[完备性审查](docs/WPDU_COMPLETENESS.md#repair)）：混合交插按块因果（`is_block_causal = True`，块内允许双向）；四阶段协同默认 `dissipation_mode="mcwf"`（按 Born 权重抽样单轨迹），确定性开放通道可选 `"kraus"` / `"lindblad"`（另有 `"stinespring"`）；`"kraus"` / `"lindblad"` 下 CPTP 保迹作用于平均纯态密度矩阵 $\rho_{\text{out}}$，而 `"kraus"` 波函数支路 `psi_open` 仅乘主 Kraus 算符 $K_0$；跨模态半群默认 `mix_mode="discrete"`，与连续演化 `U(dt)`（`mix_mode="continuous"`）严格区分。
 
 ---
 
@@ -290,7 +262,7 @@ Stratum IV  — 代理与睡眠
 | [docs/TAXONOMY_AUDIT.md](docs/TAXONOMY_AUDIT.md) | 外部架构分类叙述与代码的逐条核对 |
 | [docs/FORMAL_AUDIT.md](docs/FORMAL_AUDIT.md) | 形式化审计说明 |
 | [docs/payload/README.md](docs/payload/README.md) | 载荷算子族设计、证据与边界文档 |
-| [docs/assets/](docs/assets/) | `unified_6stage_11domain_architecture_blueprint.png` 与 `unified_7stage_12domain_architecture_blueprint.png` |
+| [docs/assets/](docs/assets/) | 历史遗留蓝图 PNG（对应已于 2026-11-10 删除的旧编排层，不反映当前纯算子库结构） |
 
 ---
 
