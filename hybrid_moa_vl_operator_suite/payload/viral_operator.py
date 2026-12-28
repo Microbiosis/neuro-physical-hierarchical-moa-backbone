@@ -51,7 +51,8 @@ DEFAULT_EDGES: tuple[Edge, ...] = (
     Edge("ingress",       "external", "inbound",  1.0, None,         None,    0.50),
     Edge("admit",         "inbound",  "context",  1.0, None,         None,    0.80),
     Edge("activation",    "context",  "payload",  1.0, None,         "guard", 0.20),
-    Edge("replication",   "capacity", "payload",  3.0, "payload",    "guard", 0.60),
+    # replication.rate 由 0.60 重标定至 0.30：修正 inc 源端为 -1.0（原误写为 -gain）及流出边失效后，保持既有宿主/网络判据区间。
+    Edge("replication",   "capacity", "payload",  3.0, "payload",    "guard", 0.30),
     Edge("persistence",   "payload",  "memory",   1.0, None,         None,    0.10),
     Edge("recall",        "memory",   "context",  1.0, None,         None,    0.06),
     Edge("poisoning",     "payload",  "weights",  1.0, "credential", None,    0.03),
@@ -127,7 +128,7 @@ class ViralHostOperator:
         inc = np.zeros((num_edges, STATE_COUNT))
         for ei, e in enumerate(edges):
             if e.source:
-                inc[ei, INDEX[e.source]] -= e.gain
+                inc[ei, INDEX[e.source]] -= 1.0
             if e.target:
                 inc[ei, INDEX[e.target]] += e.gain
         self._inc = inc

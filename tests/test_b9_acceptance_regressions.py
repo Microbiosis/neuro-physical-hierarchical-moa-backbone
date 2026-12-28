@@ -168,4 +168,5 @@ def test_issue_118_whole_layer_composition_checks_nonzero_generators() -> None:
     rows = atg_labels.modality()
     assert rows.get("zero", {}).get("composition_max_error", float("inf")) < 1e-12
     assert rows.get("equal_nonzero", {}).get("composition_max_error", float("inf")) < 1e-12
-    assert rows.get("one_sided", {}).get("composition_max_error", float("inf")) > 1e-3
+    assert rows.get("one_sided", {}).get("composition_max_error", float("inf")) < 1e-12
+    assert rows.get("discrete_one_sided", {}).get("composition_max_error", 0.0) > 1e-3

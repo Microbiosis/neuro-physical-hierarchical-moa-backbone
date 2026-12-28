@@ -7,36 +7,38 @@ and no test/audit scripts bundled inside the operator package. All tests, physic
 self-checks (P1–P45 and 14 lattice/QFT verification modules), and the 5D independence
 audit live under `tests/`.
 
-Zero-hardcoded-table dynamic package initializer:
-1. Recursively discovers all leaf `.py` operator/kernel modules across subpackages via
-   `pkgutil.iter_modules` (ordering `moa_*` first).
-2. Dynamically scans each module's `__all__` (or inspects objects defined in `mod.__name__`)
-   and resolves every symbol via `getattr` with fault-tolerant fallback to nested `*Kernels`,
-   `*Simulator`, and `*Engine` classes.
-3. Strictly switches to grouped subpackage paths (no legacy flat leaf module aliases).
-4. Provides a PEP 562 module-level `__getattr__` hook for on-demand cross-submodule lookup.
+Lazy zero-side-effect package initializer:
+1. Importing the package or any single operator does **not** import or parse unrelated
+   operator modules, so a failure in an unrelated module cannot break this operator.
+2. Accessing `__all__` or a top-level re-exported symbol lazily builds an AST-based
+   symbol index (skipping unparseable files) and imports only the single module that
+   defines the requested symbol.
+3. Strictly uses grouped subpackage paths (no legacy flat leaf module aliases).
 """
 
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 import os
 import pkgutil
 from types import ModuleType
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 _MISSING = object()
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 _OPTIONAL_EXTERNAL_DEPS = {"torch", "triton", "scipy"}
 _CLI_ONLY_SYMBOLS = {"main"}
+_SKIP_MODULE_ALIASES = {"torch", "nn", "F", "np", "HAS_NUMBA", "HAS_TRITON", "LN2", "SSA_FORWARD_IR_SPEC"}
 _LOADED_MODULES: Dict[str, ModuleType] = {}
-__all__: List[str] = []
+_SYMBOL_TO_MODULE: Optional[Dict[str, Tuple[str, str]]] = None
+_CACHED_ALL: Optional[List[str]] = None
 
 
 def _discover_leaf_modules() -> List[Tuple[str, str, str]]:
-    """Discover `(subpkg_name, leaf_name, rel_mod_path)` entries without a hardcoded list."""
+    """Discover `(subpkg_name, leaf_name, rel_mod_path)` entries without importing them."""
     entries: List[Tuple[str, str, str]] = []
     for pkg_info in pkgutil.iter_modules([_PKG_DIR]):
         if pkg_info.name.startswith("_"):
@@ -70,23 +72,8 @@ def _load_submodule(rel_mod_path: str) -> ModuleType:
     return importlib.import_module(rel_mod_path)
 
 
-def _discover_module_symbols(mod: ModuleType) -> List[str]:
-    """Read `mod.__all__` via `getattr`, or fall back to objects defined in `mod.__name__`."""
-    explicit_all = getattr(mod, "__all__", None)
-    if isinstance(explicit_all, (list, tuple)):
-        return [str(s) for s in explicit_all if isinstance(s, str) and not s.startswith("_")]
-
-    discovered: List[str] = []
-    for name, obj in inspect.getmembers(mod):
-        if name.startswith("_") or isinstance(obj, ModuleType):
-            continue
-        if getattr(obj, "__module__", None) == mod.__name__ or "triton" in str(type(obj)).lower():
-            discovered.append(name)
-    return discovered
-
-
 def _resolve_symbol_from_module(mod: ModuleType, name: str) -> object:
-    """Fault-tolerantly resolve `name` from `mod` or its nested `*Kernels`/`*Simulator`/`*Engine` classes."""
+    """Resolve `name` from `mod` or its nested `*Kernels`/`*Simulator`/`*Engine` classes."""
     val = getattr(mod, name, _MISSING)
     if val is not _MISSING:
         return val
@@ -103,78 +90,174 @@ def _is_optional_dep_missing(exc: ModuleNotFoundError) -> bool:
     return top_name in _OPTIONAL_EXTERNAL_DEPS
 
 
-def _bootstrap_package_namespace() -> None:
-    g = globals()
-    for subpkg_name, leaf_name, rel_mod_path in _discover_leaf_modules():
-        try:
-            mod = _load_submodule(rel_mod_path)
-        except ModuleNotFoundError as exc:
-            if _is_optional_dep_missing(exc):
-                continue
-            raise
-        _LOADED_MODULES[rel_mod_path] = mod
-        if subpkg_name:
-            if subpkg_name not in g:
-                g[subpkg_name] = _load_submodule(subpkg_name)
+def _walk_module_scope(stmts: list[ast.stmt], names: List[str]) -> None:
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("_") and node.name not in _CLI_ONLY_SYMBOLS:
+                names.append(node.name)
+        elif isinstance(node, ast.ClassDef):
+            if not node.name.startswith("_"):
+                names.append(node.name)
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.startswith("simulate_"):
+                    names.append(item.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and not target.id.startswith("_")
+                    and target.id not in _CLI_ONLY_SYMBOLS
+                ):
+                    names.append(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            n = node.target.id
+            if not n.startswith("_") and n not in _CLI_ONLY_SYMBOLS:
+                names.append(n)
+        elif isinstance(node, ast.If):
+            _walk_module_scope(node.body, names)
+            _walk_module_scope(node.orelse, names)
+        elif isinstance(node, ast.Try):
+            _walk_module_scope(node.body, names)
+            for handler in node.handlers:
+                _walk_module_scope(handler.body, names)
+            _walk_module_scope(node.orelse, names)
+            _walk_module_scope(node.finalbody, names)
+
+
+def _ast_module_exports(path: str, *, exclude_version: bool = False) -> Tuple[List[str], List[str]]:
+    """Return `(symbols, simulate_methods)` from `path` without executing it."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            tree = ast.parse(fh.read(), filename=path)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return [], []
+
+    literal_all: Optional[List[str]] = None
+    for node in tree.body:
+        val_node = None
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            val_node = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__all__"
+        ):
+            val_node = node.value
+        if val_node is not None:
+            try:
+                parsed = ast.literal_eval(val_node)
+            except (ValueError, TypeError, SyntaxError):
+                parsed = None
+            if isinstance(parsed, (list, tuple)):
+                literal_all = [
+                    str(s)
+                    for s in parsed
+                    if isinstance(s, str)
+                    and not s.startswith("_")
+                    and s not in _CLI_ONLY_SYMBOLS
+                    and (not exclude_version or s != "__version__")
+                ]
+                break
+
+    sim_methods: List[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.startswith("simulate_"):
+                    sim_methods.append(item.name)
+
+    if literal_all is not None:
+        return literal_all, sim_methods
+
+    discovered: List[str] = []
+    _walk_module_scope(tree.body, discovered)
+    return discovered, sim_methods
+
+
+def _ensure_symbol_index() -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+    """Lazily build the AST-based symbol -> module index without importing submodules."""
+    global _SYMBOL_TO_MODULE, _CACHED_ALL
+    if _SYMBOL_TO_MODULE is not None and _CACHED_ALL is not None:
+        return _SYMBOL_TO_MODULE, _CACHED_ALL
+
+    index: Dict[str, Tuple[str, str]] = {}
+    all_names: List[str] = []
+    seen: set[str] = set()
+    for subpkg_name, _leaf_name, rel_mod_path in _discover_leaf_modules():
+        if subpkg_name == "spin_chirality":
+            init_path = os.path.join(_PKG_DIR, "spin_chirality", "__init__.py")
+            syms, _ = _ast_module_exports(init_path, exclude_version=True)
+            source_rel = "spin_chirality"
+            leaf_path = os.path.join(_PKG_DIR, rel_mod_path.replace(".", os.sep) + ".py")
+            _, sim_methods = _ast_module_exports(leaf_path)
         else:
-            g[leaf_name] = mod
+            leaf_path = os.path.join(_PKG_DIR, rel_mod_path.replace(".", os.sep) + ".py")
+            syms, sim_methods = _ast_module_exports(leaf_path)
+            source_rel = rel_mod_path
 
-        subpkg_mod = g.get(subpkg_name) if subpkg_name else None
-        if subpkg_name == "spin_chirality" and subpkg_mod is not None:
-            mod_symbols = [
-                str(s)
-                for s in getattr(subpkg_mod, "__all__", ())
-                if isinstance(s, str)
-                and not s.startswith("_")
-                and s != "__version__"
-                and not isinstance(getattr(subpkg_mod, s, None), ModuleType)
-            ]
-            symbol_source = subpkg_mod
-        else:
-            mod_symbols = _discover_module_symbols(mod)
-            symbol_source = mod
-
-        for sym in mod_symbols:
-            if sym in _CLI_ONLY_SYMBOLS:
+        for sym in syms:
+            if sym in _SKIP_MODULE_ALIASES or sym in seen:
                 continue
-            val = _resolve_symbol_from_module(symbol_source, sym)
-            if val is _MISSING:
+            seen.add(sym)
+            index[sym] = (source_rel, rel_mod_path)
+            all_names.append(sym)
+        for m_name in sim_methods:
+            if m_name in seen:
                 continue
-            if sym in g and sym in __all__:
-                continue
-            g[sym] = val
-            if sym not in __all__:
-                __all__.append(sym)
+            seen.add(m_name)
+            index[m_name] = (rel_mod_path, rel_mod_path)
+            all_names.append(m_name)
 
-        for _, cls_obj in inspect.getmembers(mod, inspect.isclass):
-            if getattr(cls_obj, "__module__", None) == mod.__name__:
-                for method_name in dir(cls_obj):
-                    if method_name.startswith("simulate_") and method_name not in g:
-                        m_val = getattr(cls_obj, method_name, _MISSING)
-                        if m_val is not _MISSING:
-                            g[method_name] = m_val
-                            if method_name not in __all__:
-                                __all__.append(method_name)
-
-
-_bootstrap_package_namespace()
+    _SYMBOL_TO_MODULE = index
+    _CACHED_ALL = all_names
+    return index, all_names
 
 
 def __getattr__(name: str) -> object:
-    """PEP 562 dynamic fallback lookup across all loaded submodules and their classes."""
+    """PEP 562 lazy lookup for `__all__` and exported operator symbols."""
+    if name == "__all__":
+        _, all_names = _ensure_symbol_index()
+        return list(all_names)
     if name.startswith("_") or name in _CLI_ONLY_SYMBOLS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    if name in globals():
-        return globals()[name]
-    for mod in _LOADED_MODULES.values():
-        val = _resolve_symbol_from_module(mod, name)
-        if val is not _MISSING:
-            globals()[name] = val
-            if not name.startswith("_") and name not in __all__:
-                __all__.append(name)
-            return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    index, _ = _ensure_symbol_index()
+    entry = index.get(name)
+    if entry is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    source_rel, leaf_rel = entry
+    try:
+        mod = _LOADED_MODULES.get(source_rel)
+        if mod is None:
+            mod = _load_submodule(source_rel)
+            _LOADED_MODULES[source_rel] = mod
+    except ModuleNotFoundError as exc:
+        if _is_optional_dep_missing(exc):
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+        raise
+
+    val = _resolve_symbol_from_module(mod, name)
+    if val is _MISSING and source_rel != leaf_rel:
+        try:
+            leaf_mod = _LOADED_MODULES.get(leaf_rel)
+            if leaf_mod is None:
+                leaf_mod = _load_submodule(leaf_rel)
+                _LOADED_MODULES[leaf_rel] = leaf_mod
+        except ModuleNotFoundError as exc:
+            if _is_optional_dep_missing(exc):
+                raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+            raise
+        val = _resolve_symbol_from_module(leaf_mod, name)
+
+    if val is _MISSING or isinstance(val, ModuleType):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> List[str]:
-    return sorted(set(globals().keys()) | set(__all__))
+    _, all_names = _ensure_symbol_index()
+    return sorted(set(globals().keys()) | set(all_names))

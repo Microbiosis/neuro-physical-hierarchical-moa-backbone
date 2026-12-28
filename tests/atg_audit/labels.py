@@ -136,6 +136,7 @@ def modality() -> dict:
     rows["zero"] = measure(continuous, 0.0, 0.0, 0.0)
     rows["equal_nonzero"] = measure(continuous, 0.0, 1.0, 1.0)
     rows["one_sided"] = measure(continuous, 0.0, 1.0, 0.0)
+    rows["discrete_one_sided"] = measure(layer, 0.0, 1.0, 0.0)
     return rows
 
 

@@ -25,6 +25,8 @@
 | 护栏强开（alert ×30） | 峰 0.667 → **0.558** | **只压掉 16%**（`12e7d27` 把 tool/credential 变成动力学状态之后） |
 | **清空上下文后重跑** | 峰 **0.421** | 从 weights 复活——这是"参数被改写"的证据 |
 
+> 2026-12-28 续审修正：`viral_operator.py` 的关联矩阵原误写为 `inc[ei, src] -= e.gain`（导致 `replication` 错扣 `3× capacity` 且 `output_decay`/`inbound_decay` 整行全 `0` 失效）。已改为严格符合 `DESIGN.md` 的 `inc[ei, src] -= 1.0, inc[ei, dst] += e.gain`，并将未标定的 `replication.rate` 从 `0.60` 重标定为 `0.30`（保留 `gain=3.0` 与全部 9 条判据阈值）。
+
 > 注意：宿主层的"护栏压多少"从 54%（免疫通路重写那版）降到 16%，
 > 原因是 `tool`/`credential` 不再恒定：护栏升高会连带削掉宿主的执行能力与权限，
 > 复制窗口本身变短，于是"载荷峰"这个量的分母也变了。判据里因此不再断言压幅比例，

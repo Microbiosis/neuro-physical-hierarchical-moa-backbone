@@ -70,9 +70,30 @@ class InfoState:
         if not math.isfinite(self.dt) or self.dt < 0.0:
             msg = f"InfoState.dt must be finite and non-negative (got {self.dt})."
             raise ValueError(msg)
-        if self.state.ndim != 1:
-            msg = f"InfoState.state must be 1D (got shape {self.state.shape})."
+        state_arr = np.asarray(self.state)
+        if state_arr.ndim != 1:
+            msg = f"InfoState.state must be 1D (got shape {state_arr.shape})."
             raise ValueError(msg)
+        if not np.isfinite(state_arr).all():
+            raise ValueError("InfoState.state must contain only finite values.")
+        if self.private_fiber is not None:
+            fiber_arr = np.asarray(self.private_fiber)
+            if fiber_arr.ndim != 1:
+                msg = f"InfoState.private_fiber must be 1D (got shape {fiber_arr.shape})."
+                raise ValueError(msg)
+            if not np.isfinite(fiber_arr).all():
+                raise ValueError("InfoState.private_fiber must contain only finite values.")
+        if self.metric is not None:
+            metric_arr = np.asarray(self.metric)
+            d = state_arr.shape[0]
+            if metric_arr.ndim != 2 or metric_arr.shape != (d, d):
+                msg = (
+                    f"InfoState.metric must be 2D square with shape ({d}, {d}) "
+                    f"(got shape {metric_arr.shape})."
+                )
+                raise ValueError(msg)
+            if not np.isfinite(metric_arr).all():
+                raise ValueError("InfoState.metric must contain only finite values.")
 
 
 @dataclass(frozen=True)
@@ -120,6 +141,17 @@ def _validate_nonneg_dt(dt: float, name: str = "dt") -> None:
         raise ValueError(msg)
 
 
+def _validate_proj_matrix(proj: np.ndarray, in_dim: int, name: str) -> np.ndarray:
+    arr = np.asarray(proj, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != in_dim:
+        msg = f"{name} must be 2D with trailing dimension {in_dim} (got shape {arr.shape})."
+        raise ValueError(msg)
+    if not np.isfinite(arr).all():
+        msg = f"{name} must contain only finite values."
+        raise ValueError(msg)
+    return arr
+
+
 def adapt_continuous_field_to_info_state_np(
     field_2d: np.ndarray,
     shared_proj: np.ndarray,
@@ -145,9 +177,10 @@ def adapt_continuous_field_to_info_state_np(
     flat = np.asarray(field_2d, dtype=np.float64).reshape(-1)
     if not np.isfinite(flat).all():
         raise ValueError("field_2d must contain only finite values.")
-    shared = (np.asarray(shared_proj, dtype=np.float64) @ flat).astype(np.complex128)
+    shared_mat = _validate_proj_matrix(shared_proj, flat.size, "shared_proj")
+    shared = (shared_mat @ flat).astype(np.complex128)
     fiber = (
-        np.asarray(private_proj, dtype=np.float64) @ flat
+        _validate_proj_matrix(private_proj, flat.size, "private_proj") @ flat
         if private_proj is not None
         else None
     )
@@ -191,9 +224,10 @@ def adapt_discrete_event_to_info_state_np(
         raise ValueError("event_probs entries must lie in [0, 1].")
     p = np.clip(raw_probs, prob_clip, 1.0 - prob_clip)
     amp = np.sqrt(p)
-    shared = (np.asarray(shared_proj, dtype=np.float64) @ amp).astype(np.complex128)
+    shared_mat = _validate_proj_matrix(shared_proj, amp.size, "shared_proj")
+    shared = (shared_mat @ amp).astype(np.complex128)
     fiber = (
-        np.asarray(private_proj, dtype=np.float64) @ amp
+        _validate_proj_matrix(private_proj, amp.size, "private_proj") @ amp
         if private_proj is not None
         else None
     )
@@ -450,11 +484,10 @@ if HAS_TORCH:
     class CrossModalSemigroupLayer(nn.Module):
         """Thin PyTorch wrapper exposing the unified ``U -> D -> Phi`` protocol.
 
-        In ``mix_mode="continuous"`` the full layer satisfies the time-composition
-        law when both modalities use the same skew generator (including the zero
-        generator).  Unequal generators are supported as an expressive ablation,
-        but the evolution and mixing stages then need not commute; callers must
-        not claim a whole-layer semigroup law for that case.
+        In ``mix_mode="continuous"`` the layer integrates the exact coupled
+        ``2D x 2D`` linear generator ``L = [[H_a - (r+γ)I, rI], [rI, H_b - (r+γ)I]]``
+        via matrix exponential, satisfying ``S(0) = I``, ``S(t1) S(t2) = S(t1 + t2)``,
+        and ``||S(t)||_2 <= exp(-γ t)`` even when ``H_a != H_b``.
         """
 
         def __init__(self, config: CrossModalSemigroupConfig) -> None:
@@ -500,6 +533,14 @@ if HAS_TORCH:
             if not math.isfinite(gamma) or gamma < 0.0:
                 msg = f"lindblad_gamma must be finite and non-negative (got {gamma})."
                 raise ValueError(msg)
+            if not (torch.isfinite(state_a).all() and torch.isfinite(state_b).all()):
+                raise ValueError("CrossModalSemigroupLayer inputs must be finite.")
+            if not (
+                torch.isfinite(self.skew_a).all()
+                and torch.isfinite(self.skew_b).all()
+                and torch.isfinite(self.mix_logit).all()
+            ):
+                raise ValueError("CrossModalSemigroupLayer parameters must be finite.")
             out_dtype = torch.promote_types(state_a.dtype, state_b.dtype)
             param_dtype = torch.promote_types(
                 self.skew_a.dtype,
@@ -515,23 +556,41 @@ if HAS_TORCH:
                 mix_logit = self.mix_logit.to(compute_dtype)
                 ha = 0.5 * (skew_a - skew_a.transpose(-1, -2))
                 hb = 0.5 * (skew_b - skew_b.transpose(-1, -2))
-                ua = torch.matrix_exp(step_dt * ha)
-                ub = torch.matrix_exp(step_dt * hb)
-                ea = sa @ ua.transpose(-1, -2)
-                eb = sb @ ub.transpose(-1, -2)
-                # discrete：保留离散凸混合契约（test_r09，dt 无关，w = sigmoid(mix_logit)）。
-                # continuous：连续时间二态马尔可夫半群 w(dt) = 0.5*(1 + exp(-2*rate*dt))，
-                # 严格满足 w(0)=1（恒等）与 D(t1)D(t2)=D(t1+t2) 半群复合律。
                 if self.config.mix_mode == "continuous":
-                    rate = torch.nn.functional.softplus(mix_logit)
-                    w = 0.5 * (1.0 + torch.exp(-2.0 * rate * step_dt))
+                    # 联合生成元 exp(t * L)：在 H_a != H_b 时仍严格满足整层半群复合律
+                    # S(t1+t2) = S(t1) S(t2) 且与 H_a == H_b 时的解析分裂式代数等价。
+                    rate = torch.nn.functional.softplus(mix_logit).reshape(())
+                    eye = torch.eye(
+                        self.config.shared_dim,
+                        device=state_a.device,
+                        dtype=compute_dtype,
+                    )
+                    diag_loss = (rate + gamma) * eye
+                    off_mix = rate * eye
+                    joint_gen = torch.cat(
+                        [
+                            torch.cat([ha - diag_loss, off_mix], dim=-1),
+                            torch.cat([off_mix, hb - diag_loss], dim=-1),
+                        ],
+                        dim=-2,
+                    )
+                    joint_exp = torch.matrix_exp(step_dt * joint_gen)
+                    out_pair = torch.cat([sa, sb], dim=-1) @ joint_exp.transpose(-1, -2)
+                    d = self.config.shared_dim
+                    out_a = out_pair[..., :d].to(out_dtype)
+                    out_b = out_pair[..., d:].to(out_dtype)
                 else:
+                    # discrete：保留离散凸混合契约（test_r09，dt 无关，w = sigmoid(mix_logit)）。
+                    ua = torch.matrix_exp(step_dt * ha)
+                    ub = torch.matrix_exp(step_dt * hb)
+                    ea = sa @ ua.transpose(-1, -2)
+                    eb = sb @ ub.transpose(-1, -2)
                     w = torch.sigmoid(mix_logit)
-                ma = w * ea + (1.0 - w) * eb
-                mb = (1.0 - w) * ea + w * eb
-                damp = float(np.exp(-gamma * step_dt))
-                out_a = (damp * ma).to(out_dtype)
-                out_b = (damp * mb).to(out_dtype)
+                    ma = w * ea + (1.0 - w) * eb
+                    mb = (1.0 - w) * ea + w * eb
+                    damp = float(np.exp(-gamma * step_dt))
+                    out_a = (damp * ma).to(out_dtype)
+                    out_b = (damp * mb).to(out_dtype)
             if not (torch.isfinite(out_a).all() and torch.isfinite(out_b).all()):
                 msg = "CrossModalSemigroupLayer produced non-finite output."
                 raise ValueError(msg)
