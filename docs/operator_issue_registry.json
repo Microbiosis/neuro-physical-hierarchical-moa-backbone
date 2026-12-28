@@ -918,9 +918,11 @@
       "batch": "B6",
       "priority": "P2",
       "disposition": "contract_decision",
-      "verification_status": "pending",
+      "verification_status": "verified_existing",
       "finding": "记忆槽可以逐值保留原始样本 / 将 5 条样本写入 8 个槽位，再加载记忆。可逐值还原全部 5 条样本，最大差为 0。",
-      "source": "睡眠 / 1248 / 1267–1282"
+      "source": "睡眠 / 1248 / 1267–1282",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "现有记忆槽保留样本回归通过"
     },
     {
       "id": "075",
@@ -929,9 +931,11 @@
       "batch": "B6",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "标签错误时已写入的记忆没有回滚 / 传入越界标签，调用报错后计数已为 5。修正标签并重试同一批输入，计数增至 10。",
-      "source": "睡眠 / 1563–1576"
+      "source": "睡眠 / 1563–1576",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "076",
@@ -940,9 +944,11 @@
       "batch": "B6",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "单个标签被自动分配给整批样本 / 给 5 条样本只传 1 个标签，结果与显式重复该标签相同，快权重与正确标签对照相差 0.07919。",
-      "source": "睡眠 / 1572–1579"
+      "source": "睡眠 / 1572–1579",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "077",
@@ -951,9 +957,11 @@
       "batch": "B6",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "空批次使全部快权重失效 / 传入空批次，调用没有报错。更新后 24 个快权重元素全部变为非有限值。",
-      "source": "睡眠 / 1576–1587"
+      "source": "睡眠 / 1576–1587",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "078",
@@ -962,9 +970,11 @@
       "batch": "B6",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "空记忆仍产生训练信号 / 记忆为空时，训练收到 4 行全零数据，损失为 1.05064，生成器梯度峰值约为 0.14279。",
-      "source": "睡眠 / 1327–1329 / 1716–1721"
+      "source": "睡眠 / 1327–1329 / 1716–1721",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "079",
@@ -973,9 +983,11 @@
       "batch": "B6",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "零步且关闭回放仍会增加轮次 / 设为 0 步并禁止回放，轮次依然加 1。下一轮又从锚点总权重为 0 的旧生成器抽样。",
-      "source": "睡眠 / 1676、1817"
+      "source": "睡眠 / 1676、1817",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "080",
@@ -984,9 +996,11 @@
       "batch": "B6",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "按权重抽样时，低权重类别出现次数偏少 / 按 9 比 1 每轮取 2 条，共 4,000 轮。两类每轮期望为 1.8 和 0.2 条，实测为 1.89675 和 0.10325 条。",
-      "source": "睡眠 / 1217–1225"
+      "source": "睡眠 / 1217–1225",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "081",
@@ -995,9 +1009,11 @@
       "batch": "B6",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "混合批量设为 1 时实际取出 2 条 / 请求 1 条样本，两路分别贡献 1 条，合并后实际批量为 2。",
-      "source": "睡眠 / 1701–1703"
+      "source": "睡眠 / 1701–1703",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "082",
@@ -1006,9 +1022,11 @@
       "batch": "B6",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "没有锚点时，拟合仍尝试读取首项 / 把锚点数设为 0 后拟合，访问第一个锚点时报索引越界。设为 2 时可完成。",
-      "source": "睡眠 / 1159–1164"
+      "source": "睡眠 / 1159–1164",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "083",
@@ -1017,9 +1035,11 @@
       "batch": "B6",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "能量没有变化，报告却显示降低了 100% / 处理前后能量均为 0，返回的能量降低比例却是 1，即 100%。",
-      "source": "睡眠 / 1821–1823"
+      "source": "睡眠 / 1821–1823",
+      "regression_test": "tests/test_b6_sleep_regressions.py",
+      "verification_note": "B6 回归与睡眠算子验收通过"
     },
     {
       "id": "084",

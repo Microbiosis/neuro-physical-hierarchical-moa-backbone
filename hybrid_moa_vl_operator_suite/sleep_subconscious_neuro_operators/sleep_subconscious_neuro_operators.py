@@ -1085,6 +1085,8 @@ if HAS_TORCH:
             n_anchors: int = 24,
         ):
             super().__init__()
+            if n_anchors <= 0:
+                raise ValueError(f"n_anchors must be positive, got {n_anchors}")
             self.d_in = d_in
             self.d_latent = d_latent
             self.n_anchors = n_anchors
@@ -1213,19 +1215,7 @@ if HAS_TORCH:
                 return self.decode(z)
             probs = self.anchor_mass[active_idx]
             probs = probs / probs.sum().clamp_min(1e-8)
-            n_act = active_idx.numel()
-            if n >= n_act:
-                # Stratified allocation guarantees every active anchor is represented each step
-                expected = probs * float(n)
-                base_cnt = torch.floor(expected).long()
-                rem = int(n - int(base_cnt.sum().item()))
-                idx_parts = [active_idx.repeat_interleave(base_cnt)]
-                if rem > 0:
-                    extra = active_idx[torch.multinomial(probs, num_samples=rem, replacement=True)]
-                    idx_parts.append(extra)
-                idx = torch.cat(idx_parts, dim=0)
-            else:
-                idx = active_idx[torch.multinomial(probs, num_samples=n, replacement=True)]
+            idx = active_idx[torch.multinomial(probs, num_samples=n, replacement=True)]
             mu = self.anchor_mu[idx]
             std = torch.sqrt(self.anchor_var[idx])
             z = mu + std * torch.randn_like(std)
@@ -1561,6 +1551,26 @@ if HAS_TORCH:
             eta = self.config.eta_wake_fast if eta_fast is None else eta_fast
             lam = self.config.lambda_oja if lambda_oja is None else lambda_oja
             x_2d = x.reshape(-1, self.d_in)
+            if x_2d.size(0) == 0:
+                raise ValueError("wake_step requires a non-empty batch.")
+            if self.task_mode == "classification":
+                t_1d = target.reshape(-1).long()
+                if t_1d.numel() != x_2d.size(0):
+                    raise ValueError(
+                        f"classification target must contain one label per sample, got "
+                        f"{t_1d.numel()} labels for {x_2d.size(0)} samples"
+                    )
+                if bool((t_1d < 0).any()) or bool((t_1d >= self.d_out).any()):
+                    raise ValueError(
+                        f"classification labels must be in [0, {self.d_out}), got "
+                        f"range [{int(t_1d.min())}, {int(t_1d.max())}]"
+                    )
+            else:
+                t_2d = target.reshape(-1, self.d_out).to(dtype=x_2d.dtype)
+                if t_2d.size(0) != x_2d.size(0):
+                    raise ValueError(
+                        f"regression target must contain {self.d_out} values per sample"
+                    )
             if observe_ca3:
                 self.ca3.observe_wake_batch(x_2d)
 
@@ -1674,6 +1684,7 @@ if HAS_TORCH:
             pressure_before = float(self.sleep_pressure.item())
             g_sleep = self.vlpo_sleep_gate()
             has_old = (self.sleep_cycles > 0) and enable_old_dream_replay
+            has_swr = enable_swr_replay and bool((self.ca3.counts > 0).any())
 
             # Snapshot frozen pre-sleep Neocortex & Dream Generator teachers
             old_neo_enc = copy.deepcopy(self.neo_enc).eval()
@@ -1693,18 +1704,23 @@ if HAS_TORCH:
             )
             opt_dream = torch.optim.Adam(self.dream_gen.parameters(), lr=lr_d)
 
+            if batch_size <= 0:
+                raise ValueError(f"batch_size must be positive, got {batch_size}")
             old_weight = float(self.sleep_cycles) / float(self.sleep_cycles + 1) if has_old else 0.0
             new_weight = 1.0 - old_weight
             # Keep low-variance batch sizes for BOTH streams even at 20+ sequential tasks,
             # and enforce exact CLS (old_weight : new_weight) balance via importance weighting.
-            if enable_swr_replay and has_old:
+            if batch_size == 1:
+                n_new = 1 if has_swr else 0
+                n_old = 1 - n_new
+            elif has_swr and has_old:
                 min_new = min(max(16, batch_size // 4), max(1, batch_size - 1))
                 n_new = max(min_new, int(round(batch_size * new_weight)))
                 n_old = max(1, batch_size - n_new)
             elif has_old:
                 n_old = batch_size
                 n_new = 0
-            elif enable_swr_replay:
+            elif has_swr:
                 n_new = batch_size
                 n_old = 0
             else:
@@ -1713,10 +1729,10 @@ if HAS_TORCH:
             distill_temp = max(0.1, float(cfg.replay_distill_temp))
             last_neo_loss = 0.0
             last_rem_orth = 0.0
-            if enable_swr_replay or has_old:
+            if has_swr or has_old:
                 for _ in range(n_nrem_steps):
                     xs_parts, tgt_parts = [], []
-                    if enable_swr_replay and n_new > 0:
+                    if has_swr and n_new > 0:
                         with torch.no_grad():
                             x_swr = self.ca3.sample_swr_bursts(n_new, noise_scale=cfg.swr_noise_scale)
                             y_swr_raw = old_neo_head(old_neo_enc(x_swr)) + self.forward_hippocampus(x_swr)
@@ -1749,7 +1765,7 @@ if HAS_TORCH:
                     else:
                         per_sample = (y_pred - t_batch).pow(2).mean(dim=-1)
 
-                    if enable_swr_replay and has_old:
+                    if has_swr and has_old:
                         # Exact CLS importance weighting with floor so new tasks still consolidate crisply at T=20+
                         w_old = min(0.88, old_weight)
                         w_new = 1.0 - w_old
@@ -1758,7 +1774,7 @@ if HAS_TORCH:
                         loss_neo = per_sample.mean()
 
                     rem_pen = 0.0
-                    if enable_rem_orth and cfg.beta_rem_orth > 0.0 and enable_swr_replay and has_old:
+                    if enable_rem_orth and cfg.beta_rem_orth > 0.0 and has_swr and has_old:
                         h_new_n = F.normalize(h_all[:n_new], dim=-1)
                         h_old_n = F.normalize(h_all[n_new:], dim=-1)
                         orth_loss = (h_new_n @ h_old_n.T).pow(2).mean()
@@ -1772,7 +1788,7 @@ if HAS_TORCH:
 
                     # 2. Neocortical Dream Generator Consolidation (Generative Replay)
                     opt_dream.zero_grad()
-                    if enable_swr_replay and has_old:
+                    if has_swr and has_old:
                         l_d_new, _ = self.dream_gen.vae_loss(x_batch[:n_new], beta_kl=cfg.beta_dream_kl)
                         l_d_old, _ = self.dream_gen.vae_loss(x_batch[n_new:], beta_kl=cfg.beta_dream_kl)
                         loss_dream = w_new * l_d_new + w_old * l_d_old
@@ -1785,7 +1801,7 @@ if HAS_TORCH:
                 with torch.no_grad():
                     z_pool = []
                     n_pool = max(512, 32 * self.dream_gen.n_anchors)
-                    if enable_swr_replay:
+                    if has_swr:
                         n_s = max(64, int(round(n_pool * new_weight)))
                         mu_s, _ = self.dream_gen.encode(
                             self.ca3.sample_swr_bursts(n_s, noise_scale=0.6)
@@ -1814,13 +1830,22 @@ if HAS_TORCH:
             if do_reset_ca3:
                 self.ca3.reset()
 
-            self.sleep_cycles += 1
+            did_work = (
+                (n_nrem_steps > 0 and (has_swr or has_old))
+                or enable_shy_downscaling
+                or do_reset_ca3
+            )
+            if did_work:
+                self.sleep_cycles += 1
+            energy_reduction_ratio = (
+                0.0 if pre_energy <= 0.0 else 1.0 - post_energy / pre_energy
+            )
             return {
                 "pre_shy_norm": math.sqrt(max(pre_energy, 0.0)),
                 "post_shy_norm": math.sqrt(max(post_energy, 0.0)),
                 "pre_shy_energy": pre_energy,
                 "post_shy_energy": post_energy,
-                "energy_reduction_ratio": 1.0 - post_energy / max(pre_energy, 1e-12),
+                "energy_reduction_ratio": energy_reduction_ratio,
                 "sleep_pressure_before": pressure_before,
                 "sleep_pressure_after": float(self.sleep_pressure.item()),
                 "vlpo_sleep_gate": g_sleep,
