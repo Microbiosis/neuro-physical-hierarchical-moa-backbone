@@ -84,3 +84,15 @@ Stinespring 密度诊断使用各位置平均波函数构造纯态密度矩阵�
 Stinespring 无损 dilation 的系统波函数分支与混合前分支相同，因此 Stage 4 凸组合的
 输出在数学上不随门值改变；改变 `mollifier_beta` 会改变 `gate_prob`，但分支输出保持一致。
 需要产生分支差异时应选择 Kraus、MCWF 或 Lindblad 模式。
+
+## 记忆槽与谱系初始槽位
+
+### 074　CA3 记忆槽逐值保留原始样本
+
+`HippocampalCA3Engram.observe_wake_batch()` 在槽位充足时直接把输入样本写入对应槽位均值
+`means[:n]`，不附加扰动或压缩。写入 5 条样本至 8 槽位后可逐值还原原样本（误差为 0）。
+
+### 086　谱系世界初始化至少启用 5 个活动槽位
+
+`viral_lineage.initial_world(pool_size=...)` 在 `pool_size` 小于等于 5（如 1、2、5）时
+默认播种 5 个活动槽位；`pool_size` 大于 5（如 8）时启用 `pool_size` 个槽位。

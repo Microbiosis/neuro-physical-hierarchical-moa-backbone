@@ -1,10 +1,10 @@
-==================================================================================================
+﻿==================================================================================================
 COMPREHENSIVE 5-DIMENSIONAL OPERATOR INDEPENDENCE VERIFICATION SUITE (38 FILES / 14 OPS)
 ==================================================================================================
 
 [Dimension I] 跨族导入检查及单文件或整族隔离验证
 --------------------------------------------------------------------------------------------------
-[SOURCE SHA256] ea6ecd85a85898c0962593e8ed10a4bee85f7e41aca7ddeda28753fe4e031c9b
+[SOURCE SHA256] 0e5ccc3bc13df24fde7b8e11958c9fe0038a3889cb6ceef2dee554eb61838b1b
 [ISOLATED PASS] moa_operators/moa_operators.py | standalone-import+self-test
 [ISOLATED PASS] moa_triton_kernels/moa_triton_kernels.py | standalone-import+self-test
 [ISOLATED PASS] vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py | standalone-import+self-test

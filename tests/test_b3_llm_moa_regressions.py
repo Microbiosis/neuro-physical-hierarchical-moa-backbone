@@ -83,6 +83,21 @@ def test_issue_030_right_padding_does_not_change_other_rows() -> None:
     assert torch.equal(generated[0], solo[0])
     assert torch.equal(generated[1], solo[1])
 
+    # Internal mask gaps combined with adding a right-padded row stay identical.
+    ids_gap = torch.tensor([[1, 0, 3, 4], [5, 6, 0, 8]])
+    mask_gap = torch.tensor([[True, False, True, True], [True, True, False, True]])
+    gen_base = model.generate(ids_gap, max_new_tokens=3, greedy=True, attention_mask=mask_gap)[:, -3:]
+    ids_pad = torch.tensor([[1, 0, 3, 4, 0], [5, 6, 0, 8, 0], [9, 10, 0, 0, 0]])
+    mask_pad = torch.tensor(
+        [
+            [True, False, True, True, False],
+            [True, True, False, True, False],
+            [True, True, False, False, False],
+        ]
+    )
+    gen_pad = model.generate(ids_pad, max_new_tokens=3, greedy=True, attention_mask=mask_pad)[:2, -3:]
+    assert torch.equal(gen_base, gen_pad)
+
 
 def test_issue_028_float_mask_with_half_model_is_supported() -> None:
     model = llm.LLMHierarchyOperator(_llm_config()).to(dtype=torch.float16).eval()

@@ -114,10 +114,10 @@ def main() -> int:
             out = op(st, drive, load)
             st = out.state
         assert torch.isfinite(out.joint_torque).all()
-        mag = float(out.joint_torque.abs().max())
+        mag = float(out.joint_torque.detach().abs().max())
         assert mag > 0, "力矩恒为 0"
         assert torch.all(st.angle != 0), "关节角仍为 0"
-        return f"|torque|max={mag:.4f}, angle={float(st.angle[0, 0]):.4f} rad"
+        return f"|torque|max={mag:.4f}, angle={float(st.angle[0, 0].detach()):.4f} rad"
 
     results.append(check("4. 力学输出随驱动变化", t4))
 
@@ -133,7 +133,7 @@ def main() -> int:
                   "angle", "velocity", "plasticity")
         bad = [f for f in fields if not torch.isfinite(getattr(st, f)).all()]
         assert not bad, f"非有限值字段: {bad}"
-        return f"200 步全部有限；voltage∈[{float(st.voltage.min()):.3f},{float(st.voltage.max()):.3f}]"
+        return f"200 步全部有限；voltage∈[{float(st.voltage.detach().min()):.3f},{float(st.voltage.detach().max()):.3f}]"
 
     results.append(check("5. 长期有界", t5))
 
@@ -169,9 +169,9 @@ def main() -> int:
             st = out.state
         lp = out.log_probability.sum()
         assert lp.requires_grad, "log_probability 不在计算图中"
-        assert float(lp) != 0.0, "传了采样但 log_probability 仍为 0"
+        assert float(lp.detach()) != 0.0, "传了采样但 log_probability 仍为 0"
         lp.backward()
-        return f"logp={float(lp):.3f}，对 bias_logits 梯度={float(dict(op.named_parameters())['bias_logits'].grad.abs().max()):.2e}"
+        return f"logp={float(lp.detach()):.3f}，对 bias_logits 梯度={float(dict(op.named_parameters())['bias_logits'].grad.abs().max()):.2e}"
 
     results.append(check("7. 采样路径得分项", t7))
 

@@ -698,11 +698,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "verified_existing",
+      "verification_status": "fixed",
       "finding": "通道数从 255 增至 256 后半精度损失失效 / 保持通道内容相同，半精度下 255 通道的损失为 0.02248，256 通道变为 NaN。改用单精度后，256 通道的损失为 0.0225。",
       "source": "波粒 / 481–496",
       "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
-      "verification_note": "现有实现回归通过"
+      "verification_note": "复核发现原测试仅用 randn 且只查 isfinite，未检出 count.square()=65536 溢出 FP16 上限 65504；已在累加、归一化与除法前将 float16/bfloat16 升至 float32，255/256 相同通道数值与梯度回归通过"
     },
     {
       "id": "055",
@@ -1482,7 +1482,7 @@
       "finding": "两份现有归档都无法通过隔离方式校验 / 12 月 20 日和 21 日的归档文件均存在。两条检查路径分别以 2 和 1 退出，均指出自旋模块隔离方式与分组不符。现有证据不能把失败归因于日期。",
       "source": "审查入口 16–23 / 归档 16",
       "regression_test": "tests/test_b9_acceptance_regressions.py",
-      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 ea6ecd85a85898c0962593e8ed10a4bee85f7e41aca7ddeda28753fe4e031c9b，文件 SHA256 e9eeea3f5bf6893f4e59854480c144c2ba25701fa002ba5ad3848841172053bd）；B9 回归、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、check_operator_coverage --full-spin（0 反例）与 Lean verify_operator_goals --archive（95 条定理 + 6 组实测断言）均通过"
+      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 0e5ccc3bc13df24fde7b8e11958c9fe0038a3889cb6ceef2dee554eb61838b1b，文件 SHA256 dab05b2472484038422345565f2821e2e3b6a18012f092f6cf38a29384f37981）；B9 回归、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、check_operator_coverage --archive（0 反例）与 Lean verify_operator_goals --archive（通过）均通过"
     },
     {
       "id": "115",

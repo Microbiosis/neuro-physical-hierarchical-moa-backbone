@@ -30,22 +30,35 @@ from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators import (  # noqa: E
 )
 
 
-def test_issue_054_half_precision_256_channel_loss_is_finite() -> None:
-    psi = torch.randn(1, 4, 256, 2, dtype=torch.float16)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("channels", [255, 256])
+def test_issue_054_half_precision_256_channel_loss_is_finite(dtype, channels: int) -> None:
+    torch.manual_seed(0)
+    base = torch.randn(1, 4, 1, 2, dtype=torch.float32)
+    ref_x = base.expand(1, 4, channels, 2).contiguous()
+    ref_loss, ref_metrics = wpdu.wave_particle_duality_loss(ref_x, complex_format="real_imag")
+
+    psi = ref_x.to(dtype).detach().requires_grad_(True)
     loss, metrics = wpdu.wave_particle_duality_loss(psi, complex_format="real_imag")
 
     assert torch.isfinite(loss)
     assert all(torch.isfinite(value) for value in metrics.values())
+    atol = 1e-3 if dtype == torch.float16 else 1e-2
+    torch.testing.assert_close(loss.float(), ref_loss, rtol=0.0, atol=atol)
+    torch.testing.assert_close(metrics["V2_plus_D2"].float(), ref_metrics["V2_plus_D2"], rtol=0.0, atol=atol)
+    loss.backward()
+    assert psi.grad is not None and torch.isfinite(psi.grad).all()
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("complex_format", ["complex", "real_imag"])
-def test_issue_055_zero_wave_backward_is_finite(dtype, complex_format: str) -> None:
+def test_issue_055_zero_wave_backward_is_finite(device: str, dtype, complex_format: str) -> None:
     if complex_format == "complex":
         complex_dtype = torch.complex64 if dtype == torch.float32 else torch.complex128
-        psi = torch.zeros(1, 4, 8, dtype=complex_dtype, requires_grad=True)
+        psi = torch.zeros(1, 4, 8, dtype=complex_dtype, device=device, requires_grad=True)
     else:
-        psi = torch.zeros(1, 4, 8, 2, dtype=dtype, requires_grad=True)
+        psi = torch.zeros(1, 4, 8, 2, dtype=dtype, device=device, requires_grad=True)
 
     loss, _ = wpdu.wave_particle_duality_loss(psi, complex_format=complex_format)
     loss.backward()

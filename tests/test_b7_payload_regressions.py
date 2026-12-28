@@ -37,8 +37,8 @@ def test_issue_085_bool_false_and_int_zero_are_equivalent() -> None:
 
 
 def test_issue_086_seed_slot_count_behavior_is_preserved() -> None:
-    assert int(lineage.initial_world(pool_size=1)["pool"].alive.sum()) == 5
-    assert int(lineage.initial_world(pool_size=8)["pool"].alive.sum()) == 8
+    for pool_size, expected in ((1, 5), (2, 5), (5, 5), (8, 8)):
+        assert int(lineage.initial_world(pool_size=pool_size)["pool"].alive.sum()) == expected
 
 
 def test_issue_087_lineage_cycle_is_detected() -> None:

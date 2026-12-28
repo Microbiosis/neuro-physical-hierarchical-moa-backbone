@@ -473,6 +473,10 @@ def wave_particle_duality_loss(
     """
     _require_torch("wave_particle_duality_loss")
     re, im = split_wave(psi, complex_format)
+    if re.dtype in (torch.float16, torch.bfloat16):
+        # 半精度下 256 通道的 count²=65536 会溢出 FP16 上限 65504，统一升至 FP32 累加。
+        re = re.float()
+        im = im.float()
     _, n_sites, _ = re.shape
     if not n_sites or not re.shape[-1]:
         raise ValueError("互补损失需要非空的位置维和通道维。")
