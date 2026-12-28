@@ -2031,13 +2031,18 @@ if HAS_TORCH:
             max_cache_len = None if kv_cache is None else kv_cache.get("max_cache_len")
             if kv_cache is not None and kv_cache.get("k") is not None:
                 offset = int(kv_cache.get("offset", kv_cache["k"].shape[2]))
+                L_total = offset + L
+                if max_cache_len is not None and L_total > int(max_cache_len):
+                    raise ValueError(
+                        f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"
+                    )
                 k = torch.cat([kv_cache["k"], k_new], dim=2)
                 v = torch.cat([kv_cache["v"], v_new], dim=2)
             else:
                 offset = 0
                 k, v = k_new, v_new
+                L_total = L
 
-            L_total = k.shape[2]
             if max_cache_len is not None and L_total > int(max_cache_len):
                 raise ValueError(
                     f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"

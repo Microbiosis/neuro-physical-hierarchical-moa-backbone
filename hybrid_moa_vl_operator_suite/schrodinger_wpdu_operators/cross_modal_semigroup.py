@@ -448,7 +448,14 @@ def cross_modal_align_loss_np(
 if HAS_TORCH:
 
     class CrossModalSemigroupLayer(nn.Module):
-        """Thin PyTorch wrapper exposing the unified ``U -> D -> Phi`` protocol."""
+        """Thin PyTorch wrapper exposing the unified ``U -> D -> Phi`` protocol.
+
+        In ``mix_mode="continuous"`` the full layer satisfies the time-composition
+        law when both modalities use the same skew generator (including the zero
+        generator).  Unequal generators are supported as an expressive ablation,
+        but the evolution and mixing stages then need not commute; callers must
+        not claim a whole-layer semigroup law for that case.
+        """
 
         def __init__(self, config: CrossModalSemigroupConfig) -> None:
             """Initialize trainable parameters for a single unified step."""

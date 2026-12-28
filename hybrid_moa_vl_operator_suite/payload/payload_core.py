@@ -39,7 +39,7 @@ def shannon(weights):
     if total <= 0:
         return 0.0
     weights = weights / total
-    return float(-(weights * np.log(weights + 1e-12)).sum())
+    return max(0.0, float(-(weights * np.log(weights + 1e-12)).sum()))
 
 
 # ---------------------------------------------------------------- 图
@@ -88,10 +88,12 @@ def random_graph(hosts, mean_degree=4, seed=0):
     edges = max(hosts, hosts * mean_degree // 2)
     max_edges = hosts * (hosts - 1) // 2
     edges = min(edges, max_edges)
-    while adjacency.sum() // 2 < edges:
+    edge_count = 0
+    while edge_count < edges:
         i, j = rng.integers(0, hosts, 2)
-        if i != j:
+        if i != j and adjacency[i, j] == 0.0:
             adjacency[i, j] = adjacency[j, i] = 1.0
+            edge_count += 1
     return _ensure_connected(adjacency, rng)
 
 
@@ -108,6 +110,8 @@ def smallworld(hosts, mean_degree=4, rewire=0.25, seed=0):
 def scalefree(hosts, m=2, seed=0):
     rng = np.random.default_rng(seed)
     adjacency = np.zeros((hosts, hosts))
+    if hosts == 1:
+        return adjacency
     adjacency[0, 1] = adjacency[1, 0] = 1.0
     for node in range(2, hosts):
         degree = adjacency[:node].sum(axis=1)
@@ -127,7 +131,8 @@ def community(hosts, intra=0.35, bridges=2, seed=0):
                 if i != j and rng.random() < intra:
                     adjacency[i, j] = 1.0
     for b in range(bridges):
-        adjacency[b, half + b] = adjacency[half + b, b] = 1.0
+        if b < half and half + b < hosts:
+            adjacency[b, half + b] = adjacency[half + b, b] = 1.0
     return adjacency
 
 
@@ -169,6 +174,10 @@ def bisect(outbreaks, low, high, target, rounds=9):
         raise ValueError(f"bisect target must lie in [0, 1], got {target}")
     if int(rounds) < 1:
         raise ValueError(f"bisect rounds must be >= 1, got {rounds}")
+    if outbreaks(low) >= target:
+        return float(low)
+    if outbreaks(high) < target:
+        raise ValueError("No solution exists in the supplied bracket for the target.")
     for _ in range(int(rounds)):
         middle = 0.5 * (low + high)
         if outbreaks(middle) >= target:

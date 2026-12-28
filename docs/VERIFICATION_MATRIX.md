@@ -1,7 +1,6 @@
 # 验证矩阵（2026-12-09 升级闭环版）
 
-本仓库 **52 个算子/内核模块**（外加 1 个五维审计脚本、27 个 `__init__.py` 与 1 个 `__main__.py`，分布于 26 个子包，合计 81 个 `.py`，**71,588 行**，
-本次启用 PyTorch 时导出 **531 个符号**）。22 个模块按单文件导入，`spin_chirality/` 的 15 个模块、`payload/` 的 9 个模块和 `schrodinger_wpdu_operators/` 的 6 个模块按族导入。屏蔽 PyTorch、Triton 和 SciPy 时，52 个实现模块也可在包内导入。[算子问题清单](OPERATOR_ISSUES.md)列出了历史实测与 Lean 规格的对应关系；2026-12-21 已完成 R01–R13 全部处置（R01–R10 修复、R11 明确诊断门边界、R12 清单与归档同步、R13 注释与边界声明；未伪造实验数据）。
+本仓库当前 **38 个算子/内核模块**。隔离审计按 38 个实现路径核对：`payload/` 9 件与 `schrodinger_wpdu_operators/` 6 件按族导入，其余 23 个路径按单文件导入；`spin_chirality/operator.py` 的测试与格点模块已移至 `tests/physics_checks/spin_chirality/`。[算子问题清单](OPERATOR_ISSUES.md)列出了历史实测与 Lean 规格的对应关系；2026-12-28 的 120 项存量修复与行为契约见 [OPERATOR_REMEDIATION_PLAN.md](OPERATOR_REMEDIATION_PLAN.md) 和 [OPERATOR_CONTRACTS.md](OPERATOR_CONTRACTS.md)。
 
 本表记录**各算子的自检覆盖与实测数值**，以及**哪些数字是实测、哪些是解析模型**。
 
@@ -17,7 +16,7 @@
 | **5 个升级基础设施模块**（`physical_wave` / `high_order_pde` / `adaptive_checkpointed` / `distributed_sp` / `deepspeed_plugin`） | `nn.Module` + Triton 前反向对拍 + 2-rank Gloo ZeRO-3 | 52 个 `@triton.jit` 核 100% 实装接线、原生 GPU 反向、真实 $1/N$ ZeRO-3 释放、真 `torch.distributed` | `worker_zero3_gloo.py` 2-rank `SHRINK 60→32 (53.3%)`，`REDUCE_SCATTER worst=0.000e+00`，两轮参数最大差 `1.735e-18` |
 | `local_self_modifying_operators` | 12 项 gradcheck + 五维 | 有理 Hebbian + Delta-Oja 快权重 + SRAM 单 launch（已消除线性层 4D OOM） | gradcheck 1e-10~1e-09；`\|Y_seq−Y_sram\| = 2.78e-16`；launches 1024→1（HBM 省 93.4%） |
 | `llm_hierarchy_operators` | 三引擎对拍 + Gradcheck + 训练冒烟 | LLM 六算子 × 六空间 + **零原子 FlashAttention-2 分裂反向** | 前向 ≤6.66e-16；整模型 1.22e-15；Gradcheck 参数 6.87e-09；40 步 AdamW loss 4.8293→0.0050 |
-| `spin_chirality`（15 模块族） | **P1–P45 物理自检** | Clifford / SU(2) / Larmor / Ward / 幺正 / 反常 / 1+1D 格点 / Fock / Schwinger / KS 连续极限与光子色散 / `su2_exp` 零轴光滑 / Strang 二阶分裂与时变序列 / `RealSpinChiralityOperator` 与 Procrustes 闭式反演 | 45 项全绿，最大残差 **9.58e-07**；P12 Triton 三重对齐 2.84e-14；P43–P45 残差 1.01e-07 / 1.42e-14 / 5.47e-10 |
+| `spin_chirality/operator.py` + 外部物理自检 | **P1–P45 物理自检** | Clifford / SU(2) / Larmor / Ward / 幺正 / 反常 / 1+1D 格点 / Fock / Schwinger / KS 连续极限与光子色散 / `su2_exp` 零轴光滑 / Strang 二阶分裂与时变序列 / `RealSpinChiralityOperator` 与 Procrustes 闭式反演 | 45 项全绿，最大残差 **9.58e-07**；P12 Triton 三重对齐 2.84e-14；P43–P45 残差 1.01e-07 / 1.42e-14 / 5.47e-10 |
 | `spin_chirality/lattice4d` | 3+1D 格点指标（P17） | FLSG 单瞬子 Wilson–Dirac 指标 | index = **−1.0**（反瞬子 +1） |
 | `nbsc_omega_operator` | 8 项验收 + 无 torch 隔离导入 | 脉冲 + 延迟边 + 肌骨闭环 + `HAS_TORCH` 兜底 | `test_nbsc_omega.py` **8/8 PASS**（无驱动 100 步零脉冲；300 步 1368 脉冲）；无 `torch` 独立导入 PASS |
 | `viral_*` + `payload_core` 9 件 | 34 条判据 | 载荷算子族：宿主=模型实例 / 病原=载荷（13 状态 / 23 条默认边） | 宿主 9、生态 5、谱系 6、重组 3、空间 3、通道 4、存活 4（上游 7 套判据，全部 PASS） |
@@ -31,26 +30,27 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 净室 smoke test | `python3 smoke_test.py` | **16/16 PASS**（52/52 模块独立 import，531 exports，含全部 12 个第一性原理块与 5 个基础设施 `nn.Module`） |
-| 单元测试 | `python -B -m pytest -p no:cacheprovider -q tests` | **155 passed, 244 subtests passed**（收紧边界校验前全量）；新增 `test_tightened_boundary_guards` 后复跑 `test_round2_fixes.py` **23/23 passed**、`test_cross_modal_semigroup.py` **8/8 passed**、`worker_zero3_local.py` 双进程 **0** |
-| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-21.log` | 95 条定理，另检查半精度方向与相位导数、反向梯度及写回误差、门控误差、隔离归档、逐路径计划、四折分差及物理自检残差六组实测断言 |
-| 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin --archive docs/operator_independence_2026-12-21.log` | 半精度梯度、严格自检、隔离方式和子进程输出四组通过，0 反例 |
+| 净室 smoke test | `python3 smoke_test.py` | **16/16 checks passed**（2026-12-28，38 模块清单与导出自检） |
+| 单元测试 | `python -B -m pytest -p no:cacheprovider -q tests` | **355 passed, 244 subtests passed**（2026-12-28 分两次跑完：`333 passed, 208 subtests passed in 831.54s` + `test_b9_acceptance_regressions.py` & `test_operator_audit.py` `22 passed, 36 subtests passed in 13.97s`） |
+| Lean 算子目标 | `python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-28.log` | **95 条定理 + 6 组实测断言通过**（2026-12-28，45 项自检 / 298 残差） |
+| 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin --archive docs/operator_independence_2026-12-28.log` | **4 组 0 反例**（2026-12-28，含 CPU/CUDA/Triton 光学路径、45 项 / 298 残差严格自检、隔离方式与子进程结论） |
 | P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
-| 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分均通过，最大差 `8.88e-16`，多卡待测 |
-| 五维独立性审计 | `python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py` | [五维审计通过](operator_independence_2026-12-21.log)，归档 SHA256 `37fc14c7…`（源码摘要 `76c31738…`）与 52 个路径核对通过（`check_wpdu_archive.py` 拒绝 37/37 错误归档） |
-| 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，分片误差 0，连续两次更新最大绝对差 `1.735e-18` |
-| 自旋手性严格自检 | `python -B -m hybrid_moa_vl_operator_suite.spin_chirality --require-full` | 45 项通过，跳过 0 项，最大残差 `9.58e-07` |
-| NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | 8/8 通过 |
+| 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分（`4+4`、`3+4`、`0+7`、`7+0`）均通过，最大差 `8.882e-16`，多卡待测 |
+| 五维独立性审计 | `python -B -m tests.audit.operator_independence_verification` | [当前五维审计](operator_independence_2026-12-28.log)通过，归档 SHA256 `e9eeea3f…`（源码摘要 `ea6ecd85…`）与 38 个实现路径核对；`check_wpdu_archive.py` 拒绝 **37/37** 错误归档 |
+| 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，`REDUCE_SCATTER worst=0.000e+00`，`SUM diff=1.332e-15`，连续两次更新最大绝对差 `1.735e-18` |
+| 自旋手性严格自检 | `python -B -m tests.physics_checks.spin_chirality --require-full` | **45 项通过，跳过 0 项，最大残差 `9.58e-07`**（2026-12-28） |
+| NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | **8/8 通过**（2026-12-28） |
+| GPU 前向+反向启动检查 | `python -B viz/check_gpu_launch.py` | **14/14 算子通过**（2026-12-28，`RTX 5070 Laptop GPU` / `torch 2.14.1+cu132`） |
 | [Triton 定义与调用统计](OPERATOR_MAP.md) | 扫描算子包的 81 个 Python 文件 | 168 个装饰定义，116 个有显式启动点，50 个仅有直接调用，2 个未见调用 |
 
 ### 五维审计的两套口径
 
 | 维度 | 覆盖 | 结果 |
 |---|---|---|
-| 第一维 · 隔离 | 52 个实现模块 | 22 个单文件导入，30 个整族导入。43 个执行自检，9 个仅验证导入 |
+| 第一维 · 隔离 | 38 个实现路径 | 23 个单文件导入，15 个整族导入；自检计划逐路径核对 |
 | 第二、三维 · 表示及梯度 | 14 路解析算子 | 两种矩阵秩均为 14，最大方差膨胀因子分别为 1.74 和 1.91 |
 | 第四维 · 固定扰动 | 逐路加 5 | 14 路最大绝对输出差的最小值 `8.1562e-02`，各路独立求值使非对角项恰为 0 |
-| 第五维 · 合成目标 | 四折逐路删减 | 完整模型 R² 为 0.9997，等权时 ΔR² 范围为 [+0.0284, +0.0479]。第 14 路零权重负对照为 `−8.61551986e-08` |
+| 第五维 · 合成目标 | 四折逐路删减（训练折内拟合归一化统计） | 完整模型 R² 为 0.99971697，等权时 ΔR² 范围为 [+0.02957, +0.04939]。第 14 路零权重负对照为 `−5.62152288e-08` |
 
 扩展模型与基础设施不参与 Dimension II–V，因为它们没有统一的参数化接口。
 

@@ -78,19 +78,23 @@ def _validate_mode(mode: str) -> str:
 def initial_world(adjacency=None, guard=0.20, seed=0):
     world = R.initial_world(guard=guard, seed=seed)
     # 宿主数跟随传入邻接矩阵尺寸；未传矩阵时沿用默认 HOSTS=32。
-    adj = None if adjacency is None else _validate_adjacency(adjacency)
-    hosts = HOSTS if adj is None else int(adj.shape[0])
+    adj = core.ring(HOSTS, 1) if adjacency is None else _validate_adjacency(adjacency)
+    hosts = int(adj.shape[0])
     world["payload"] = np.zeros((hosts, R.SLOTS))
     world["guard"] = np.full(hosts, guard)
     world["output"] = np.zeros((hosts, R.SLOTS))
     world["payload"][0, 0] = 0.20
     world["payload"][0, 1] = 0.20
-    if adj is not None:
-        world["adjacency"] = adj
+    world["adjacency"] = adj
     return world
 
 
 def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, guard_strength=None):
+    dt_val = float(dt)
+    if not np.isfinite(dt_val) or dt_val < 0.0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    if dt_val == 0.0:
+        return world
     effective_mode = _validate_mode(MODE if mode is None else mode)
     adjacency = _validate_adjacency(world["adjacency"])
     effective_transmission = TRANSMISSION if transmission is None else transmission

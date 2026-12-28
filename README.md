@@ -231,7 +231,7 @@ python -B tests/production_audit/inventory.py --minimal
 | 二 · 前向表示 | 14 路子空间秩 **`14/14`**，非对角绝对余弦均值 **`0.0762`**，最大 VIF **`1.74`** |
 | 三 · 输入梯度 | 秩 **`14/14`**，非对角绝对余弦均值 **`0.0851`**（最大值 `0.5803 < 0.80`），最大 VIF **`1.91`** |
 | 四 · 固定扰动 | 参数加 `5` 后各路最大绝对输出差最小值 **`8.1562e-02`**，独立求值非对角为 `0.00e+00` |
-| 五 · 合成目标 | 四折完整模型 $R^2 = \mathbf{0.99972508}$，逐路删除 $\Delta R^2 \in [+0.02842, +0.04790]$；负对照（第 14 路权重置零）$\Delta R^2 = \mathbf{-8.61551986\times 10^{-8}}$ |
+| 五 · 合成目标 | 四折完整模型 $R^2 = \mathbf{0.99971697}$（训练折内拟合归一化统计），逐路删除 $\Delta R^2 \in [+0.02956585, +0.04939040]$；负对照（第 14 路权重置零）$\Delta R^2 = \mathbf{-5.62152288\times 10^{-8}}$ |
 
 ### 历史基线与 GPU / 形式化基准
 
@@ -241,9 +241,10 @@ python -B tests/production_audit/inventory.py --minimal
 - **DeltaOja v6 → v9 / v12（T4 独立子进程，`B=4, L=128, D=256, G=16`）**：前向 `56.5 → 1.66 ms`（**≈34×**），前反向 `235.5 → 8.9 ms`（**≈26×**），输出差 `1.431e-06`。
 - **11 块堆叠端到端训练**（`896,905` 参数，`bf16` AMP + AdamW，`B=4, L=128, D=128`）：40 步 loss `0.8489 → 0.2581`，显存 `82,726,912 B`（`+0 B` 泄漏）。
 - **分布式与独立模型验收**：双进程 Gloo ZeRO-3 分片（[tests/plugin_acceptance/README.md](tests/plugin_acceptance/README.md)）参数 `60 → 32`/进程、连续两轮更新误差 `1.735e-18`；NBSC-Ω（`tests/plugin_acceptance/test_nbsc_omega.py`）**8/8 PASS**。
+- **2026-12-28 存量问题收尾全量回归（38 模块）**：`pytest` **`355 passed, 244 subtests passed`**（分两次跑完：`333 passed, 208 subtests passed` + B9/`operator_audit` `22 passed, 36 subtests passed`）；`smoke_test.py` **`16/16`**；`spin_chirality --require-full` **`45/45`**（最大残差 `9.58e-07`）；`check_operator_coverage.py --full-spin` **`4 组 0 反例`**；`check_wpdu_archive.py` 拒绝 **`37/37`**；`viz/check_gpu_launch.py` **`14/14`**；`test_nbsc_omega.py` **`8/8`**。
 - **ATG 全量基线（2026-12-23 剥离前 52 模块）**：`pytest -p no:cacheprovider -q tests` **`214 passed, 244 subtests passed in 335.09s`**。
 - **Lean 4 形式化验证**：`formal/verify_operator_goals.py`（95 条定理 + 6 组实测断言）与 `formal/verify_wpdu.py`（16 份 Lean 源文件、175 个声明 + 7 条补充定理，仅依赖 `Classical.choice, Quot.sound, propext`）。
-- **历史归档日志**：`docs/operator_independence_2026-12-13.log` / `2026-12-18.log` / `2026-12-20.log` / `2026-12-21.log`、`docs/operator_independence_audit.log` 与 `docs/operator_independence_kernel_stdout.log` 保留作历史参考，不对应当前 38 模块清单。
+- **当前隔离归档**：[operator_independence_2026-12-28.log](docs/operator_independence_2026-12-28.log) 对应当前 38 模块源码与隔离计划；`docs/operator_independence_2026-12-13.log` / `2026-12-18.log` / `2026-12-20.log` / `2026-12-21.log`、`docs/operator_independence_audit.log` 与 `docs/operator_independence_kernel_stdout.log` 保留作历史参考。
 
 ---
 
@@ -257,6 +258,7 @@ python -B tests/production_audit/inventory.py --minimal
 | [docs/VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md) | 逐算子验证矩阵、实测数值与解析模型区分 |
 | [docs/OPERATOR_ISSUES.md](docs/OPERATOR_ISSUES.md) | 历史算子问题、修复与 Lean 验收条目 |
 | [docs/OPERATOR_REMEDIATION_PLAN.md](docs/OPERATOR_REMEDIATION_PLAN.md) | 120 项存量问题的分批修复顺序、验收标准与发布条件 |
+| [docs/OPERATOR_CONTRACTS.md](docs/OPERATOR_CONTRACTS.md) | 分片、封装、RoPE、停止门、自举、世界模型与组合通道的行为契约 |
 | [docs/OPERATOR_VERIFICATION_GAPS.md](docs/OPERATOR_VERIFICATION_GAPS.md) | 半精度回退条件、方向导数上界与严格自检反例 |
 | [docs/PRODUCTION_REVIEW.md](docs/PRODUCTION_REVIEW.md) | R01–R13 生产审查报告与修复边界 |
 | [docs/WPDU_COMPLETENESS.md](docs/WPDU_COMPLETENESS.md) | 薛定谔波粒对偶算子族完备性审查与 13 项修复 |

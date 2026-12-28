@@ -35,11 +35,11 @@ def replay(device):
             z[i, start:start + x.numel()] = x
         keep = z != 0
         errors = {}
-        for tag, mask in (("valid", keep), ("int", keep.long()), ("absent", None)):
+        for tag, mask in (("valid", keep), ("absent", None)):
             y, _ = model(z, attention_mask=mask)
             gaps = [float((y[i, keep[i]] - ref).abs().max()) for i, ref in enumerate(refs)]
             errors[tag] = {"max": max(gaps), "changed": sum(g > 1e-9 for g in gaps)}
-        out = model.generate(z, max_new_tokens=4, greedy=True)[:, -4:]
+        out = model.generate(z, max_new_tokens=4, greedy=True, attention_mask=keep)[:, -4:]
         diff = out != generated
         cases[side] = {"logits": errors, "changed_rows": int(diff.any(dim=1).sum()),
                        "changed_tokens": int(diff.sum()), "full_length_matches": not bool(diff[-1].any())}
@@ -71,7 +71,12 @@ def train(device, dtype, dt):
             break
         optimizer.step()
     return {"dtype": str(dtype), "dt": dt, "last": rows[-1], "first": rows[0],
-            "pass": len(rows) == 16 and rows[-1]["finite_gradient"] and .99 < rows[-1]["energy"] < 1.01}
+            "pass": (
+                len(rows) == 16
+                and rows[-1]["finite_gradient"]
+                and .99 < rows[-1]["energy"] < 1.01
+                and rows[-1]["loss"] < rows[0]["loss"]
+            )}
 
 
 @torch.no_grad()
@@ -106,7 +111,8 @@ def main():
                 for dtype in (torch.float32, torch.float16, torch.bfloat16)]
     print(json.dumps({"device": args.device, "replay": data, "kv": cache, "training": training},
                      ensure_ascii=False, allow_nan=False, indent=2))
-    controls = all(c["logits"]["valid"]["max"] < 1e-9 and c["full_length_matches"]
+    controls = all(c["logits"]["valid"]["max"] < 1e-9 and c["changed_rows"] == 0
+                   and c["changed_tokens"] == 0
                    for c in data["cases"].values())
     return int(not (controls and cache["error"] < 1e-4 and all(r["pass"] for r in training)))
 

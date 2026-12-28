@@ -242,6 +242,24 @@ class BootstrapStageArtifact:
     backward_callable: Callable
 
 
+def _bootstrap_verified(report: Dict[str, object]) -> bool:
+    if float(report.get("stage1_to_stage2_bwd_diff", float("inf"))) >= 1e-12:
+        return False
+    if float(report.get("stage0_to_stage2_bwd_diff", float("inf"))) >= 1e-12:
+        return False
+    if bool(report.get("is_native_binary")):
+        return bool(report.get("binary_fixed_point_match"))
+    return bool(report.get("ast_fixed_point_match"))
+
+
+def _backend_metrics(eager_ms: float, triton_ms: float | None, triton_available: bool) -> Dict[str, object]:
+    return {
+        "eager_ms": eager_ms,
+        "triton_ms": triton_ms if triton_available else None,
+        "speedup": eager_ms / triton_ms if triton_available and triton_ms else None,
+    }
+
+
 class SelfBootstrappingCompilerEngine:
     """
     True 3-Stage Multi-ISA Self-Compiling & Self-Bootstrapping Engine:
@@ -2130,7 +2148,31 @@ if HAS_TORCH:
             gamma_warp: float,
             eps_roof: float,
             lambda_boot: float,
+            bootstrap_artifact: Optional[Any] = None,
         ) -> torch.Tensor:
+            ctx.bootstrap_artifact = bootstrap_artifact
+            ctx.used_native = False
+            if (
+                bootstrap_artifact is not None
+                and getattr(bootstrap_artifact, "native_so_path", None)
+                and not x_x86.is_cuda
+            ):
+                native_args = tuple(
+                    t.detach().cpu().double().numpy()
+                    for t in (
+                        x_x86, x_arm, x_rv, p_gpu, c_ir,
+                        theta_x86, kappa_x86, kappa_arm, w_isa_logits,
+                        alpha_roof, beta_simt, eta_boot,
+                    )
+                )
+                y_native = bootstrap_artifact.forward_callable(*native_args)
+                ctx.used_native = True
+                ctx.save_for_backward(
+                    x_x86, x_arm, x_rv, p_gpu, c_ir,
+                    theta_x86, kappa_x86, kappa_arm, w_isa_logits,
+                    alpha_roof, beta_simt, eta_boot,
+                )
+                return torch.from_numpy(y_native).to(device=x_x86.device, dtype=x_x86.dtype)
             ctx.gamma_flush = gamma_flush
             ctx.gamma_barrier = gamma_barrier
             ctx.gamma_rvwmo = gamma_rvwmo
@@ -2257,6 +2299,36 @@ if HAS_TORCH:
 
         @staticmethod
         def backward(ctx, grad_out: torch.Tensor):
+            if getattr(ctx, "used_native", False):
+                saved = ctx.saved_tensors
+                native_args = tuple(
+                    t.detach().cpu().double().numpy() for t in saved
+                )
+                grads = ctx.bootstrap_artifact.backward_callable(
+                    grad_out.detach().cpu().double().numpy(), *native_args
+                )
+
+                def to_tensor(name: str, reference: torch.Tensor) -> torch.Tensor:
+                    return torch.from_numpy(grads[name]).to(
+                        device=reference.device, dtype=reference.dtype
+                    )
+
+                return (
+                    to_tensor("d_xx86", saved[0]),
+                    to_tensor("d_xarm", saved[1]),
+                    to_tensor("d_xrv", saved[2]),
+                    to_tensor("d_pgpu", saved[3]),
+                    to_tensor("d_cir", saved[4]),
+                    to_tensor("d_theta_x86", saved[5]),
+                    to_tensor("d_kappa_x86", saved[6]),
+                    to_tensor("d_kappa_arm", saved[7]),
+                    to_tensor("d_w_isa_logits", saved[8]),
+                    to_tensor("d_alpharoof", saved[9]),
+                    to_tensor("d_betasimt", saved[10]),
+                    to_tensor("d_etaboot", saved[11]),
+                    None, None, None, None, None, None, None, None,
+                )
+
             if getattr(ctx, "used_triton", False):
                 (
                     x8, xa, xv, p, c,
@@ -2312,7 +2384,7 @@ if HAS_TORCH:
                     d_alpharoof.to(alpha_roof.dtype),
                     d_betasimt.to(beta_simt.dtype),
                     d_etaboot.to(eta_boot.dtype),
-                    None, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None,
                 )
 
             (
@@ -2434,7 +2506,7 @@ if HAS_TORCH:
                 d_alpharoof,
                 d_betasimt,
                 d_etaboot,
-                None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None,
             )
 
 
@@ -2515,6 +2587,7 @@ if HAS_TORCH:
                 self.config.gamma_warp,
                 self.config.eps_roof,
                 self.config.lambda_boot,
+                self.bootstrap_report.get("stage2"),
             )
             out = self.out_norm(self.out_proj(fused))
 
@@ -2536,16 +2609,35 @@ if HAS_TORCH:
                     "mean_arm64_sve_predicate": float(p_sve.mean().item()),
                     "mean_riscv_vsetvli_lmul": float(l_vsetvli.mean().item()),
                     "mean_gpu_roofline_utilization": float(w_roof.mean().item()),
-                    "bootstrap_fixed_point_verified": float(
-                        1.0
-                        if (
-                            self.bootstrap_report["is_native_binary"]
-                            and self.bootstrap_report["binary_fixed_point_match"]
-                        )
-                        else 0.0
-                    ),
+                    "bootstrap_fixed_point_verified": float(_bootstrap_verified(self.bootstrap_report)),
                 }
             return out, diagnostics
+
+        def __getstate__(self):
+            state = self.__dict__.copy()
+            report = state.get("bootstrap_report")
+            if isinstance(report, dict):
+                state["bootstrap_report"] = {
+                    key: value
+                    for key, value in report.items()
+                    if key not in ("stage1", "stage2", "ast_forward")
+                }
+            return state
+
+        def __setstate__(self, state):
+            self.__dict__.update(state)
+            report = getattr(self, "bootstrap_report", None)
+            if not isinstance(report, dict) or "stage2" not in report:
+                cfg = self.config
+                self.bootstrap_report = SelfBootstrappingCompilerEngine.execute_three_stage_self_bootstrap(
+                    cfg.gamma_flush,
+                    cfg.gamma_barrier,
+                    cfg.gamma_rvwmo,
+                    cfg.eps_rvv,
+                    cfg.gamma_warp,
+                    cfg.eps_roof,
+                    cfg.lambda_boot,
+                )
 
 
     def implicit_fixedpoint_eager(
@@ -2767,7 +2859,8 @@ if HAS_TORCH:
                     return (time.perf_counter() - t0) * 1000.0 / iters
 
             eager_ms = _bench(False)
-            triton_ms = _bench(True) if (HAS_TRITON and dev.type == "cuda") else eager_ms
+            triton_available = HAS_TRITON and dev.type == "cuda"
+            triton_ms = _bench(True) if triton_available else None
             selected = "triton_sram_newton_ift" if (HAS_TRITON and dev.type == "cuda" and triton_ms <= eager_ms) else "pytorch_eager"
 
             # Arithmetic intensity of persistent SRAM scan: ~28 FLOPs/iter * max_iters per pair
@@ -2777,14 +2870,16 @@ if HAS_TORCH:
             bytes_per_pair = 4.0 * elem_bytes
             ai_flop_per_byte = flops_per_pair / bytes_per_pair
             total_bytes = batch * seq_len * block.num_pairs * bytes_per_pair
-            eff_gb_s = (total_bytes / 1e9) / max(triton_ms / 1e3, 1e-9)
+            eff_gb_s = (
+                (total_bytes / 1e9) / max(triton_ms / 1e3, 1e-9)
+                if triton_ms is not None
+                else None
+            )
 
             return {
                 "device": str(dev),
                 "selected_backend": selected,
-                "eager_ms": eager_ms,
-                "triton_ms": triton_ms,
-                "speedup": eager_ms / max(triton_ms, 1e-9),
+                **_backend_metrics(eager_ms, triton_ms, triton_available),
                 "arithmetic_intensity_flop_per_byte": ai_flop_per_byte,
                 "effective_scan_gb_s": eff_gb_s,
             }

@@ -81,11 +81,16 @@ def seed_payload(world, platform=0, host=0, amount=0.2, strain=0):
     world["state"][platform, host, strain, P] += amount
 
 
-def step(world, dt=1.0):
+def step(world, dt=1.0, guard_floor=0.0):
     dt_val = float(dt)
     if not np.isfinite(dt_val) or dt_val < 0.0:
         raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    if not np.isfinite(guard_floor) or not 0.0 <= guard_floor <= 1.0:
+        raise ValueError(f"guard_floor must be in [0, 1], got {guard_floor}")
     state, guard, tool = world["state"], world["guard"], world["tool"]
+    if not np.issubdtype(state.dtype, np.floating):
+        state = state.astype(np.float64)
+        world["state"] = state
     platforms, hosts, strains, _ = state.shape
     delta = np.zeros_like(state)
     guard_delta = np.zeros_like(guard)
@@ -124,7 +129,7 @@ def step(world, dt=1.0):
                 if a != b and world["bridge"][b, a] > 0:
                     carried[b] += world["bridge"][b, a] * state[a, :, k, O].sum() / hosts
         delta[:, :, k, P] += delivered + carried
-    world["guard"] = np.clip(guard + dt * guard_delta, 0.0, 1.0)
+    world["guard"] = np.clip(np.maximum(guard + dt * guard_delta, guard_floor), 0.0, 1.0)
     world["state"] = np.maximum(state + dt * delta, 0.0)
     return world
 
@@ -147,6 +152,10 @@ def composition(final_payload):
     arr = np.asarray(final_payload, dtype=float)
     if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
         raise ValueError("composition final_payload must be finite and non-negative")
+    if arr.shape[-1] != len(STRAIN_NAMES):
+        raise ValueError(
+            f"composition expects {len(STRAIN_NAMES)} strain channels, got {arr.shape[-1]}"
+        )
     flat = arr.reshape(-1, arr.shape[-1])
     totals = flat.sum(axis=0)
     total = totals.sum()

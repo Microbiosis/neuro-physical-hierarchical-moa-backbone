@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import sys
 import traceback
+import math
 
 import numpy as np
 
@@ -52,6 +53,19 @@ OPS = [
     ("CPUGPU", "cpu_gpu_self_bootstrapping_operators", "CPUGPUSelfBootstrappingConfig",
      "CPUGPUSelfBootstrappingOp"),
 ]
+
+
+def _finite_output_and_gradients(module, x, out) -> bool:
+    import torch
+
+    if not bool(torch.isfinite(out).all()):
+        return False
+    if x.grad is not None and not bool(torch.isfinite(x.grad).all()):
+        return False
+    return all(
+        p.grad is None or bool(torch.isfinite(p.grad).all())
+        for p in module.parameters()
+    )
 CFGK = dict(d_model=64, n_heads=4, num_vacuum_modes=16, num_dream_anchors=16,
             num_isa_anchors=16, num_local_groups=4, local_rank=2, num_extra_dims=3,
             num_tulpas=2)
@@ -98,8 +112,10 @@ def main():
             out = r[0] if isinstance(r, tuple) else r
             out.float().pow(2).mean().backward()
             g = float(x.grad.norm().cpu())
-            assert torch.isfinite(out).all(), "输出非有限"
-            assert g > 0.0, "梯度为零"
+            if not _finite_output_and_gradients(op, x, out):
+                raise AssertionError("输出或梯度非有限")
+            if not math.isfinite(g) or g <= 0.0:
+                raise AssertionError("梯度为零或非有限")
             extra = ""
             if not quick:
                 # 与 numpy/CPU 路径对拍：同一权重、同一输入

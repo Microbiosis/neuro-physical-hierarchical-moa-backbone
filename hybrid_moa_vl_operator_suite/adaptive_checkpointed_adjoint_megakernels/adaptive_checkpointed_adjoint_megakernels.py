@@ -2512,9 +2512,16 @@ else:
 # ==============================================================================
 # 6. Modular Operator Wrappers & Unified Layer
 # ==============================================================================
-def _snapshot_numpy_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
-    """Snapshot NumPy arrays in a forward cache so caller buffer reuse cannot alter backward()."""
-    return {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in cache.items()}
+def _snapshot_numpy_cache(cache: Dict[str, Any], share_input: bool = False) -> Dict[str, Any]:
+    """Snapshot cache arrays; ``share_input`` keeps u/v storage shared with the caller."""
+    return {
+        k: (
+            v
+            if share_input and k in ("u", "v")
+            else v.copy() if isinstance(v, np.ndarray) else v
+        )
+        for k, v in cache.items()
+    }
 
 
 class CheckpointedAdaptiveStormerVerletOp:
@@ -2556,7 +2563,12 @@ class CheckpointedAdaptiveStormerVerletOp:
             mod.kappa_raw.copy_(torch.from_numpy(self.kappa_raw).to(dtype=dt))
         return mod.to(device=device, dtype=dt)
 
-    def forward_with_context(self, x: Any, seg_len: Optional[int] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
+    def forward_with_context(
+        self,
+        x: Any,
+        seg_len: Optional[int] = None,
+        share_input: bool = False,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = checkpointed_adaptive_verlet_forward_numpy(
@@ -2569,11 +2581,11 @@ class CheckpointedAdaptiveStormerVerletOp:
             self.kappa_raw,
             seg_len=seg_len,
         )
-        ctx = _snapshot_numpy_cache(cache)
+        ctx = _snapshot_numpy_cache(cache, share_input=share_input)
         self._last_cache = ctx
         return y, ctx
 
-    def forward(self, x: Any, seg_len: Optional[int] = None) -> Any:
+    def forward(self, x: Any, seg_len: Optional[int] = None, share_input: bool = False) -> Any:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return CheckpointedAdaptiveStormerVerletAutogradFn.apply(
                 x,
@@ -2586,7 +2598,7 @@ class CheckpointedAdaptiveStormerVerletOp:
                 seg_len,
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x, seg_len=seg_len)
+        y, _ = self.forward_with_context(x, seg_len=seg_len, share_input=share_input)
         return y
 
     def backward(

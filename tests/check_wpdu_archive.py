@@ -13,7 +13,7 @@ def main() -> None:
         operator_independence_verification as audit,
     )
 
-    path = ROOT / "docs" / "operator_independence_2026-12-21.log"
+    path = ROOT / "docs" / "operator_independence_2026-12-28.log"
     lines = path.read_text(encoding="utf-8-sig").splitlines()
     rev = audit._suite_revision()
     expected = audit.STANDALONE_OPERATOR_FILES

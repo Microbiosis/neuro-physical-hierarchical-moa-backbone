@@ -176,6 +176,16 @@ def test_imports():
     return f"{len(SUBMODULES)}/{len(SUBMODULES)} modules, {len(pkg.__all__)} exports"
 
 
+def _validate_self_check_result(name, result):
+    if not isinstance(result, dict) or not result:
+        raise ValueError(f"{name} self-check returned no result.")
+
+
+def _require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
 def test_no_silent_skips():
     """检测「可选依赖或子模块缺失被静默跳过」：包形态下逐项跑关键自检入口，
     任何返回 skipped_* 的项都算失败。
@@ -203,6 +213,7 @@ def test_no_silent_skips():
             skips.append(f"{name}: missing")
             continue
         r = fn()
+        _validate_self_check_result(name, r)
         if isinstance(r, dict):
             for k, v in r.items():
                 # 仅允许真实缺失的外部可选依赖，缺同族文件仍应失败。
@@ -304,7 +315,7 @@ def test_numpy_rmsnorm():
     out, inv_rms = k.branch_rmsnorm_forward(x, gamma)
     ref = x / np.sqrt(np.mean(x ** 2, axis=-1, keepdims=True) + 1e-6) * gamma
     err = float(np.max(np.abs(out - ref)))
-    assert err < 1e-12, f"forward mismatch {err}"
+    _require(err < 1e-12, f"forward mismatch {err}")
 
     dx, dgamma = k.branch_rmsnorm_backward(np.ones_like(out), x, gamma, inv_rms)
     assert dx.shape == x.shape and dgamma.shape == gamma.shape
@@ -318,7 +329,7 @@ def test_numpy_rmsnorm():
         num = (k.branch_rmsnorm_forward(xp, gamma)[0].sum()
                - k.branch_rmsnorm_forward(xm, gamma)[0].sum()) / (2 * eps)
         worst = max(worst, abs(num - float(dx[idx])) / max(1.0, abs(num)))
-    assert worst < 1e-5, f"dx gradient off by {worst:.2e}"
+    _require(worst < 1e-5, f"dx gradient off by {worst:.2e}")
     return f"fwd err={err:.1e}, grad rel-err={worst:.1e}"
 
 

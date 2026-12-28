@@ -99,28 +99,43 @@ def butterfly() -> dict:
 
 
 def modality() -> dict:
-    """按模态与通道的联合索引展开，关闭解析衰减并固定零生成元。"""
+    """检查离散混合基线，以及连续整层在零/相等/单侧生成元下的复合关系。"""
     d = 8
     layer = cm.CrossModalSemigroupLayer(cm.CrossModalSemigroupConfig(d, lindblad_gamma=0)).double()
     eye = torch.eye(2 * d, dtype=torch.float64)
     rows = {}
-    for name, logit in (("equal", 0.0), ("biased", math.log(3))):
+    generator = torch.arange(d * d, dtype=torch.float64).reshape(d, d)
+    generator = (generator - generator.transpose(-1, -2)) / generator.norm()
+
+    def measure(model, logit, scale_a, scale_b):
         with torch.no_grad():
-            layer.mix_logit.fill_(logit)
+            model.mix_logit.fill_(logit)
+            model.skew_a.copy_(scale_a * generator)
+            model.skew_b.copy_(scale_b * generator)
 
             def step(x, t):
-                return torch.cat(layer(x[:, :d], x[:, d:], dt=t), dim=-1)
+                return torch.cat(model(x[:, :d], x[:, d:], dt=t), dim=-1)
 
             a = step(eye, 0.0)
             diff = eye[:d] - eye[d:]
             common = eye[:d] + eye[d:]
-            rows[name] = {
+            return {
                 "rank": int(torch.linalg.matrix_rank(a)),
                 "zero_time_relative_error": float(torch.linalg.norm(a - eye) / torch.linalg.norm(eye)),
                 "composition_max_error": float((step(step(eye, .25), .5) - step(eye, .75)).abs().max()),
                 "difference_gain": float(torch.linalg.norm(step(diff, .25)) / torch.linalg.norm(diff)),
                 "common_gain": float(torch.linalg.norm(step(common, .25)) / torch.linalg.norm(common)),
             }
+
+    for name, logit in (("equal", 0.0), ("biased", math.log(3))):
+        rows[name] = measure(layer, logit, 0.0, 0.0)
+
+    continuous = cm.CrossModalSemigroupLayer(
+        cm.CrossModalSemigroupConfig(d, lindblad_gamma=0.0, mix_mode="continuous")
+    ).double()
+    rows["zero"] = measure(continuous, 0.0, 0.0, 0.0)
+    rows["equal_nonzero"] = measure(continuous, 0.0, 1.0, 1.0)
+    rows["one_sided"] = measure(continuous, 0.0, 1.0, 0.0)
     return rows
 
 

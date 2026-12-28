@@ -112,6 +112,8 @@ def step(world, dt=1.0, mutate=True, guard_floor=0.0):
         raise ValueError(f"dt must be finite and non-negative, got {dt}")
     if not isinstance(mutate, bool):
         raise ValueError(f"mutate must be a bool, got {mutate!r}")
+    if dt_val == 0.0:
+        return world
     pool, p, guard = world["pool"], world["payload"], world["guard"]
     strains = SLOTS
     occupied = p.sum(axis=1, keepdims=True)
@@ -187,10 +189,16 @@ def summary(world):
 
 
 def lineage_depth(pool, slot):
-    depth, current = 0, slot
-    while pool.parent[current] >= 0 and depth < SLOTS:
+    depth, current = 0, int(slot)
+    seen = set()
+    while pool.parent[current] >= 0:
+        if current in seen:
+            raise ValueError(f"Lineage parent cycle detected at slot {current}.")
+        seen.add(current)
         current = int(pool.parent[current])
         depth += 1
+        if depth > SLOTS:
+            raise ValueError("Lineage parent chain exceeds the slot limit.")
     return depth
 
 

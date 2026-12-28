@@ -100,7 +100,7 @@ class ViralHostOperator:
     def __init__(self, *, edges=None, damping=DAMPING, iterations=ITERATIONS,
                  tolerance=TOLERANCE, propagation=PROPAGATION, rejection=REJECTION,
                  quarantine_threshold=QUARANTINE_THRESHOLD, inh_strength=None):
-        self._edges = edges if edges is not None else DEFAULT_EDGES
+        self._edges = tuple(edges) if edges is not None else DEFAULT_EDGES
         self.damping = damping
         self.iterations = iterations
         self.tolerance = tolerance
@@ -216,6 +216,10 @@ class ViralHostOperator:
             coupling = self.delivery_matrix(count)
         if isolated is None:
             isolated = np.zeros(count, dtype=bool)
+        else:
+            isolated = np.asarray(isolated, dtype=bool)
+            if isolated.shape != (count,):
+                raise ValueError(f"isolated must have shape ({count},), got {isolated.shape}")
         rates = self._apply_interventions(interventions)
         q = state.copy()
         gq = np.empty_like(state)
@@ -256,7 +260,7 @@ class ViralHostOperator:
         dt_val = float(dt)
         if not np.isfinite(dt_val) or dt_val < 0.0:
             raise ValueError(f"dt must be finite and non-negative, got {dt}")
-        if isinstance(steps, bool) or int(steps) < 0:
+        if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
             raise ValueError(f"steps must be a non-negative integer, got {steps}")
         steps = int(steps)
         state = np.asarray(state, dtype=float)
@@ -318,6 +322,9 @@ class ViralHostOperator:
             return np.zeros((1, 1))
         matrix = np.zeros((count, count))
         if kind == "ring":
+            if count == 2:
+                matrix[0, 1] = matrix[1, 0] = 1.0
+                return matrix
             for i in range(count):
                 matrix[(i + 1) % count, i] = 0.5
                 matrix[(i - 1) % count, i] = 0.5
@@ -326,10 +333,11 @@ class ViralHostOperator:
             np.fill_diagonal(matrix, 0.0)
         elif kind == "random":
             rng = np.random.default_rng(seed)
+            n_targets = min(3, count - 1)
             for i in range(count):
-                targets = rng.choice([j for j in range(count) if j != i], 3, replace=False)
+                targets = rng.choice([j for j in range(count) if j != i], n_targets, replace=False)
                 for j in targets:
-                    matrix[j, i] = 1.0 / 3.0
+                    matrix[j, i] = 1.0 / n_targets
         else:
             raise ValueError(kind)
         return matrix

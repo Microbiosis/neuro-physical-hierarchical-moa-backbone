@@ -22,6 +22,16 @@ from viz import check_gpu_launch as viz
 import streams
 
 
+_EXPECTED_KERNELS = {
+    "language": {"_flash_fwd_kernel"},
+}
+
+
+def _kernel_expectation_met(label: str, observed: dict[str, int]) -> bool:
+    expected = _EXPECTED_KERNELS.get(label)
+    return not expected or bool(expected.intersection(observed))
+
+
 def compare(mod, shape):
     cpu = mod.float().eval()
     gpu = copy.deepcopy(cpu).cuda()
@@ -142,7 +152,12 @@ def main():
                 detail = job()
                 torch.cuda.synchronize()
                 high = detail.get("max", 0.)
-                ok = bool(counter) and math.isfinite(high) and high < 1e-4
+                ok = (
+                    bool(counter)
+                    and _kernel_expectation_met(label, counter)
+                    and math.isfinite(high)
+                    and high < 1e-4
+                )
                 row = {"name": label, "pass": ok, **detail, "kernels": dict(sorted(counter.items()))}
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)

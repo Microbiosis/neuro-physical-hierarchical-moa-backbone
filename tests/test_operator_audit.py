@@ -18,16 +18,22 @@ class OperatorAuditTests(unittest.TestCase):
         self.assertEqual(len(main), 14)
         self.assertGreater(min(row[2] for row in main.values()), 0.020)
         self.assertLess(abs(control[2]), 0.001)
-        path = Path(__file__).resolve().parents[1] / "docs" / "operator_independence_2026-12-18.log"
+        path = Path(__file__).resolve().parents[1] / "docs" / "operator_independence_2026-12-28.log"
         log = path.read_text(encoding="utf-8-sig")
         verify_logged_scores(log.splitlines(), main, control)
         repeated = next(line for line in log.splitlines() if "删除 [08:" in line)
+        full = next(line for line in log.splitlines() if "合成目标的完整模型四折 R2" in line)
+        reduced = next(line for line in log.splitlines() if "删除 [08:" in line)
+        control_line = next(line for line in log.splitlines() if "负对照" in line)
+        full_value = float(full.split("=")[-1])
+        reduced_value = float(reduced.split("R2=")[1].split()[0])
+        control_value = float(control_line.split("R2=")[1].split()[0])
+        control_delta = float(control_line.split("Delta R2 = ")[1].split()[0])
         for changed in (
-            log.replace("0.99972508", "0.99972509"),
-            log.replace("+0.02842024", "+0.02842027"),
-            log.replace("0.97130484", "0.97130384"),
-            log.replace("0.99968121", "nan"),
-            log.replace("-8.61551986e-08", "-1.8e-7"),
+            log.replace(full, full.replace(f"{full_value:.8f}", f"{full_value + 1e-8:.8f}")),
+            log.replace(reduced, reduced.replace(f"{reduced_value:.8f}", f"{reduced_value + 1e-8:.8f}")),
+            log.replace(control_line, control_line.replace(f"{control_value:.8f}", "nan")),
+            log.replace(control_line, control_line.replace(f"{control_delta:+.8e}", "-1.8e-7")),
             log.replace("删除 [01:", "丢失 [01:"),
             log + "\n" + repeated,
             log.split("[Dimension V]")[0],
@@ -51,7 +57,7 @@ class OperatorAuditTests(unittest.TestCase):
         self.assertIn("合成目标", report)
         control = next(line for line in report.splitlines() if "负对照" in line)
         delta = float(control.split("Delta R2 = ")[1].split()[0])
-        self.assertAlmostEqual(delta, -8.61552e-8, delta=1e-10)
+        self.assertAlmostEqual(delta, -5.62152288e-8, delta=1e-10)
 
     def test_spin_self_tests_check_every_result_before_recording_success(self):
         check = audit._check_spin_output

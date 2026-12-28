@@ -1870,6 +1870,13 @@ class DeepSpeedZeROCompatibleWrapper:
                 g_dtype, g_device = p.dtype, p.device
                 padded_g = torch.zeros(padded_total, dtype=g_dtype, device=g_device)
 
+            if self.zero_stage < 3:
+                if use_dist:
+                    dist.all_reduce(padded_g, group=self.dp_group)
+                p.grad = padded_g[:total].view(meta["shape"]).clone()
+                grad_shards[name] = p.grad
+                continue
+
             if use_dist and reduce_scatter is not None:
                 local_g = torch.empty(chunk, dtype=g_dtype, device=g_device)
                 reduce_scatter(local_g, padded_g, group=self.dp_group)
@@ -1962,6 +1969,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         num_sp_ranks: int,
         sp_group: Any,
         allow_dist_p2p: bool,
+            sync_param_grads: bool,
         s0_om: Any, s0_mg: Any, s0_al: Any,
         s1_om: Any, s1_gm: Any, s1_dt: Any, s1_kp: Any,
         s3_bm: Any,
@@ -2080,6 +2088,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         ctx.num_sp_ranks = num_sp_ranks
         ctx.sp_group = sp_group
         ctx.use_dist_p2p = use_dist_p2p
+        ctx.sync_param_grads = bool(sync_param_grads)
         ctx.x_device = x_local.device
         ctx.x_dtype = x_local.dtype
         ctx.B = B
@@ -2207,11 +2216,12 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             dst_global = _resolve_sp_peer_rank(sp_group, rank - 1)
             req_sq = dist.isend(dq_init_t.contiguous(), dst=dst_global, group=sp_group)
             req_sp = dist.isend(dp_init_t.contiguous(), dst=dst_global, group=sp_group)
-            req_sq.wait()
-            req_sp.wait()
+            if ctx.sync_param_grads:
+                req_sq.wait()
+                req_sp.wait()
 
         # 3. Synchronize replicated parameter gradients across all SP ranks so weights never diverge
-        if use_dist_p2p:
+        if use_dist_p2p and ctx.sync_param_grads:
             synced_p_grads = []
             for pg in p_grads_list:
                 pg_c = pg.contiguous()
@@ -2223,6 +2233,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             dx_tot_t,
             dq_init_t,
             dp_init_t,
+            None,
             None,
             None,
             None,
@@ -2256,6 +2267,7 @@ class MegatronSequenceParallelPlugin:
         rank: int,
         prev_boundary: Optional[Dict[str, Any]] = None,
         allow_dist_p2p: bool = True,
+        sync_param_grads: bool = True,
     ) -> Tuple[Any, Dict[str, Any]]:
         if x_local.ndim != 3:
             raise ValueError(f"x_local must have shape (B, L, D), got {x_local.shape}")
@@ -2318,6 +2330,7 @@ class MegatronSequenceParallelPlugin:
                 self.num_sp_ranks,
                 self.sp_group,
                 allow_dist_p2p,
+                sync_param_grads,
                 self.block.s0_omega_raw,
                 self.block.s0_m_gap_raw,
                 self.block.s0_alpha_raw,
@@ -2333,6 +2346,8 @@ class MegatronSequenceParallelPlugin:
                 self.block.gate_stage3,
                 self.block.gate_stage6,
             )
+            if zw is not None:
+                zw.release_partitioned_parameters()
             out_boundary = {"q_bound": q_term, "p_bound": p_term}
             return y_local, out_boundary
 
@@ -2349,6 +2364,20 @@ class MegatronSequenceParallelPlugin:
         )
         out_boundary = {"q_bound": q_term_np, "p_bound": p_term_np}
         return y_local_np, out_boundary
+
+    def synchronize_parameter_gradients(self) -> None:
+        """Explicitly sum parameter gradients after all ranks complete backward."""
+        if not (
+            HAS_TORCH
+            and dist is not None
+            and dist.is_initialized()
+            and self.num_sp_ranks > 1
+            and dist.get_world_size(group=self.sp_group) == self.num_sp_ranks
+        ):
+            return
+        for param in self.block.parameters():
+            if param.grad is not None:
+                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=self.sp_group)
 
     def forward_sequence_parallel(
         self, x_global: Any

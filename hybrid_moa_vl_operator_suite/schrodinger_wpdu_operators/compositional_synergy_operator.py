@@ -413,21 +413,19 @@ def butterfly_cascade_matrix_np(
         stride = 1 << s
         if stride >= dim:
             stride = (stride % max(dim - 1, 1)) + 1
-        factor = np.eye(dim, dtype=np.float64)
         used = np.zeros(dim, dtype=bool)
         pair_idx = 0
         for i in range(dim):
             j = i + stride
             if not used[i] and j < dim and not used[j]:
                 c = float(probs[s, pair_idx % probs.shape[1]])
-                factor[i, i] = c
-                factor[i, j] = 1.0 - c
-                factor[j, i] = 1.0 - c
-                factor[j, j] = c
+                row_i = mat[i].copy()
+                row_j = mat[j].copy()
+                mat[i] = c * row_i + (1.0 - c) * row_j
+                mat[j] = (1.0 - c) * row_i + c * row_j
                 used[i] = True
                 used[j] = True
                 pair_idx += 1
-        mat = factor @ mat
     return mat
 
 
@@ -883,6 +881,9 @@ def compositional_synergy_stack_np(
     """
     h = np.asarray(psi, dtype=np.complex128)
     outputs: list[CompositionalSynergyOutput] = []
+    generator = rng
+    if generator is None and cfg.dissipation_mode == "mcwf":
+        generator = np.random.default_rng(0)
     for params in layer_params:
         step_out = compositional_synergy_step_np(
             psi=h,
@@ -894,7 +895,7 @@ def compositional_synergy_stack_np(
             butterfly_logits=params["butterfly_logits"],
             kraus_raw=params["kraus_raw"],
             cfg=cfg,
-            rng=rng,
+            rng=generator,
         )
         outputs.append(step_out)
         h = step_out.output

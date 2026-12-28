@@ -76,6 +76,22 @@ def su2(axis: np.ndarray, theta: float) -> np.ndarray:
 
 def apply_su2_spinor(u1, u2, axis, theta):
     """对二分量旋量作用 U(axis, θ)；支持 numpy 与 torch（复数）。"""
+    if HAS_TORCH and isinstance(axis, torch.Tensor):
+        real_dtype = torch.float64 if u1.real.dtype == torch.float64 else torch.float32
+        axis_t = axis.to(dtype=real_dtype)
+        norm2 = (axis_t * axis_t).sum()
+        is_zero = norm2 <= 0.0
+        norm = torch.sqrt(torch.where(is_zero, torch.ones_like(norm2), norm2))
+        n = torch.where(is_zero, torch.zeros_like(axis_t), axis_t / norm)
+        theta_t = theta if isinstance(theta, torch.Tensor) else torch.as_tensor(
+            theta, dtype=real_dtype, device=axis_t.device
+        )
+        c = torch.where(is_zero, torch.ones_like(norm2), torch.cos(theta_t / 2.0))
+        s = torch.where(is_zero, torch.zeros_like(norm2), torch.sin(theta_t / 2.0))
+        a1 = n[2] * u1 + (n[0] - 1j * n[1]) * u2
+        a2 = (n[0] + 1j * n[1]) * u1 - n[2] * u2
+        return c * u1 - 1j * s * a1, c * u2 - 1j * s * a2
+
     axis = np.asarray(axis, dtype=float)
     n = float(np.linalg.norm(axis))
     if n == 0.0:
@@ -360,7 +376,7 @@ def real_spin_chirality_numpy_forward(
         p_eff["axis_L"] = ez
         p_eff["axis_R"] = ez
         B_in = np.asarray(params["B"], dtype=float).reshape(3, G).copy()
-        B_in[:2, :] = 0.0
+        B_in.fill(0.0)
         p_eff["B"] = B_in
     elif representation == "su2_quat4":
         p_eff["mass"] = np.zeros(G, dtype=float)
@@ -642,7 +658,7 @@ if HAS_TORCH:
         def _gamma_eff(self):
             return torch.nn.functional.softplus(self.gamma)
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def forward(self, x: torch.Tensor, overrides: dict | None = None) -> torch.Tensor:
             if not x.is_complex():
                 raise TypeError("输入必须是复数张量（ℂ^{B×L×4G}）")
             if x.dtype not in (torch.complex64, torch.complex128):
@@ -654,19 +670,29 @@ if HAS_TORCH:
             real_dtype = torch.float64 if dtype == torch.complex128 else torch.float32
             xg = x.reshape(*x.shape[:-1], G, 4)
             pl, pr = xg[..., 0:2], xg[..., 2:4]          # (...,G,2)
-            mdt2 = self.mass.to(real_dtype) * self.config.dt / 2
+            p = {} if overrides is None else overrides
+            theta_L = p.get("theta_L", self.theta_L).to(real_dtype)
+            theta_R = p.get("theta_R", self.theta_R).to(real_dtype)
+            axis_L = p.get("axis_L", self.axis_L).to(real_dtype)
+            axis_R = p.get("axis_R", self.axis_R).to(real_dtype)
+            B = p.get("B", self.B).to(real_dtype)
+            mu = p.get("mu", self.mu).to(real_dtype)
+            mass = p.get("mass", self.mass).to(real_dtype)
+            gamma = self.gamma if "gamma" not in p else p["gamma"]
+
+            mdt2 = mass * self.config.dt / 2
             c2 = torch.cos(mdt2).to(dtype)[:, None]
             s2 = torch.sin(mdt2).to(dtype)[:, None]
             pl, pr = c2 * pl - 1j * s2 * pr, c2 * pr - 1j * s2 * pl   # 半质量 kick
 
             scale_g = self.config.dt if self.config.gauge_mode == "generator" else 1.0
             frac_g = (0.5 * scale_g) if self.config.splitting_order == 2 else scale_g
-            omega_L = (self.theta_L.to(real_dtype) * frac_g)[:, None] * _axis_to_unit_torch(self.axis_L.to(real_dtype))
-            omega_R = (self.theta_R.to(real_dtype) * frac_g)[:, None] * _axis_to_unit_torch(self.axis_R.to(real_dtype))
+            omega_L = (theta_L * frac_g)[:, None] * _axis_to_unit_torch(axis_L)
+            omega_R = (theta_R * frac_g)[:, None] * _axis_to_unit_torch(axis_R)
 
             pl, pr = _apply_gauge_torch(pl, pr, omega_L, omega_R, self.config.quaternion, dtype)
 
-            omega_B = (-self.mu.to(real_dtype) * self.config.dt)[:, None] * self.B.to(real_dtype)
+            omega_B = (-mu * self.config.dt)[:, None] * B
             if self.config.quaternion:
                 qB = _quat_exp_torch(omega_B)
                 pl = _quat_apply_torch(qB, pl)
@@ -683,7 +709,7 @@ if HAS_TORCH:
             nr = c2 * pr - 1j * s2 * pl
 
             if self.config.absorption:
-                att = torch.exp(-self._gamma_eff().to(real_dtype) * self.config.dt).to(dtype)[:, None]
+                att = torch.exp(-torch.nn.functional.softplus(gamma).to(real_dtype) * self.config.dt).to(dtype)[:, None]
                 nl, nr = nl * att, nr * att
 
             y = torch.cat([nl, nr], dim=-1).reshape(*x.shape[:-1], 4 * G)
@@ -691,14 +717,15 @@ if HAS_TORCH:
 
         def forward_sequence(self, u: torch.Tensor, coupling: float = 1.0,
                              M_seq: torch.Tensor | None = None,
-                             analytic: bool = False) -> torch.Tensor:
+                             analytic: bool = False,
+                             overrides: dict | None = None) -> torch.Tensor:
             """沿 L 做线性递推演化 s_{n+1} = M s_n + c u_n（支持静态 M 与时变 M_seq）。"""
             if not u.is_complex():
                 raise TypeError("输入必须是复数张量（ℂ^{B×L×4G}）")
             if u.dtype not in (torch.complex64, torch.complex128):
                 raise TypeError(f"仅支持 complex64 / complex128，当前 {u.dtype}")
             real_dtype = torch.float64 if u.dtype == torch.complex128 else torch.float32
-            M = propagator_torch(self, dtype=u.dtype) if M_seq is None else M_seq.to(dtype=u.dtype, device=u.device)
+            M = propagator_torch(self, dtype=u.dtype, overrides=overrides) if M_seq is None else M_seq.to(dtype=u.dtype, device=u.device)
             c_t = coupling if isinstance(coupling, torch.Tensor) else torch.tensor(
                 float(coupling), dtype=real_dtype, device=u.device
             )
@@ -884,7 +911,7 @@ if HAS_TORCH:
             ).reshape(*batch, 4 * G)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self._unpack(self.inner(self._pack(x)))
+            return self._unpack(self.inner(self._pack(x), overrides=self._effective_params()))
 
         def forward_sequence(
             self,
@@ -895,8 +922,22 @@ if HAS_TORCH:
         ) -> torch.Tensor:
             """实数张量沿 L 维线性递推演化（复用底层复数扫描与解析伴随）。"""
             uc = self._pack(u)
-            yc = self.inner.forward_sequence(uc, coupling=coupling, M_seq=M_seq, analytic=analytic)
+            yc = self.inner.forward_sequence(
+                uc, coupling=coupling, M_seq=M_seq, analytic=analytic, overrides=self._effective_params()
+            )
             return self._unpack(yc)
+
+        def _effective_params(self) -> dict | None:
+            if self.representation == "chiral4":
+                axis = torch.zeros_like(self.inner.axis_L)
+                axis[:, 2] = 1.0
+                return {"axis_L": axis, "axis_R": axis, "B": torch.zeros_like(self.inner.B)}
+            if self.representation == "su2_quat4":
+                return {
+                    "mass": torch.zeros_like(self.inner.mass),
+                    "theta_R": torch.zeros_like(self.inner.theta_R),
+                }
+            return None
 
         def fit_procrustes(self, x: torch.Tensor, y: torch.Tensor, update: bool = True) -> dict:
             """在 ``chiral4`` / ``su2_quat4`` 表示下执行闭式 Procrustes 反演并可选写回参数。"""
@@ -1126,14 +1167,14 @@ if HAS_TORCH:
         else:
             raise ValueError(f"M must have 3 or 4 dimensions, got {M.ndim}")
 
-    def propagator_torch(op: "SpinChiralityOperator", dtype=None):
+    def propagator_torch(op: "SpinChiralityOperator", dtype=None, overrides: dict | None = None):
         """从 torch 算子提取传播子 M（可微，(G,4,4) 满足 y = M @ x）。"""
         G = op.config.n_groups
         dt = dtype or (torch.complex128 if op.theta_L.dtype == torch.float64 else torch.complex64)
         x = torch.zeros(4 * G, 1, 4 * G, dtype=dt, device=op.theta_L.device)
         for k in range(4 * G):
             x[k, 0, k] = 1.0
-        y = op(x)
+        y = op(x, overrides=overrides)
         # x[4g+col] 为标准基矢 e_col，y[4g+col, 0, 4g+row] = M[g][row, col]，须转置对齐 M @ s
         return torch.stack([y[4 * g:4 * g + 4, 0, 4 * g:4 * g + 4].transpose(-1, -2) for g in range(G)])
 

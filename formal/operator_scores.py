@@ -18,38 +18,35 @@ def measure_scores():
     names = audit.DOMAIN_OPERATOR_NAMES
     if len(outputs) != 14 or len(names) != 14 or len(set(names)) != 14:
         raise ValueError("第五维需要 14 个不同的算子")
-    u = x.ravel() / (np.linalg.norm(x) + 1e-15)
-    z = np.column_stack([y.ravel() for y in outputs])
-    z -= np.outer(u, u @ z)
-    z -= z.mean(axis=0)
-    z /= np.linalg.norm(z, axis=0) + 1e-15
-    features = (z * math.sqrt(x.size)).reshape(4, -1, 14)
-    noise = rng.standard_normal(features.shape[:2]) * 0.02
+    noise = rng.standard_normal(x.shape) * 0.02
+    folds = audit._cv_fold_indices(x.shape[0] * x.shape[1], 4)
 
-    def score(design, target):
-        width = design.shape[-1]
+    def score(columns, weights):
+        width = len(columns)
         values = []
-        for fold in range(4):
+        for fit, valid in folds:
             # 加入 sqrt(1e-4) I 及相应零目标，避免复用原审计的正规方程求解。
-            xt = np.delete(design, fold, axis=0).reshape(-1, width)
-            yt = np.delete(target, fold, axis=0).ravel()
+            design, target, valid_design, valid_target = audit._fold_local_score_data(
+                x, outputs, weights, noise, fit, valid
+            )
+            xt = design[:, :, columns].reshape(-1, width)
+            yt = target.ravel()
             w = np.linalg.lstsq(np.vstack((xt, 0.01 * np.eye(width))),
                                 np.concatenate((yt, np.zeros(width))), rcond=None)[0]
-            y = target[fold]
-            values.append(1 - np.sum((y - design[fold] @ w) ** 2) / np.sum((y - y.mean()) ** 2))
+            xv = valid_design[:, :, columns].reshape(-1, width)
+            yv = valid_target.ravel()
+            values.append(1 - np.sum((yv - xv @ w) ** 2) / np.sum((yv - yv.mean()) ** 2))
         return float(np.mean(values))
 
     def reading(full, reduced):
         return full, reduced, full - reduced
 
     weights = np.ones(14) / math.sqrt(14)
-    target = features @ weights + noise
-    full = score(features, target)
-    main = {name: reading(full, score(np.delete(features, i, axis=2), target))
+    full = score(list(range(14)), weights)
+    main = {name: reading(full, score([k for k in range(14) if k != i], weights))
             for i, name in enumerate(names)}
     weights[-1] = 0
-    control = features @ weights + noise
-    return main, reading(score(features, control), score(features[:, :, :-1], control))
+    return main, reading(score(list(range(14)), weights), score(list(range(13)), weights))
 
 
 def verify_logged_scores(lines, main, control):

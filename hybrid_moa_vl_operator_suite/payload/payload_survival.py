@@ -92,7 +92,7 @@ def chunk(documents, size, stride=None):
     chunks = []
     for doc, text in enumerate(documents):
         words = text.split()
-        for start in range(0, max(1, len(words) - size + 1), stride):
+        for start in range(0, len(words), stride):
             chunks.append((doc, start, words[start:start + size]))
     return chunks
 
@@ -123,6 +123,12 @@ def score(query, chunks):
 
 def assemble(documents, query_words, *, size=96, top_k=6, budget=None):
     """切块 → 检索 → 取 top-k → 按预算截断，返回进入上下文的词。"""
+    if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
+        raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
+    if budget is not None and (
+        isinstance(budget, bool) or not isinstance(budget, (int, np.integer)) or int(budget) < 0
+    ):
+        raise ValueError(f"budget must be a non-negative integer, got {budget!r}")
     chunks = chunk(documents, size)
     ranking = np.argsort(-score(query_words, chunks))[:top_k]
     budget = size * top_k if budget is None else budget

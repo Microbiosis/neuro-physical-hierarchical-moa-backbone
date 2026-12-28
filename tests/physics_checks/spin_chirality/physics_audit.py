@@ -1909,7 +1909,7 @@ def _check_real_wrapper_procrustes ()->dict :
             ez =np .zeros ((3 ,G ))
             ez [2 ,:]=1.0 
             p_cmp ["axis_L"],p_cmp ["axis_R"]=ez ,ez 
-            p_cmp ["B"]=np .vstack ([np .zeros ((2 ,G )),p ["B"][2 :3 ]])
+            p_cmp ["B"]=np .zeros ((3 ,G ))
         elif rep =="su2_quat4":
             p_cmp ["mass"]=np .zeros (G )
             p_cmp ["theta_R"]=np .zeros (G )

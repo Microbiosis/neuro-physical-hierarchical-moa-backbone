@@ -1074,6 +1074,31 @@ def integrate_local_chunk_backward_numpy(
 # ==============================================================================
 if HAS_TORCH:
 
+    def _history_bytes_for_chunk(
+        x: torch.Tensor,
+        num_groups: int,
+        local_seq_len: int,
+    ) -> int:
+        """Return the exact fast-weight history footprint for one local chunk."""
+        batch, _, d_model = x.shape
+        groups = int(num_groups)
+        group_dim = d_model // groups
+        if x.is_cuda:
+            element_size = 8 if x.dtype == torch.float64 else 4
+            history_steps = int(local_seq_len)
+        else:
+            element_size = 8
+            history_steps = int(local_seq_len) + 1
+        return batch * history_steps * groups * group_dim * group_dim * element_size
+
+    def _check_history_capacity(required_bytes: int, max_history_bytes: Optional[int]) -> None:
+        if max_history_bytes is not None and required_bytes > max_history_bytes:
+            raise ValueError(
+                "fast-weight history requires "
+                f"{required_bytes} bytes, exceeding max_history_bytes={max_history_bytes}; "
+                "reduce the local sequence length/group width or raise the explicit capacity limit"
+            )
+
     def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
         """NumPy 不直接接收 BF16，先升为 FP32，再沿用原来的计算精度。"""
         value = tensor.detach().cpu()
@@ -1528,6 +1553,7 @@ if HAS_TORCH:
             oja_beta_raw: torch.Tensor,
             num_groups: int,
             process_group: Any,
+            sync_param_grads: bool,
         ) -> torch.Tensor:
             B, _, D = x_local.shape
             Dh = D // 2
@@ -1582,6 +1608,7 @@ if HAS_TORCH:
             ctx.process_group = process_group
             ctx.rank = rank
             ctx.world_size = world_size
+            ctx.sync_param_grads = bool(sync_param_grads)
             ctx.param_dtypes = (
                 omega_raw.dtype, gamma_raw.dtype, dt_raw.dtype, lam_raw.dtype,
                 kappa_raw.dtype, oja_eta_raw.dtype, oja_decay_raw.dtype, oja_beta_raw.dtype,
@@ -1637,7 +1664,7 @@ if HAS_TORCH:
                 G, ctx.x_dtype, ctx.param_dtypes,
             )
 
-            if ctx.use_dist:
+            if ctx.use_dist and ctx.sync_param_grads:
                 if ctx.rank > 0:
                     dst = dist.get_global_rank(ctx.process_group, ctx.rank - 1)
                     send_reqs = [
@@ -1645,12 +1672,13 @@ if HAS_TORCH:
                         dist.isend(lp_out.contiguous(), dst=dst, group=ctx.process_group, tag=2002),
                         dist.isend(lw_out.contiguous(), dst=dst, group=ctx.process_group, tag=2003),
                     ]
-                    for r in send_reqs:
-                        r.wait()
+                    if ctx.sync_param_grads:
+                        for req in send_reqs:
+                            req.wait()
                 for pg in (d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be):
                     dist.all_reduce(pg, op=dist.ReduceOp.SUM, group=ctx.process_group)
 
-            return dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be, None, None
+            return dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be, None, None, None
 
     class DistributedSequenceParallelModule(nn.Module):
         """
@@ -1669,17 +1697,21 @@ if HAS_TORCH:
             num_groups: int = 2,
             seed: int = 2026,
             process_group: Any = None,
+            max_history_bytes: Optional[int] = 1 << 30,
         ):
             super().__init__()
             _validate_sequence_geometry(d_model, num_groups)
             if num_ranks < 1:
                 raise ValueError(f"num_ranks must be positive, got {num_ranks}")
+            if max_history_bytes is not None and max_history_bytes <= 0:
+                raise ValueError(f"max_history_bytes must be positive or None, got {max_history_bytes}")
             self.d_model = d_model
             self.dh = d_model // 2
             self.num_ranks = int(num_ranks)
             self.num_groups = int(num_groups)
             self.dg = d_model // num_groups
             self.process_group = process_group
+            self.max_history_bytes = max_history_bytes
 
             rng = np.random.default_rng(seed)
             self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float32)))
@@ -1696,24 +1728,31 @@ if HAS_TORCH:
             x: torch.Tensor,
             process_group: Any = None,
             return_boundaries: bool = False,
+            sync_param_grads: bool = True,
         ):
             pg = self.process_group if process_group is None else process_group
-            if pg is not None and dist is not None and dist.is_available() and dist.is_initialized():
+            use_dist = pg is not None and dist is not None and dist.is_available() and dist.is_initialized()
+            B, L, D = x.shape
+            if not use_dist and L % self.num_ranks != 0:
+                raise ValueError(
+                    f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
+                )
+            local_seq_len = L if use_dist else L // self.num_ranks
+            _check_history_capacity(
+                _history_bytes_for_chunk(x, self.num_groups, local_seq_len),
+                self.max_history_bytes,
+            )
+            if use_dist:
                 y_local, q_term, p_term, w_term = DistributedRingP2PChunkAutogradFn.apply(
                     x,
                     self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw,
                     self.oja_eta_raw, self.oja_decay_raw, self.oja_beta_raw,
-                    self.num_groups, pg,
+                    self.num_groups, pg, sync_param_grads,
                 )
                 if return_boundaries:
                     return y_local, [(q_term, p_term, w_term)]
                 return y_local
 
-            B, L, D = x.shape
-            if L % self.num_ranks != 0:
-                raise ValueError(
-                    f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
-                )
             n_chunks = self.num_ranks
             L_chunk = L // n_chunks
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
@@ -1739,6 +1778,14 @@ if HAS_TORCH:
             if return_boundaries:
                 return y_global, boundaries
             return y_global
+
+        def synchronize_parameter_gradients(self, process_group: Any = None) -> None:
+            pg = self.process_group if process_group is None else process_group
+            if dist is None or not dist.is_initialized() or pg is None:
+                return
+            for param in self.parameters():
+                if param.grad is not None:
+                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=pg)
 else:
     class RingSequenceParallelChunkAutogradFn:
         pass
@@ -1784,15 +1831,19 @@ class DistributedSequenceParallelEngine:
         num_ranks: int = 4,
         num_groups: int = 2,
         seed: int = 2026,
+        max_history_bytes: Optional[int] = 1 << 30,
     ):
         _validate_sequence_geometry(d_model, num_groups)
         if num_ranks < 1:
             raise ValueError(f"num_ranks must be positive, got {num_ranks}")
+        if max_history_bytes is not None and max_history_bytes <= 0:
+            raise ValueError(f"max_history_bytes must be positive or None, got {max_history_bytes}")
         self.d_model = d_model
         self.dh = d_model // 2
         self.num_ranks = num_ranks
         self.num_groups = num_groups
         self.dg = d_model // num_groups
+        self.max_history_bytes = max_history_bytes
 
         rng = np.random.default_rng(seed)
         self.omega_raw = rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float64)
@@ -1833,6 +1884,7 @@ class DistributedSequenceParallelEngine:
             num_ranks=self.num_ranks,
             num_groups=self.num_groups,
             process_group=process_group,
+            max_history_bytes=self.max_history_bytes,
         ).to(dtype=dt)
         with torch.no_grad():
             mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
@@ -1858,6 +1910,13 @@ class DistributedSequenceParallelEngine:
         if L % self.num_ranks != 0:
             raise ValueError(f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}")
         L_chunk = L // self.num_ranks
+        required_history_bytes = B * (L_chunk + 1) * self.num_groups * self.dg * self.dg * 8
+        if self.max_history_bytes is not None and required_history_bytes > self.max_history_bytes:
+            raise ValueError(
+                "fast-weight history requires "
+                f"{required_history_bytes} bytes, exceeding max_history_bytes={self.max_history_bytes}; "
+                "reduce the local sequence length/group width or raise the explicit capacity limit"
+            )
 
         u_global = x64[:, :, : self.dh]
         v_global = x64[:, :, self.dh :]
@@ -1997,7 +2056,7 @@ def model_million_token_sequence_parallelism(
     num_ranks_list: Tuple[int, ...] = (8, 16, 32, 64),
     B: int = 2,
     D: int = 1024,
-    bytes_per_elem: int = 2,  # FP16 / BF16
+    bytes_per_elem: int = 4,  # Boundary states accumulate in FP32 for FP16/BF16 inputs.
     nvlink_bw_gb_s: float = 900.0,  # NVIDIA H100 SXM NVLink 4 bidirectional
     network_bw_gb_s: float = 50.0,  # 400 Gbps RoCEv2 / InfiniBand inter-node
 ) -> List[Dict[str, Any]]:
@@ -2030,8 +2089,16 @@ def model_million_token_sequence_parallelism(
             total_chunk_flops = B * L_chunk * (D * 65.0)
             t_comp_s = total_chunk_flops / (100.0 * 1e12)
 
-            overlap_ratio_nvlink = max(0.0, min(100.0, (1.0 - t_comm_intra_s / t_comp_s) * 100.0))
-            overlap_ratio_network = max(0.0, min(100.0, (1.0 - t_comm_inter_s / t_comp_s) * 100.0))
+            overlap_ratio_nvlink = (
+                max(0.0, min(100.0, (1.0 - t_comm_intra_s / t_comp_s) * 100.0))
+                if t_comp_s > 0.0
+                else 0.0
+            )
+            overlap_ratio_network = (
+                max(0.0, min(100.0, (1.0 - t_comm_inter_s / t_comp_s) * 100.0))
+                if t_comp_s > 0.0
+                else 0.0
+            )
 
             results.append({
                 "L_total": L,

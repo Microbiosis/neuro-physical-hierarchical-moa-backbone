@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+
+from tests.audit.operator_independence_verification import _review_revision
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = "tests/production_audit/"
-ARCHIVE = "docs/operator_independence_2026-12-20.log"
+ARCHIVE = "docs/operator_independence_2026-12-28.log"
 AUDIT = "tests/audit/operator_independence_verification.py"
 GOALS = ["formal/verify_operator_goals.py", "--coverage", "--gates", "--half", "--scores", "--spin"]
 GROUPS = {
@@ -97,6 +99,7 @@ def run(name, args, base, cwd=ROOT, timeout=7200, env=None, python=True):
     info = {"name": name, "code": code, "start": started,
             "seconds": round(time.monotonic() - clock, 2), "head": revision.stdout.strip() or None,
             "args": ["python", "-B", "-u", *args] if python else cmd,
+            "review_revision": _review_revision(),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     meta.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     print(f"{name} 退出码 {code}，用时 {info['seconds']} 秒", flush=True)

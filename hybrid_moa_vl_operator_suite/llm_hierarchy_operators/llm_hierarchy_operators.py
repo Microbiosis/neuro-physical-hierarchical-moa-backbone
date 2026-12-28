@@ -1228,6 +1228,8 @@ if HAS_TORCH:
             self.blocks = nn.ModuleList([LLMHierarchyBlock(cfg, i) for i in range(cfg.n_layers)])
             self.final_norm = RMSNormPositionOp(cfg, positional=False)
             self.head = VocabHeadOp(cfg)
+            if cfg.tie_embeddings:
+                self.head.weight = self.embedding.weight
 
         # -- 空间元数据与优化器配置 ------------------------------------------
         def spaces(self) -> Dict[str, int]:

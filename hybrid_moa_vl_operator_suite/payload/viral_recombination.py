@@ -96,6 +96,11 @@ def initial_world(guard=0.20, seed=0):
 
 
 def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_strength=None):
+    dt_val = float(dt)
+    if not np.isfinite(dt_val) or dt_val < 0.0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    if dt_val == 0.0:
+        return world
     effective_guard_strength = GUARD_STRENGTH if guard_strength is None else guard_strength
     pool, p = world["pool"], world["payload"]
     gain, stealth = traits(pool.alleles)

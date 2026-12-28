@@ -183,7 +183,7 @@ def _check_model_equivalence(cfg: LLMHierarchyConfig) -> Dict[str, float]:
     worst = _rel_err(model.embedding.weight.grad.numpy(), embed_ref)
     worst = max(worst, _rel_err(model.final_norm.gamma.grad.numpy(), grads["final_gamma"]))
     if cfg.tie_embeddings:
-        worst = max(worst, _rel_err(model.head.weight.grad.numpy(), grads["lm_head"]))
+        worst = max(worst, _rel_err(model.head.weight.grad.numpy(), embed_ref))
     for i, blk in enumerate(model.blocks):
         for key in blk.numpy_params():
             g = _block_grad(blk, key)

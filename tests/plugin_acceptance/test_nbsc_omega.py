@@ -28,6 +28,16 @@ from hybrid_moa_vl_operator_suite.nbsc_omega_operator.nbsc_omega_operator import
     NBSCOperator, NBSCOutput, NBSCState)
 
 
+def gradient_report(op, required=None):
+    named = dict(op.named_parameters())
+    got = {n: float(p.grad.abs().max()) for n, p in named.items() if p.grad is not None}
+    expected = set(named) if required is None else set(required)
+    missing = sorted(expected - set(got))
+    assert not missing, f"参数梯度覆盖不全: {missing}"
+    assert all(torch.isfinite(named[name].grad).all() for name in expected)
+    return got
+
+
 def _op(segments: int = 4):
     return NBSCOperator(segments=segments)
 
@@ -75,6 +85,7 @@ def main() -> int:
             st = out.state
         assert spikes == 0, f"无驱动却产生 {spikes} 个脉冲"
         assert torch.all(st.angle == 0), "无驱动却有关节运动"
+        assert torch.all(out.joint_torque == 0), "无驱动却存在外力矩"
         return "100 步零脉冲、零运动"
 
     results.append(check("2. 无驱动时完全静默", t2))
@@ -136,8 +147,7 @@ def main() -> int:
             out = op(st, drive, load)
             st = out.state
         out.joint_torque.abs().sum().backward()
-        got = {n: float(p.grad.abs().max()) for n, p in op.named_parameters()
-               if p.grad is not None}
+        got = gradient_report(op, required=("weight_logits", "stdp_logits", "force_logits"))
         # STDP 只调制突触权重，不经采样概率，因此对 joint_torque 必须有梯度
         assert "stdp_logits" in got, "stdp_logits 未接进计算图"
         assert got["stdp_logits"] > 0, "stdp_logits 梯度为 0"

@@ -69,6 +69,7 @@ class QuantumResourcePhasingConfig:
     reliability_eps: float = 1e-8
     rms_norm_eps: float = 1e-6
     mixing_mode: Literal["causal", "full"] = "causal"
+    attention_chunk_size: int = 256
 
     def __post_init__(self) -> None:
         if self.d_model <= 0 or self.n_heads <= 0:
@@ -84,6 +85,10 @@ class QuantumResourcePhasingConfig:
         if self.mixing_mode not in ("causal", "full"):
             raise ValueError(
                 f"mixing_mode must be 'causal' or 'full', got {self.mixing_mode!r}"
+            )
+        if self.attention_chunk_size <= 0:
+            raise ValueError(
+                f"attention_chunk_size must be positive, got {self.attention_chunk_size}"
             )
 
 
@@ -1141,33 +1146,52 @@ if HAS_TORCH:
 
             acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
             indices = torch.arange(seq_len, device=x.device, dtype=torch.long)
-            dt = indices[:, None] - indices[None, :]
-            effective_dt = dt.clamp(min=0) if self.config.mixing_mode == "causal" else dt.abs()
-            effective_dt = effective_dt.to(acc_dtype)
             pair_lambda = F.softplus(self.pair_lambda.to(acc_dtype)).view(1, self.n_heads, 1, 1)
             pair_gamma = F.softplus(self.pair_gamma.to(acc_dtype)).view(1, self.n_heads, 1, 1)
-            pair_bias = (
-                pair_gamma
-                / torch.sqrt(
-                    self.config.pair_distance_delta
-                    + pair_lambda * effective_dt.view(1, 1, seq_len, seq_len) ** 2
-                )
-            ).to(x.dtype)
 
             token_reliability = reliability.mean(dim=-1)
 
-            scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_head ** -0.5)
-            scores = scores + pair_bias
-            scores = scores + torch.log(
-                token_reliability.clamp_min(0.0) + self.config.reliability_eps
-            )[:, None, None, :]
-            if self.config.mixing_mode == "causal":
-                causal_mask = dt >= 0
-                scores = scores.masked_fill(
-                    ~causal_mask.view(1, 1, seq_len, seq_len), float("-inf")
+            chunk_size = min(self.config.attention_chunk_size, seq_len)
+            context_chunks = []
+            entropy_sum = torch.zeros((), device=x.device, dtype=torch.float32)
+            use_checkpoint = (
+                seq_len > chunk_size
+                and torch.is_grad_enabled()
+                and any(
+                    tensor.requires_grad
+                    for tensor in (q, k, v, token_reliability, pair_lambda, pair_gamma)
                 )
-            attention = F.softmax(scores, dim=-1)
-            pair_context = torch.matmul(attention, v)
+            )
+            for start in range(0, seq_len, chunk_size):
+                end = min(start + chunk_size, seq_len)
+                q_chunk = q[:, :, start:end, :]
+                if use_checkpoint:
+                    context_chunk, chunk_entropy = torch.utils.checkpoint.checkpoint(
+                        self._pair_attention_chunk,
+                        q_chunk,
+                        k,
+                        v,
+                        token_reliability,
+                        pair_lambda,
+                        pair_gamma,
+                        start,
+                        end,
+                        use_reentrant=False,
+                    )
+                else:
+                    context_chunk, chunk_entropy = self._pair_attention_chunk(
+                        q_chunk,
+                        k,
+                        v,
+                        token_reliability,
+                        pair_lambda,
+                        pair_gamma,
+                        start,
+                        end,
+                    )
+                context_chunks.append(context_chunk)
+                entropy_sum = entropy_sum + chunk_entropy.detach().to(torch.float32)
+            pair_context = torch.cat(context_chunks, dim=2)
             pair_context = pair_context.transpose(1, 2).contiguous().view(
                 batch, seq_len, d_model
             )
@@ -1187,12 +1211,54 @@ if HAS_TORCH:
                     "mean_dqi_reliability": float(reliability.mean().item()),
                     "mean_lambda_eff": float(lambda_eff.mean().item()),
                     "mean_pair_attention_entropy": float(
-                        (-(attention.float().clamp_min(1e-12)
-                           * attention.float().clamp_min(1e-12).log())
-                         .sum(dim=-1).mean()).item()
+                        (entropy_sum / (batch * self.n_heads * seq_len)).item()
                     ),
                 }
             return out, diagnostics
+
+        def _pair_attention_chunk(
+            self,
+            q_chunk: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            token_reliability: torch.Tensor,
+            pair_lambda: torch.Tensor,
+            pair_gamma: torch.Tensor,
+            start: int,
+            end: int,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            seq_len = k.shape[2]
+            query_indices = torch.arange(start, end, device=q_chunk.device, dtype=torch.long)
+            key_indices = torch.arange(seq_len, device=q_chunk.device, dtype=torch.long)
+            dt = query_indices[:, None] - key_indices[None, :]
+            effective_dt = dt.clamp(min=0) if self.config.mixing_mode == "causal" else dt.abs()
+            acc_dtype = torch.float64 if q_chunk.dtype == torch.float64 else torch.float32
+            effective_dt = effective_dt.to(acc_dtype)
+            pair_bias = (
+                pair_gamma
+                / torch.sqrt(
+                    self.config.pair_distance_delta
+                    + pair_lambda * effective_dt.view(1, 1, end - start, seq_len) ** 2
+                )
+            ).to(q_chunk.dtype)
+
+            scores = torch.matmul(q_chunk, k.transpose(-2, -1)) * (self.d_head ** -0.5)
+            scores = scores + pair_bias
+            scores = scores + torch.log(
+                token_reliability.clamp_min(0.0) + self.config.reliability_eps
+            )[:, None, None, :]
+            if self.config.mixing_mode == "causal":
+                scores = scores.masked_fill(
+                    (dt < 0).view(1, 1, end - start, seq_len), float("-inf")
+                )
+            attention = F.softmax(scores, dim=-1)
+            context = torch.matmul(attention, v)
+            with torch.no_grad():
+                entropy = -(
+                    attention.float().clamp_min(1e-12)
+                    * attention.float().clamp_min(1e-12).log()
+                ).sum()
+            return context, entropy
 
 
     def _rodrigues_rotate_torch(

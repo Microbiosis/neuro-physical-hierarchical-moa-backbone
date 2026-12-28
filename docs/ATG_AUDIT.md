@@ -130,7 +130,7 @@ flowchart LR
 | `b3_logits`（A7，**已修**） | 原只取 `streams[0]` → 现 3 通道分块 `B_3` | `1/6` → **`4/6`**（满 `B_3` 维数） | 奇异值 `[0.4485, 0.2789, 0.2069, 0.2058, 3.80e-16, 1.09e-16]` | 消除虚部单标量塌缩，实/虚对称 |
 | 蝶形 / `SNNLNN`（A8，**已修**） | 默认 `butterfly_logits = ln(3)` | 支路秩 `1` → **满秩 `6/8/16/32`** | `ds_error = 1.11e-16` | 打破 `c=0.5` 对称锁死 |
 | `WPDU` 读出初始化（A8，**已修**） | `linspace(0.5, -0.5, 3)` | 移出双随机列和零空间 | 首步梯度 `~3e-22` → **`0.093–0.435`** | 恢复 `m_static`/`m_dyn_proj` 首步梯度 |
-| `CrossModalSemigroupLayer`（A8，**已修默认初值**） | `mix_logit` 默认 `ln(3)` | 秩 `8` → **秩 `16`** | 差模增益 `0.0 → 0.5`；`D` 离散步独立于 `dt`（`test_r09` 契约） | 已区分“离散混合”与“连续半群” |
+| `CrossModalSemigroupLayer`（A8，**已修默认初值**） | `mix_logit` 默认 `ln(3)` | 秩 `8` → **秩 `16`** | 差模增益 `0.0 → 0.5`；`D` 离散步独立于 `dt`（`test_r09` 契约） | 已区分“离散混合”与“连续半群”；整层复合律仅在两侧生成元相同（含零）时成立，单侧生成元作为负对照 |
 
 ---
 
@@ -160,7 +160,7 @@ flowchart LR
 | **A5** | 高 | `nbsc_omega_operator.py` | 5 个状态字段漏检批量形状（4 个静默串扰，1 个晚报错） | **已修复**（17/17 字段统一入口校验，传 `[:1]` 均抛 `ValueError`） |
 | **A6** | 中高 | `riemannian_msa_diagnostics.py` | 欧氏投影丢舒尔补项，剪切合同变换 `0.0 → 0.29289` | **已修复**（改为 `im(G1+G2)` 联合核矩阵束广义特征值求解，`partial_shear` `0.29289 → 2.22e-16`） |
 | **A7** | 高 | `compositional_synergy_operator.py` | `streams=[psi, psi.conj(), psi]` 只取 `[0]`，6 个 `b3_logits` 退化为 1/6 虚部标量 | **已修复**（NumPy/PyTorch 统一改为 3 通道分块 `B_3` 双随机混合，`b3_logits` 雅可比有效秩 `1/6 → 4/6`，达 `B_3` 凸多胞体固有维数 `(3-1)²=4`） |
-| **A8** | 中 | `compositional_synergy`、`snn_lnn`、`cross_modal_semigroup`、`schrodinger_wpdu` | 全零蝶形秩 1；`WPDU` 均匀读出梯度 `~1e-22`；`mix_logit=0` 丢差模及离散 `D` 不满足半群复合律 | **已修复**（蝶形/液态默认秩 `2/1/1/1 → 6/8/16/32`；`WPDU` 首步梯度 `~3e-22 → 0.093–0.435`；`CrossModalSemigroupConfig` 新增 `mix_mode="discrete"\|"continuous"`，默认 `"discrete"` 保 `test_r09`，`"continuous"` 严格满足 `dt=0` 恒等误差 `0.0` 与 `D(0.25)D(0.5)=D(0.75)` 复合误差 `<1e-15`） |
+| **A8** | 中 | `compositional_synergy`、`snn_lnn`、`cross_modal_semigroup`、`schrodinger_wpdu` | 全零蝶形秩 1；`WPDU` 均匀读出梯度 `~1e-22`；`mix_logit=0` 丢差模及离散 `D` 不满足半群复合律 | **已修复**（蝶形/液态默认秩 `2/1/1/1 → 6/8/16/32`；`WPDU` 首步梯度 `~3e-22 → 0.093–0.435`；`CrossModalSemigroupConfig` 新增 `mix_mode="discrete"\|"continuous"`，默认 `"discrete"` 保 `test_r09`，`"continuous"` 在两侧生成元相同（含零）时满足 `dt=0` 恒等与 `D(0.25)D(0.5)=D(0.75)` 复合误差 `<1e-15`；单侧生成元作为负对照） |
 | **A9** | 中 | `physical_wave_dynamics`、`high_order_pde_ode`、`adaptive_checkpointed_adjoint`、`hybrid_interleaved`、`compositional_synergy` | `_infer_2d_grid_shape` 因数跳变；块内非因果；`kraus` 单支路 `K_0 psi` | **已处理**（3 个 2D PDE 模块支持显式 `grid_shape=(Hs, Ws)`；`HybridInterleavedBlock` 显式暴露 `is_block_causal=True` / `is_intra_block_causal=False` 并说明下三角幺正必为对角阵；`CompositionalSynergyBlock._open_channel` 文档明确 `rho` 对全 `r_K` 求和而纯态返回收缩主支路 `K_0 ψ`） |
 | **A10** | 中 | `payload/payload_core.py` | `shannon` 负值 `NaN`、`saturate` 除零、`bisect` 无校验、`random_graph` 孤立点 | **已修复**（补齐非负/正半饱和/括区间校验与连通分量最小桥边修复） |
 | **A11** | 高 | `payload/viral_spatial.py`（及下游 `viral_channels.py`） | 硬编码 `HOSTS=32` 崩溃；未知 `mode` 静默落入 `broadcast` | **已修复**（可变 `hosts`、非空方阵校验、`mode` 白名单） |
@@ -281,8 +281,8 @@ flowchart LR
 - 全部 **8/8** `payload/* --check` 自检（`viral_host_operator` 9/9、`viral_ecology` 5/5、`viral_lineage` 6/6、`viral_recombination` 3/3、`viral_spatial` 3/3、`viral_spatial --threshold` 3/3、`viral_channels` 4/4、`payload_survival` 4/4）：全部退出码 **`0`**。
 - `fock.check_canonical(4)`、`fock.check_pauli(4)`（残差 `0.0`）及有效 `ks_mps.xi_from_corr`：退出码 **`0`**。
 - `moa_triton_kernels.run_triton_kernel_verification()`：通过（`fp64` 误差 `≤2.66e-15`，`fp32` 误差 `≤1.91e-06`）。
-- `python -B -m hybrid_moa_vl_operator_suite.audit.operator_independence_verification` → 已生成并随 A8/A9/A15 收口刷新 [operator_independence_2026-12-23.log](operator_independence_2026-12-23.log)（退出码 **`0`**，`[SOURCE SHA256] c73eaa9c6b32f3942fe0775230456cfd93cd9bc8c42e41400912a1519edc6c8b`，52/52 隔离通过、维度 II/III 秩 `14/14`、维度 IV 非对角 `0.00e+00`、维度 V 四折 `R²=0.99972508`）。
-- `python -B -m hybrid_moa_vl_operator_suite.audit.operator_independence_verification --check-log docs/operator_independence_2026-12-23.log`：退出码 **`0`**（`隔离记录与当前源码一致，共 52 项`）。旧归档 `docs/operator_independence_2026-12-21.log` 保留作历史基准，未改动。
+- `python -B -m tests.audit.operator_independence_verification` → 当前归档为 [operator_independence_2026-12-28.log](operator_independence_2026-12-28.log)（38/38 隔离通过、维度 II/III 秩 `14/14`、维度 IV 非对角 `0.00e+00`、维度 V 四折 `R²=0.99971697`）。
+- `python -B -m tests.audit.operator_independence_verification --check-log docs/operator_independence_2026-12-28.log`：用于核对当前源码、38 模块清单与隔离方式。`operator_independence_2026-12-23.log` 及更早归档保留为历史参考。
 
 ### 6.2 仍未覆盖的工程边界
 

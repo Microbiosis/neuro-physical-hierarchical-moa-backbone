@@ -610,6 +610,90 @@ def _suite_revision() -> str:
     return digest.hexdigest()
 
 
+def _review_revision(root: Path | None = None) -> str:
+    """Hash review/audit scripts separately from operator sources."""
+    base = Path(__file__).resolve().parent if root is None else Path(root)
+    digest = hashlib.sha256()
+    for source in sorted(base.rglob("*.py"), key=lambda p: p.relative_to(base).as_posix()):
+        digest.update(source.relative_to(base).as_posix().encode("utf-8") + b"\0")
+        digest.update(source.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+def _cv_fold_indices(n_samples: int, n_folds: int = 4) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Return contiguous validation folds and their disjoint training complements."""
+    if n_folds < 2 or n_samples < n_folds:
+        raise ValueError("cross-validation needs at least two non-empty folds")
+    folds = []
+    for valid in np.array_split(np.arange(n_samples), n_folds):
+        fit = np.setdiff1d(np.arange(n_samples), valid, assume_unique=True)
+        folds.append((fit, valid))
+    return folds
+
+
+def _fold_local_design(
+    x: np.ndarray,
+    outputs: List[np.ndarray],
+    fit: np.ndarray,
+    valid: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build operator features using only training-fold normalization statistics."""
+    x_samples = np.asarray(x, dtype=np.float64).reshape(-1, x.shape[-1])
+    if x_samples.shape[0] != len(fit) + len(valid):
+        raise ValueError("fold indices do not cover the sample axis")
+    output_samples = [np.asarray(output, dtype=np.float64).reshape(x_samples.shape) for output in outputs]
+    unit_x = x_samples / (np.linalg.norm(x_samples, axis=1, keepdims=True) + 1e-15)
+
+    def residual(output: np.ndarray, indices: np.ndarray) -> np.ndarray:
+        selected = output[indices]
+        direction = unit_x[indices]
+        return selected - np.sum(selected * direction, axis=1, keepdims=True) * direction
+
+    fit_columns = []
+    valid_columns = []
+    for output in output_samples:
+        fit_residual = residual(output, fit)
+        center = float(fit_residual.mean())
+        scale = float(np.linalg.norm(fit_residual - center)) + 1e-15
+        fit_columns.append((fit_residual - center) / scale)
+        valid_columns.append((residual(output, valid) - center) / scale)
+
+    feature_scale = math.sqrt(len(fit) * x_samples.shape[1])
+    fit_design = (np.stack(fit_columns, axis=-1) * feature_scale).reshape(
+        len(fit), x_samples.shape[1], len(outputs)
+    )
+    valid_design = (np.stack(valid_columns, axis=-1) * feature_scale).reshape(
+        len(valid), x_samples.shape[1], len(outputs)
+    )
+    return fit_design, valid_design
+
+
+def _fold_local_score_data(
+    x: np.ndarray,
+    outputs: List[np.ndarray],
+    weights: np.ndarray,
+    noise: np.ndarray,
+    fit: np.ndarray,
+    valid: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return fold-local full-feature designs and their synthetic targets."""
+    fit_design, valid_design = _fold_local_design(x, outputs, fit, valid)
+    noise_array = np.asarray(noise, dtype=np.float64)
+    sample_count = len(fit) + len(valid)
+    if noise_array.size == sample_count * fit_design.shape[1]:
+        noise_samples = noise_array.reshape(sample_count, fit_design.shape[1])
+    elif noise_array.size == sample_count:
+        noise_samples = noise_array.reshape(sample_count, 1)
+    else:
+        raise ValueError("noise sample axis does not match the fold indices")
+    if noise_samples.shape[0] != len(fit) + len(valid):
+        raise ValueError("noise sample axis does not match the fold indices")
+    weight_array = np.asarray(weights, dtype=np.float64)
+    fit_target = np.einsum("ndm,m->nd", fit_design, weight_array) + noise_samples[fit]
+    valid_target = np.einsum("ndm,m->nd", valid_design, weight_array) + noise_samples[valid]
+    return fit_design, fit_target, valid_design, valid_target
+
+
 def _validate_isolation_log(lines, revision: str, expected: Tuple[str, ...]) -> bool:
     """核对全通过记录。路径顺序可变，重复、漏项、未知验证方式和跳过均不能通过。"""
     versions = []
@@ -906,35 +990,30 @@ def run_five_dimensional_operator_independence_verification() -> None:
     print("\n[Dimension V] 合成目标的四折特征恢复试验（逐路删除）")
     print("-" * 98)
     N_cv = B * L
-    F_3d = (F_unit * math.sqrt(F_unit.shape[0])).reshape(B, L, D, M)
-    X_design = F_3d.reshape(N_cv, D, M)
-
     true_w = np.ones((M,), dtype=np.float64) / math.sqrt(M)
     noise = rng.standard_normal((N_cv, D)) * 0.02
-    target = np.einsum("ndm,m->nd", X_design, true_w) + noise
+    folds = _cv_fold_indices(N_cv, 4)
 
-    def cv_r2(feature_tensor: np.ndarray, y: np.ndarray) -> float:
-        n_folds = 4
-        fsize = N_cv // n_folds
+    def cv_r2(columns: List[int], weights: np.ndarray) -> float:
         r2s: List[float] = []
-        for fold in range(n_folds):
-            v0, v1 = fold * fsize, (fold + 1) * fsize
-            va = np.arange(v0, v1)
-            tr = np.concatenate([np.arange(0, v0), np.arange(v1, N_cv)])
-            X_tr = feature_tensor[tr].reshape(-1, feature_tensor.shape[-1])
-            Y_tr = y[tr].reshape(-1, 1)
-            X_va = feature_tensor[va].reshape(-1, feature_tensor.shape[-1])
-            Y_va = y[va].reshape(-1, 1)
+        for fit, valid in folds:
+            fit_design, fit_target, valid_design, valid_target = _fold_local_score_data(
+                x_probe, outputs, weights, noise, fit, valid
+            )
+            X_tr = fit_design[:, :, columns].reshape(-1, len(columns))
+            Y_tr = fit_target.reshape(-1, 1)
+            X_va = valid_design[:, :, columns].reshape(-1, len(columns))
+            Y_va = valid_target.reshape(-1, 1)
             w_hat = np.linalg.solve(X_tr.T @ X_tr + 1e-4 * np.eye(X_tr.shape[-1]), X_tr.T @ Y_tr)
             pred = X_va @ w_hat
             r2s.append(1.0 - float(np.sum((Y_va - pred) ** 2) / np.sum((Y_va - np.mean(Y_va)) ** 2)))
         return float(np.mean(r2s))
 
-    r2_full = cv_r2(X_design, target)
+    r2_full = cv_r2(list(range(M)), true_w)
     print(f"   合成目标的完整模型四折 R2 = {r2_full:.8f}")
     for i, name in enumerate(DOMAIN_OPERATOR_NAMES):
         keep_cols = [k for k in range(M) if k != i]
-        r2_looo = cv_r2(X_design[:, :, keep_cols], target)
+        r2_looo = cv_r2(keep_cols, true_w)
         delta_r2 = r2_full - r2_looo
         print(
             f"   删除 [{name:27s}] | R2={r2_looo:.8f} "
@@ -945,9 +1024,8 @@ def run_five_dimensional_operator_independence_verification() -> None:
     # 仅改变合成标签第 14 路的权重，保留原始噪声、特征、其余权重和分折。
     control_w = true_w.copy()
     control_w[-1] = 0.0
-    control = np.einsum("ndm,m->nd", X_design, control_w) + noise
-    control_full = cv_r2(X_design, control)
-    control_reduced = cv_r2(X_design[:, :, :-1], control)
+    control_full = cv_r2(list(range(M)), control_w)
+    control_reduced = cv_r2(list(range(M - 1)), control_w)
     control_drop = control_full - control_reduced
     print(f"   负对照（第 14 路权重为零）R2={control_full:.8f} | 删除后 R2={control_reduced:.8f} "
           f"| Delta R2 = {control_drop:+.8e}")
