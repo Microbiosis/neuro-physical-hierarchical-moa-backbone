@@ -1482,7 +1482,7 @@
       "finding": "两份现有归档都无法通过隔离方式校验 / 12 月 20 日和 21 日的归档文件均存在。两条检查路径分别以 2 和 1 退出，均指出自旋模块隔离方式与分组不符。现有证据不能把失败归因于日期。",
       "source": "审查入口 16–23 / 归档 16",
       "regression_test": "tests/test_b9_acceptance_regressions.py",
-      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 7904e1bd4c9e845cec78f9fc658d4664c8d669d80424ee2df403cc22c40bdd95，文件 SHA256 4a695cbb0b7201fc740137b38023e95b126659da44d054e4b3bd2d989c51c876）；B9/B11 回归、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、check_operator_coverage --archive（0 反例）与 Lean verify_operator_goals --archive（通过）均通过"
+      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 c906e5737b363520576cd0393ae9e123f26eaf8a9424eb77b341217a6828bbfe，文件 SHA256 fb1fbed6794432e752ed113237413cc72975d92462defd03d39d0ab0020e9ee5）；B9/B11 回归、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、check_operator_coverage --archive（0 反例）与 Lean verify_operator_goals --archive（通过）均通过"
     },
     {
       "id": "115",

@@ -13,8 +13,11 @@ r_e(q)  = k_e · q_src · 饱和(q_cat) / (1 + q_inh)
 g_e(q)  = tanh(γ·Σ_{s∈M_e} frac_s) 或常数
 ```
 
-`converged=True` 只表示投影映射 `G` 已不动；原动力学场是否平衡由
-`ViralHostOperator.last_unprojected_residual`（`max(abs(dt·F(q)))`）单独报告。
+`converged=True` 只表示投影映射 `G` 已不动；`ViralHostOperator` 分别通过
+`last_dynamics_increment_norm`（兼旧名 `last_unprojected_residual`，即 `max(abs(dt·F(q)))`）、
+`last_projection_residual`（`max(abs(G(q) - q))`）、
+`last_implicit_residual`（`max(abs(G(q_out) - q_out))`）和
+`last_converged` 报告动力学增量、投影残差、隐式方程残差与收敛状态。
 
 三件事让它区别于普通循环层：
 

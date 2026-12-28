@@ -323,6 +323,38 @@ class NBSCOperator(_NBSC_MODULE_BASE):
                               ("send_gate", send_gate), ("receive_gate", receive_gate)):
             if tensor is not None and tensor.dtype != dtype:
                 raise TypeError(f"{label} dtype {tensor.dtype} does not match state dtype {dtype}")
+        for label, tensor in (
+            ("drive", drive),
+            ("load", load),
+            ("state.voltage", state.voltage),
+            ("state.payload_history", history),
+            ("state.utilization", state.utilization),
+            ("state.resource", state.resource),
+            ("state.synaptic_current", state.synaptic_current),
+            ("state.pre_trace", state.pre_trace),
+            ("state.post_trace", state.post_trace),
+            ("state.plasticity", state.plasticity),
+            ("state.activation", state.activation),
+            ("state.reflex_activation", reflex_activation),
+            ("state.angle", state.angle),
+            ("state.velocity", state.velocity),
+            ("state.fiber_reference", state.fiber_reference),
+            ("state.return_difference", state.return_difference),
+            ("state.return_power", state.return_power),
+            ("send_gate", send_gate),
+            ("receive_gate", receive_gate),
+        ):
+            if tensor is not None and not torch.isfinite(tensor).all():
+                raise ValueError(f"{label} must contain only finite values")
+        for label, tensor in (
+            ("spike_uniform", spike_uniform),
+            ("release_uniform", release_uniform),
+        ):
+            if tensor is not None:
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(f"{label} must contain only finite values")
+                if bool(((tensor < 0.0) | (tensor > 1.0)).any()):
+                    raise ValueError(f"{label} entries must lie in [0, 1]")
 
         # Arrival uses the stored transmission gain. Synaptic efficacy is local.
         payload = history[:, self.arrival_index]

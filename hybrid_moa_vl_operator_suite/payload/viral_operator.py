@@ -113,6 +113,9 @@ class ViralHostOperator:
         self.capacity_target = CAPACITY_TARGET
         self._last_unconverged = 0
         self._last_unprojected_residual = 0.0
+        self._last_projection_residual = 0.0
+        self._last_implicit_residual = 0.0
+        self._last_converged = True
         self._build_arrays()
 
     def _build_arrays(self):
@@ -232,10 +235,15 @@ class ViralHostOperator:
             np.maximum(gq, 0.0, out=gq)
             np.subtract(gq, q, out=delta)
             if np.abs(delta).max() < self.tolerance:
+                proj_res = float(np.max(np.abs(delta)))
                 residual = self._flux(gq, rates, coupling, self.propagation, isolated)
                 if dt != 1.0:
                     residual *= dt
+                implicit_res = float(np.max(np.abs(np.maximum(state + residual, 0.0) - gq)))
                 self._last_unprojected_residual = float(np.max(np.abs(residual)))
+                self._last_projection_residual = proj_res
+                self._last_implicit_residual = implicit_res
+                self._last_converged = True
                 return gq, True
             np.add(q, self.damping * delta, out=q)
         delta = self._flux(q, rates, coupling, self.propagation, isolated)
@@ -243,10 +251,15 @@ class ViralHostOperator:
             delta *= dt
         np.add(state, delta, out=gq)
         np.maximum(gq, 0.0, out=gq)
+        proj_res = float(np.max(np.abs(gq - q)))
         residual = self._flux(gq, rates, coupling, self.propagation, isolated)
         if dt != 1.0:
             residual *= dt
+        implicit_res = float(np.max(np.abs(np.maximum(state + residual, 0.0) - gq)))
         self._last_unprojected_residual = float(np.max(np.abs(residual)))
+        self._last_projection_residual = proj_res
+        self._last_implicit_residual = implicit_res
+        self._last_converged = False
         return gq, False
 
     __call__ = forward
@@ -374,8 +387,28 @@ class ViralHostOperator:
 
     @property
     def last_unprojected_residual(self):
-        """max(abs(dt*flux(q))) at the last returned projected solution."""
+        """max(abs(dt*flux(q))) at the last returned projected solution (dynamics increment norm)."""
         return self._last_unprojected_residual
+
+    @property
+    def last_dynamics_increment_norm(self):
+        """Alias for ``max(abs(dt*flux(q)))`` at the last returned state."""
+        return self._last_unprojected_residual
+
+    @property
+    def last_projection_residual(self):
+        """``max(abs(G(q) - q))`` at the last fixed-point iteration."""
+        return self._last_projection_residual
+
+    @property
+    def last_implicit_residual(self):
+        """``max(abs(G(q_out) - q_out))`` of the returned projected state."""
+        return self._last_implicit_residual
+
+    @property
+    def last_converged(self):
+        """Whether the last ``forward()`` call converged within ``tolerance``."""
+        return self._last_converged
 
 
 __all__ = [

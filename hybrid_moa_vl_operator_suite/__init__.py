@@ -28,12 +28,16 @@ from typing import Dict, List, Optional, Tuple
 
 _MISSING = object()
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
-os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 _OPTIONAL_EXTERNAL_DEPS = {"torch", "triton", "scipy"}
 _CLI_ONLY_SYMBOLS = {"main"}
 _SKIP_MODULE_ALIASES = {"torch", "nn", "F", "np", "HAS_NUMBA", "HAS_TRITON", "LN2", "SSA_FORWARD_IR_SPEC"}
+_CANONICAL_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "ViralHostOperator": ("payload.viral_operator", "payload.viral_operator"),
+    "Edge": ("payload.viral_operator", "payload.viral_operator"),
+}
 _LOADED_MODULES: Dict[str, ModuleType] = {}
 _SYMBOL_TO_MODULE: Optional[Dict[str, Tuple[str, str]]] = None
+_AMBIGUOUS_EXPORTS: Optional[Dict[str, Tuple[str, ...]]] = None
 _CACHED_ALL: Optional[List[str]] = None
 
 
@@ -176,15 +180,18 @@ def _ast_module_exports(path: str, *, exclude_version: bool = False) -> Tuple[Li
     return discovered, sim_methods
 
 
-def _ensure_symbol_index() -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+def _ensure_symbol_index() -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, ...]], List[str]]:
     """Lazily build the AST-based symbol -> module index without importing submodules."""
-    global _SYMBOL_TO_MODULE, _CACHED_ALL
-    if _SYMBOL_TO_MODULE is not None and _CACHED_ALL is not None:
-        return _SYMBOL_TO_MODULE, _CACHED_ALL
+    global _SYMBOL_TO_MODULE, _AMBIGUOUS_EXPORTS, _CACHED_ALL
+    if (
+        _SYMBOL_TO_MODULE is not None
+        and _AMBIGUOUS_EXPORTS is not None
+        and _CACHED_ALL is not None
+    ):
+        return _SYMBOL_TO_MODULE, _AMBIGUOUS_EXPORTS, _CACHED_ALL
 
-    index: Dict[str, Tuple[str, str]] = {}
-    all_names: List[str] = []
-    seen: set[str] = set()
+    candidates: Dict[str, List[Tuple[str, str]]] = {}
+    order: List[str] = []
     for subpkg_name, _leaf_name, rel_mod_path in _discover_leaf_modules():
         if subpkg_name == "spin_chirality":
             init_path = os.path.join(_PKG_DIR, "spin_chirality", "__init__.py")
@@ -197,33 +204,52 @@ def _ensure_symbol_index() -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
             syms, sim_methods = _ast_module_exports(leaf_path)
             source_rel = rel_mod_path
 
-        for sym in syms:
-            if sym in _SKIP_MODULE_ALIASES or sym in seen:
+        for sym in (*syms, *sim_methods):
+            if sym in _SKIP_MODULE_ALIASES:
                 continue
-            seen.add(sym)
-            index[sym] = (source_rel, rel_mod_path)
+            target = (rel_mod_path, rel_mod_path) if sym in sim_methods and sym not in syms else (source_rel, rel_mod_path)
+            bucket = candidates.get(sym)
+            if bucket is None:
+                candidates[sym] = [target]
+                order.append(sym)
+            elif target not in bucket:
+                bucket.append(target)
+
+    index: Dict[str, Tuple[str, str]] = {}
+    ambiguous: Dict[str, Tuple[str, ...]] = {}
+    all_names: List[str] = []
+    for sym in order:
+        owners = candidates[sym]
+        if sym in _CANONICAL_EXPORTS:
+            index[sym] = _CANONICAL_EXPORTS[sym]
             all_names.append(sym)
-        for m_name in sim_methods:
-            if m_name in seen:
-                continue
-            seen.add(m_name)
-            index[m_name] = (rel_mod_path, rel_mod_path)
-            all_names.append(m_name)
+        elif len(owners) == 1:
+            index[sym] = owners[0]
+            all_names.append(sym)
+        else:
+            ambiguous[sym] = tuple(sorted({src for src, _ in owners}))
 
     _SYMBOL_TO_MODULE = index
+    _AMBIGUOUS_EXPORTS = ambiguous
     _CACHED_ALL = all_names
-    return index, all_names
+    return index, ambiguous, all_names
 
 
 def __getattr__(name: str) -> object:
     """PEP 562 lazy lookup for `__all__` and exported operator symbols."""
     if name == "__all__":
-        _, all_names = _ensure_symbol_index()
+        _, _, all_names = _ensure_symbol_index()
         return list(all_names)
     if name.startswith("_") or name in _CLI_ONLY_SYMBOLS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    index, _ = _ensure_symbol_index()
+    index, ambiguous, _ = _ensure_symbol_index()
+    if name in ambiguous:
+        owners = ", ".join(ambiguous[name])
+        raise AttributeError(
+            f"Ambiguous top-level symbol {name!r} is exported by multiple modules "
+            f"({owners}); import it explicitly from the desired submodule."
+        )
     entry = index.get(name)
     if entry is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -259,5 +285,5 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> List[str]:
-    _, all_names = _ensure_symbol_index()
+    _, _, all_names = _ensure_symbol_index()
     return sorted(set(globals().keys()) | set(all_names))
