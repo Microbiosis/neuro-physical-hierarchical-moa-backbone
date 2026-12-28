@@ -256,6 +256,7 @@ python -B tests/production_audit/inventory.py --minimal
 | [docs/ATG_AUDIT.md](docs/ATG_AUDIT.md) | 算术张量几何（ATG）审计、端口切分分析与 A1–A16 修复记录 |
 | [docs/VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md) | 逐算子验证矩阵、实测数值与解析模型区分 |
 | [docs/OPERATOR_ISSUES.md](docs/OPERATOR_ISSUES.md) | 历史算子问题、修复与 Lean 验收条目 |
+| [docs/OPERATOR_REMEDIATION_PLAN.md](docs/OPERATOR_REMEDIATION_PLAN.md) | 120 项存量问题的分批修复顺序、验收标准与发布条件 |
 | [docs/OPERATOR_VERIFICATION_GAPS.md](docs/OPERATOR_VERIFICATION_GAPS.md) | 半精度回退条件、方向导数上界与严格自检反例 |
 | [docs/PRODUCTION_REVIEW.md](docs/PRODUCTION_REVIEW.md) | R01–R13 生产审查报告与修复边界 |
 | [docs/WPDU_COMPLETENESS.md](docs/WPDU_COMPLETENESS.md) | 薛定谔波粒对偶算子族完备性审查与 13 项修复 |

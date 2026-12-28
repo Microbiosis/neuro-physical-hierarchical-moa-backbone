@@ -1373,17 +1373,25 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
 
     @property
     def _params(self) -> Dict[str, np.ndarray]:
-        """取当前参数，避免模型迁移、重新载入或训练后继续读初始化数组。"""
+        """返回当前进程本地参数，不触发跨进程收集。"""
         if not HAS_TORCH:
             return self._numpy_params
+        zero_wrapper = getattr(self, "_zero_wrapper", None)
+        if zero_wrapper is not None and zero_wrapper.is_sharded:
+            return zero_wrapper.local_params_numpy()
         result = {}
         for name, p in self.named_parameters(recurse=False):
-            if self._zero_wrapper is not None and p.ds_status == "PARTITIONED":
-                # 分片训练中仅取快照，保留待执行 optimizer.step() 的局部参数和梯度。
-                p = self._zero_wrapper._gather_shards(name, p)
             # CPU 双精度保留共享视图，供有限差分自检逐元素扰动。
             result[name] = p.detach().to(device="cpu", dtype=torch.float64).numpy()
         return result
+
+    @property
+    def _full_params(self) -> Dict[str, np.ndarray]:
+        """返回完整参数；分片状态下显式执行全员收集。"""
+        zero_wrapper = getattr(self, "_zero_wrapper", None)
+        if zero_wrapper is not None and zero_wrapper.is_sharded:
+            return zero_wrapper.gather_params_numpy()
+        return self._params
 
     def forward_with_boundary(
         self,
@@ -1427,7 +1435,7 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
             )
 
         x_np = np.asarray(x, dtype=np.float64)
-        p = self._params
+        p = self._full_params
         y0, _ = compute_stage0_forward(x_np, p["s0_omega_raw"], p["s0_m_gap_raw"], p["s0_alpha_raw"])
         y1, q_term, p_term, _ = compute_stage1_forward(
             x_np,
@@ -1466,7 +1474,7 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
     ]:
         x_np = np.asarray(x, dtype=np.float64)
         dy_np = np.asarray(dy, dtype=np.float64)
-        p = self._params
+        p = self._full_params
 
         y0, c0 = compute_stage0_forward(x_np, p["s0_omega_raw"], p["s0_m_gap_raw"], p["s0_alpha_raw"])
         y1, _, _, c1 = compute_stage1_forward(
@@ -1551,12 +1559,28 @@ class DeepSpeedZeROCompatibleWrapper:
         self.zero_stage = zero_stage
         self.dp_group = dp_group
 
+        if num_ranks is not None and num_ranks < 1:
+            raise ValueError(f"num_ranks must be positive, got {num_ranks}")
+
+        runtime_world_size = None
+        runtime_rank = None
         if HAS_TORCH and dist is not None and dist.is_initialized():
-            self.world_size = num_ranks if num_ranks is not None else dist.get_world_size(group=dp_group)
-            self.rank = rank if rank is not None else dist.get_rank(group=dp_group)
-        else:
-            self.world_size = num_ranks if num_ranks is not None else 4
-            self.rank = rank if rank is not None else 0
+            runtime_world_size = dist.get_world_size(group=dp_group)
+            runtime_rank = dist.get_rank(group=dp_group)
+            if num_ranks is not None and num_ranks != runtime_world_size:
+                raise ValueError(
+                    f"Configured world size {num_ranks} does not match runtime world size "
+                    f"{runtime_world_size}"
+                )
+            if rank is not None and rank != runtime_rank:
+                raise ValueError(
+                    f"Configured rank {rank} does not match runtime rank {runtime_rank}"
+                )
+
+        self.world_size = num_ranks if num_ranks is not None else (runtime_world_size or 4)
+        self.rank = rank if rank is not None else (runtime_rank or 0)
+        if self.rank < 0 or self.rank >= self.world_size:
+            raise ValueError(f"rank must be in [0, {self.world_size}), got {self.rank}")
 
         self.is_sharded = False
         self._param_partitions: Dict[str, Dict[str, Any]] = {}
@@ -1695,6 +1719,25 @@ class DeepSpeedZeROCompatibleWrapper:
             shards[self.rank] = local
         return torch.cat(shards)[:meta["numel"]].view(meta["shape"])
 
+    def local_params_numpy(self) -> Dict[str, np.ndarray]:
+        """返回当前进程本地参数或分片，不执行集合通信。"""
+        result: Dict[str, np.ndarray] = {}
+        for name, p in self.block.named_parameters():
+            result[name] = p.detach().to(device="cpu", dtype=torch.float64).numpy()
+        return result
+
+    def gather_params_numpy(self) -> Dict[str, np.ndarray]:
+        """返回完整参数；调用方必须保证所有进程共同参与。"""
+        result: Dict[str, np.ndarray] = {}
+        for name, p in self.block.named_parameters():
+            full = (
+                self._gather_shards(name, p)
+                if getattr(p, "ds_status", "AVAILABLE") == "PARTITIONED"
+                else p
+            )
+            result[name] = full.detach().to(device="cpu", dtype=torch.float64).numpy()
+        return result
+
     def all_gather_parameters(self) -> None:
         """
         Reconstructs full parameter tensors across all ranks via `dist.all_gather`
@@ -1737,6 +1780,17 @@ class DeepSpeedZeROCompatibleWrapper:
             total = meta["numel"]
             chunk = meta["chunk_size"]
             padded_total = meta["padded_total"]
+            pending = getattr(p, "_pending_ds_grad_shard", None)
+            if (
+                p.grad is not None
+                and p.grad is not pending
+                and p.grad is not getattr(p, "ds_grad_shard", None)
+                and tuple(p.grad.shape) == meta["shape"]
+            ):
+                raise RuntimeError(
+                    "Full gradients are still pending. Call reduce_scatter_gradients() "
+                    "before another forward or parameter release."
+                )
             if getattr(p, "ds_status", "AVAILABLE") == "AVAILABLE" and tuple(p.data.shape) == meta["shape"]:
                 flat = p.data.detach().flatten()
                 padded = torch.zeros(padded_total, dtype=p.dtype, device=p.device)
@@ -1770,6 +1824,14 @@ class DeepSpeedZeROCompatibleWrapper:
             return grad_shards
 
         params = list(self.block.named_parameters())
+        if any(
+            getattr(p, "ds_status", "AVAILABLE") == "PARTITIONED"
+            and p.grad is getattr(p, "ds_grad_shard", None)
+            for _, p in params
+        ):
+            raise RuntimeError(
+                "reduce_scatter_gradients() was already called for the current gradients."
+            )
         use_dist = (
             dist is not None
             and dist.is_initialized()
@@ -1819,6 +1881,8 @@ class DeepSpeedZeROCompatibleWrapper:
             p.ds_grad_shard = local_g
             grad_shards[name] = local_g
         if release_params and self.zero_stage >= 3:
+            for _, p in params:
+                p.grad = None
             self.release_partitioned_parameters()
             for name, p in params:
                 p._pending_ds_grad_shard = None
@@ -2180,6 +2244,8 @@ class MegatronSequenceParallelPlugin:
     """
 
     def __init__(self, block: HybridPhysicalMoABlock, num_sp_ranks: int = 4, sp_group: Optional[Any] = None):
+        if num_sp_ranks < 1:
+            raise ValueError(f"num_sp_ranks must be positive, got {num_sp_ranks}")
         self.block = block
         self.num_sp_ranks = num_sp_ranks
         self.sp_group = sp_group
@@ -2191,8 +2257,44 @@ class MegatronSequenceParallelPlugin:
         prev_boundary: Optional[Dict[str, Any]] = None,
         allow_dist_p2p: bool = True,
     ) -> Tuple[Any, Dict[str, Any]]:
+        if x_local.ndim != 3:
+            raise ValueError(f"x_local must have shape (B, L, D), got {x_local.shape}")
         B, L_local, D = x_local.shape
+        if D <= 0 or D % 2 != 0:
+            raise ValueError(f"D must be positive and even, got {D}")
+        if rank < 0 or rank >= self.num_sp_ranks:
+            raise ValueError(
+                f"rank must be in [0, {self.num_sp_ranks}), got {rank}"
+            )
         dh = D // 2
+        use_dist_p2p = bool(
+            allow_dist_p2p
+            and HAS_TORCH
+            and dist is not None
+            and dist.is_initialized()
+            and self.num_sp_ranks > 1
+            and dist.get_world_size(group=self.sp_group) == self.num_sp_ranks
+        )
+        if prev_boundary is not None:
+            if use_dist_p2p:
+                raise ValueError(
+                    "prev_boundary cannot be combined with distributed P2P; "
+                    "set allow_dist_p2p=False to use an explicit boundary."
+                )
+            if "q_bound" not in prev_boundary or "p_bound" not in prev_boundary:
+                raise ValueError("prev_boundary must contain q_bound and p_bound")
+            for key in ("q_bound", "p_bound"):
+                value = prev_boundary[key]
+                if tuple(value.shape) != (B, dh):
+                    raise ValueError(
+                        f"{key} must have shape {(B, dh)}, got {tuple(value.shape)}"
+                    )
+                if HAS_TORCH and isinstance(value, torch.Tensor):
+                    finite = bool(torch.isfinite(value).all())
+                else:
+                    finite = bool(np.isfinite(np.asarray(value)).all())
+                if not finite:
+                    raise ValueError(f"{key} must contain only finite values")
 
         if HAS_TORCH and isinstance(x_local, torch.Tensor):
             zw = getattr(self.block, "_zero_wrapper", None)
@@ -2324,7 +2426,7 @@ class MegatronSequenceParallelPlugin:
         dx_chunks: List[Optional[np.ndarray]] = [None] * self.num_sp_ranks
         co_states_history: List[Optional[Dict[str, np.ndarray]]] = [None] * self.num_sp_ranks
         total_param_grads: Dict[str, np.ndarray] = {
-            k: np.zeros_like(v, dtype=np.float64) for k, v in self.block._params.items()
+            k: np.zeros_like(v, dtype=np.float64) for k, v in self.block._full_params.items()
         }
 
         d_q_FromNext = np.zeros((B, dh), dtype=np.float64)

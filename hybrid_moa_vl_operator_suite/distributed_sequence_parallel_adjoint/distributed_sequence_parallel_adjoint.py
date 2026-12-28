@@ -45,6 +45,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+
+def _validate_sequence_geometry(d_model: int, num_groups: int) -> None:
+    if d_model <= 0 or d_model % 2 != 0:
+        raise ValueError(f"d_model must be positive and even, got {d_model}")
+    if num_groups <= 0:
+        raise ValueError(f"num_groups must be positive, got {num_groups}")
+    if d_model % num_groups != 0:
+        raise ValueError(
+            f"d_model={d_model} must be divisible by num_groups={num_groups}"
+        )
+
+
 # ==============================================================================
 # Optional PyTorch & Distributed Detection with Deterministic Fallback Shim
 # ==============================================================================
@@ -1578,10 +1590,16 @@ if HAS_TORCH:
                 ctx.save_for_backward(*saved)
             else:
                 ctx.np_cache = saved
-            return y_local
+            return y_local, q_term, p_term, w_term
 
         @staticmethod
-        def backward(ctx, dy_local: torch.Tensor):
+        def backward(
+            ctx,
+            dy_local: torch.Tensor,
+            d_q_term: torch.Tensor,
+            d_p_term: torch.Tensor,
+            d_w_term: torch.Tensor,
+        ):
             B, _, D = dy_local.shape
             Dh = D // 2
             G = ctx.num_groups
@@ -1601,6 +1619,13 @@ if HAS_TORCH:
                 ]
                 for r in reqs:
                     r.wait()
+
+            if d_q_term is not None:
+                lam_q_in = lam_q_in + d_q_term.to(acc_dt)
+            if d_p_term is not None:
+                lam_p_in = lam_p_in + d_p_term.to(acc_dt)
+            if d_w_term is not None:
+                lam_w_in = lam_w_in + d_w_term.to(acc_dt)
 
             saved = ctx.saved_tensors if ctx.used_triton else ctx.np_cache
             (
@@ -1646,6 +1671,9 @@ if HAS_TORCH:
             process_group: Any = None,
         ):
             super().__init__()
+            _validate_sequence_geometry(d_model, num_groups)
+            if num_ranks < 1:
+                raise ValueError(f"num_ranks must be positive, got {num_ranks}")
             self.d_model = d_model
             self.dh = d_model // 2
             self.num_ranks = int(num_ranks)
@@ -1671,18 +1699,22 @@ if HAS_TORCH:
         ):
             pg = self.process_group if process_group is None else process_group
             if pg is not None and dist is not None and dist.is_available() and dist.is_initialized():
-                y_local = DistributedRingP2PChunkAutogradFn.apply(
+                y_local, q_term, p_term, w_term = DistributedRingP2PChunkAutogradFn.apply(
                     x,
                     self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw,
                     self.oja_eta_raw, self.oja_decay_raw, self.oja_beta_raw,
                     self.num_groups, pg,
                 )
-                return (y_local, []) if return_boundaries else y_local
+                if return_boundaries:
+                    return y_local, [(q_term, p_term, w_term)]
+                return y_local
 
             B, L, D = x.shape
-            n_chunks = max(1, min(self.num_ranks, L))
-            if L % n_chunks != 0:
-                n_chunks = 1
+            if L % self.num_ranks != 0:
+                raise ValueError(
+                    f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
+                )
+            n_chunks = self.num_ranks
             L_chunk = L // n_chunks
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
             q_cur = torch.zeros((B, self.dh), device=x.device, dtype=acc_dt)
@@ -1753,6 +1785,9 @@ class DistributedSequenceParallelEngine:
         num_groups: int = 2,
         seed: int = 2026,
     ):
+        _validate_sequence_geometry(d_model, num_groups)
+        if num_ranks < 1:
+            raise ValueError(f"num_ranks must be positive, got {num_ranks}")
         self.d_model = d_model
         self.dh = d_model // 2
         self.num_ranks = num_ranks

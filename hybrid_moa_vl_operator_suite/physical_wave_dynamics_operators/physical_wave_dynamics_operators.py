@@ -88,6 +88,14 @@ except ImportError:
 EPS_ZPE: float = 1e-4
 
 
+def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
+    """NumPy 不直接接收 BF16，先提升到 FP32。"""
+    value = tensor.detach().cpu()
+    if value.dtype == torch.bfloat16:
+        value = value.float()
+    return value.numpy()
+
+
 __all__ = [
     "PhysicalWaveDynamicsConfig",
     "SchwingerZPEWavePacketOp",
@@ -1050,6 +1058,7 @@ def symplectic_damped_harmonic_forward_numpy(
     gamma_raw: np.ndarray,
     dt_raw: np.ndarray,
     kappa_raw: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """
     Symplectic Euler Phase-Space Integrator with Rational Hamiltonian Energy Envelope.
@@ -1069,10 +1078,10 @@ def symplectic_damped_harmonic_forward_numpy(
     dt_raw64 = np.asarray(dt_raw, dtype=np.float64)
     kappa_raw64 = np.asarray(kappa_raw, dtype=np.float64)
 
-    omega_eff = softplus_pos_np(omega_raw64)
+    omega_eff = softplus_pos_np(omega_raw64, eps=eps_zpe)
     gamma_eff = sigmoid_np(gamma_raw64)
     dt_eff = sigmoid_np(dt_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
     omega_sq = omega_eff * omega_eff
 
     q_traj = np.zeros((B, L, Dh), dtype=np.float64)
@@ -1241,6 +1250,8 @@ def symplectic_damped_harmonic_sram_tiled_numpy(
 # ==============================================================================
 def _infer_2d_grid_shape(L: int) -> Tuple[int, int]:
     """Factorizes sequence length L into a 2D spatial grid (Hs, Ws)."""
+    if L <= 0:
+        raise ValueError(f"Sequence length must be positive, got {L}")
     hs = int(math.isqrt(L))
     while hs > 1 and (L % hs != 0):
         hs -= 1
@@ -1733,10 +1744,10 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = schwinger_zpe_wave_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                m_gap_raw.detach().cpu().numpy(),
-                alpha_disp_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(m_gap_raw),
+                _numpy_input(alpha_disp_raw),
                 eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
@@ -1783,7 +1794,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_mg, d_al = schwinger_zpe_wave_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             om_dt, mg_dt, al_dt = ctx.param_dtypes
@@ -1845,11 +1856,12 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = symplectic_damped_harmonic_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                gamma_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(gamma_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(kappa_raw),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -1898,7 +1910,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_ga, d_dt, d_ka = symplectic_damped_harmonic_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             om_dt, ga_dt, dt_dt, ka_dt = ctx.param_dtypes
@@ -1968,13 +1980,13 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = reaction_diffusion_2d_forward_numpy(
-                x.detach().cpu().numpy(),
-                du_raw.detach().cpu().numpy(),
-                dv_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                eps_raw.detach().cpu().numpy(),
-                b_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(du_raw),
+                _numpy_input(dv_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(eps_raw),
+                _numpy_input(b_raw),
+                _numpy_input(kappa_raw),
                 grid_shape=(Hs, Ws),
             )
             ctx.cache = cache
@@ -2035,7 +2047,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_du, d_dv, d_dt, d_ep, d_b, d_ka = reaction_diffusion_2d_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             p_dts = ctx.param_dtypes
@@ -2103,12 +2115,12 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = dbi_gauge_membrane_forward_numpy(
-                x.detach().cpu().numpy(),
-                tau_raw.detach().cpu().numpy(),
-                beta_raw.detach().cpu().numpy(),
-                chi_raw.detach().cpu().numpy(),
-                mu_mem.detach().cpu().numpy(),
-                a_gauge.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(tau_raw),
+                _numpy_input(beta_raw),
+                _numpy_input(chi_raw),
+                _numpy_input(mu_mem),
+                _numpy_input(a_gauge),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2167,7 +2179,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_tau, d_bet, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             p_dts = ctx.param_dtypes
@@ -2738,10 +2750,26 @@ class UnifiedPhysicalWaveDynamicsLayer:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return self.to_torch(device=x.device, dtype=x.dtype)(x)
         x64 = np.asarray(x, dtype=np.float64)
-        out_zpe = self.op_zpe.forward(x64)
-        out_ham = self.op_ham.forward(x64)
-        out_rd = self.op_rd.forward(x64)
-        out_dbi = self.op_dbi.forward(x64)
+        out_zpe = (
+            self.op_zpe.forward(x64)
+            if self.config.enable_schwinger_zpe
+            else np.zeros_like(x64)
+        )
+        out_ham = (
+            self.op_ham.forward(x64)
+            if self.config.enable_symplectic_harmonic
+            else np.zeros_like(x64)
+        )
+        out_rd = (
+            self.op_rd.forward(x64)
+            if self.config.enable_reaction_diffusion
+            else np.zeros_like(x64)
+        )
+        out_dbi = (
+            self.op_dbi.forward(x64)
+            if self.config.enable_dbi_membrane
+            else np.zeros_like(x64)
+        )
 
         g_zpe = sigmoid_np(self.zpe_tunnel_gate) if self.config.enable_schwinger_zpe else 0.0
         g_ham = sigmoid_np(self.hamiltonian_symplectic_gate) if self.config.enable_symplectic_harmonic else 0.0
@@ -2769,17 +2797,48 @@ class UnifiedPhysicalWaveDynamicsLayer:
         g_rd = sigmoid_np(self.reaction_diffusion_gate) if self.config.enable_reaction_diffusion else 0.0
         g_dbi = sigmoid_np(self.dbi_membrane_gate) if self.config.enable_dbi_membrane else 0.0
 
-        dx_zpe, grads_zpe = self.op_zpe.backward(dy64 * g_zpe)
-        dx_ham, grads_ham = self.op_ham.backward(dy64 * g_ham)
-        dx_rd, grads_rd = self.op_rd.backward(dy64 * g_rd)
-        dx_dbi, grads_dbi = self.op_dbi.backward(dy64 * g_dbi)
+        def _zero_grads(operator: Any) -> Dict[str, np.ndarray]:
+            return {name: np.zeros_like(value) for name, value in operator.parameters().items()}
+
+        if self.config.enable_schwinger_zpe:
+            dx_zpe, grads_zpe = self.op_zpe.backward(dy64 * g_zpe)
+        else:
+            dx_zpe, grads_zpe = np.zeros_like(dy64), _zero_grads(self.op_zpe)
+        if self.config.enable_symplectic_harmonic:
+            dx_ham, grads_ham = self.op_ham.backward(dy64 * g_ham)
+        else:
+            dx_ham, grads_ham = np.zeros_like(dy64), _zero_grads(self.op_ham)
+        if self.config.enable_reaction_diffusion:
+            dx_rd, grads_rd = self.op_rd.backward(dy64 * g_rd)
+        else:
+            dx_rd, grads_rd = np.zeros_like(dy64), _zero_grads(self.op_rd)
+        if self.config.enable_dbi_membrane:
+            dx_dbi, grads_dbi = self.op_dbi.backward(dy64 * g_dbi)
+        else:
+            dx_dbi, grads_dbi = np.zeros_like(dy64), _zero_grads(self.op_dbi)
 
         dx_total = dy64 + dx_zpe + dx_ham + dx_rd + dx_dbi
 
-        d_gate_zpe = np.sum(dy64 * self._stage_outputs["zpe"]) * d_sigmoid_np(self.zpe_tunnel_gate)
-        d_gate_ham = np.sum(dy64 * self._stage_outputs["ham"]) * d_sigmoid_np(self.hamiltonian_symplectic_gate)
-        d_gate_rd = np.sum(dy64 * self._stage_outputs["rd"]) * d_sigmoid_np(self.reaction_diffusion_gate)
-        d_gate_dbi = np.sum(dy64 * self._stage_outputs["dbi"]) * d_sigmoid_np(self.dbi_membrane_gate)
+        d_gate_zpe = (
+            np.sum(dy64 * self._stage_outputs["zpe"]) * d_sigmoid_np(self.zpe_tunnel_gate)
+            if self.config.enable_schwinger_zpe
+            else 0.0
+        )
+        d_gate_ham = (
+            np.sum(dy64 * self._stage_outputs["ham"]) * d_sigmoid_np(self.hamiltonian_symplectic_gate)
+            if self.config.enable_symplectic_harmonic
+            else 0.0
+        )
+        d_gate_rd = (
+            np.sum(dy64 * self._stage_outputs["rd"]) * d_sigmoid_np(self.reaction_diffusion_gate)
+            if self.config.enable_reaction_diffusion
+            else 0.0
+        )
+        d_gate_dbi = (
+            np.sum(dy64 * self._stage_outputs["dbi"]) * d_sigmoid_np(self.dbi_membrane_gate)
+            if self.config.enable_dbi_membrane
+            else 0.0
+        )
 
         return dx_total, {
             "zpe": grads_zpe,

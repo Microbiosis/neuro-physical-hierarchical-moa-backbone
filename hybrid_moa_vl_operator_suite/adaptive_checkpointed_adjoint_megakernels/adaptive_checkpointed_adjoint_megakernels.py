@@ -1104,6 +1104,7 @@ def checkpointed_adaptive_verlet_forward_numpy(
     lam_raw: np.ndarray,
     kappa_raw: np.ndarray,
     seg_len: Optional[int] = None,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Forward Pass with Adaptive Step-Size Control and O(sqrt(L) * D) Segment Checkpointing.
@@ -1113,6 +1114,8 @@ def checkpointed_adaptive_verlet_forward_numpy(
     Dh = D // 2
     if seg_len is None:
         seg_len = max(1, int(math.ceil(math.sqrt(L))))
+    elif int(seg_len) <= 0:
+        raise ValueError(f"seg_len must be positive, got {seg_len}")
     num_segs = triton.cdiv(L, seg_len)
 
     u = x64[:, :, :Dh]
@@ -1125,12 +1128,12 @@ def checkpointed_adaptive_verlet_forward_numpy(
     lam_raw64 = np.asarray(lam_raw, dtype=np.float64)
     kappa_raw64 = np.asarray(kappa_raw, dtype=np.float64)
 
-    omega_eff = softplus_pos_np(omega_raw64)
+    omega_eff = softplus_pos_np(omega_raw64, eps=eps_zpe)
     gamma_eff = sigmoid_np(gamma_raw64)
     dt_base = sigmoid_np(dt_raw64)
-    eta_eff = softplus_pos_np(eta_raw64)
-    lam_eff = softplus_pos_np(lam_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    eta_eff = softplus_pos_np(eta_raw64, eps=eps_zpe)
+    lam_eff = softplus_pos_np(lam_raw64, eps=eps_zpe)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
 
     omega_sq = omega_eff * omega_eff
     damp_half = 1.0 - 0.5 * gamma_eff
@@ -1400,6 +1403,8 @@ def uncheckpointed_full_traj_adaptive_verlet_backward_numpy(
 # 3. Operator II: AdaptiveCrankNicolsonIMEX2DOp (局部刚度自适应 Crank-Nicolson 2D 算子)
 # ==============================================================================
 def _infer_2d_grid_shape(L: int) -> Tuple[int, int]:
+    if L <= 0:
+        raise ValueError(f"Sequence length must be positive, got {L}")
     hs = int(math.isqrt(L))
     while hs > 1 and (L % hs != 0):
         hs -= 1
@@ -1882,7 +1887,9 @@ if HAS_TORCH:
             if D % 2 != 0:
                 raise ValueError(f"Channel dimension D={D} must be even.")
             Dh = D // 2
-            eff_seg = max(1, int(math.ceil(math.sqrt(L)))) if seg_len is None else max(1, int(seg_len))
+            if seg_len is not None and int(seg_len) <= 0:
+                raise ValueError(f"seg_len must be positive, got {seg_len}")
+            eff_seg = max(1, int(math.ceil(math.sqrt(L)))) if seg_len is None else int(seg_len)
             num_segs = triton.cdiv(L, eff_seg) if L > 0 else 0
             ctx.seg_len = eff_seg
             ctx.num_segs = num_segs
@@ -1929,6 +1936,7 @@ if HAS_TORCH:
                 _numpy_input(lam_raw),
                 _numpy_input(kappa_raw),
                 seg_len=eff_seg,
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2396,10 +2404,11 @@ if HAS_TORCH:
 
 
     class CheckpointedAdaptiveStormerVerletModule(nn.Module):
-        def __init__(self, d_model: int, seed: int = 101):
+        def __init__(self, d_model: int, eps_zpe: float = EPS_ZPE, seed: int = 101):
             super().__init__()
             self.d_model = d_model
             self.dh = d_model // 2
+            self.eps_zpe = float(eps_zpe)
             rng = np.random.default_rng(seed)
             self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float32)))
             self.gamma_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.3, 0.25, size=(self.dh,)).astype(np.float32)))
@@ -2410,7 +2419,7 @@ if HAS_TORCH:
 
         def forward(self, x: torch.Tensor, seg_len: Optional[int] = None) -> torch.Tensor:
             return CheckpointedAdaptiveStormerVerletAutogradFn.apply(
-                x, self.omega_raw, self.gamma_raw, self.dt_raw, self.eta_err_raw, self.lam_raw, self.kappa_raw, seg_len, EPS_ZPE
+                x, self.omega_raw, self.gamma_raw, self.dt_raw, self.eta_err_raw, self.lam_raw, self.kappa_raw, seg_len, self.eps_zpe
             )
 
 

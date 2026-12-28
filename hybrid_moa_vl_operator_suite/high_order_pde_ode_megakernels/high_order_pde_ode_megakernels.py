@@ -85,6 +85,14 @@ except ImportError:
 EPS_ZPE: float = 1e-4
 
 
+def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
+    """NumPy 不直接接收 BF16，先提升到 FP32。"""
+    value = tensor.detach().cpu()
+    if value.dtype == torch.bfloat16:
+        value = value.float()
+    return value.numpy()
+
+
 __all__ = [
     "StormerVerletSymplecticMegakernelOp",
     "CrankNicolsonIMEX2DMegakernelOp",
@@ -1035,6 +1043,7 @@ def stormer_verlet_symplectic_forward_numpy(
     dt_raw: np.ndarray,
     lam_raw: np.ndarray,
     kappa_raw: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """
     2nd-Order Symplectic Störmer-Verlet (Kick-Drift-Kick) Integrator Forward Pass.
@@ -1054,11 +1063,11 @@ def stormer_verlet_symplectic_forward_numpy(
     lam_raw64 = np.asarray(lam_raw, dtype=np.float64)
     kappa_raw64 = np.asarray(kappa_raw, dtype=np.float64)
 
-    omega_eff = softplus_pos_np(omega_raw64)
+    omega_eff = softplus_pos_np(omega_raw64, eps=eps_zpe)
     gamma_eff = sigmoid_np(gamma_raw64)
     dt_eff = sigmoid_np(dt_raw64)
-    lam_eff = softplus_pos_np(lam_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    lam_eff = softplus_pos_np(lam_raw64, eps=eps_zpe)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
 
     omega_sq = omega_eff * omega_eff
     damp_half = 1.0 - 0.5 * gamma_eff
@@ -1302,6 +1311,8 @@ def stormer_verlet_sram_tiled_numpy(
 # 3. Operator II: CrankNicolsonIMEX2DMegakernelOp (二阶隐式-显式 Crank-Nicolson 2D 算子)
 # ==============================================================================
 def _infer_2d_grid_shape(L: int) -> Tuple[int, int]:
+    if L <= 0:
+        raise ValueError(f"Sequence length must be positive, got {L}")
     hs = int(math.isqrt(L))
     while hs > 1 and (L % hs != 0):
         hs -= 1
@@ -1944,12 +1955,13 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = stormer_verlet_symplectic_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                gamma_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                lam_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(gamma_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(lam_raw),
+                _numpy_input(kappa_raw),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2000,7 +2012,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_ga, d_dt, d_la, d_ka = stormer_verlet_symplectic_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2073,14 +2085,14 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = crank_nicolson_imex_2d_forward_numpy(
-                x.detach().cpu().numpy(),
-                du_raw.detach().cpu().numpy(),
-                dv_raw.detach().cpu().numpy(),
-                dt_raw.detach().cpu().numpy(),
-                mu_imp_raw.detach().cpu().numpy(),
-                eps_raw.detach().cpu().numpy(),
-                b_raw.detach().cpu().numpy(),
-                kappa_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(du_raw),
+                _numpy_input(dv_raw),
+                _numpy_input(dt_raw),
+                _numpy_input(mu_imp_raw),
+                _numpy_input(eps_raw),
+                _numpy_input(b_raw),
+                _numpy_input(kappa_raw),
                 grid_shape=(Hs, Ws),
             )
             ctx.cache = cache
@@ -2143,7 +2155,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_du, d_dv, d_dt, d_mu, d_ep, d_b, d_ka = crank_nicolson_imex_2d_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2200,11 +2212,11 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = rk2_midpoint_zpe_wave_forward_numpy(
-                x.detach().cpu().numpy(),
-                omega_raw.detach().cpu().numpy(),
-                m_gap_raw.detach().cpu().numpy(),
-                alpha_raw.detach().cpu().numpy(),
-                h_rk_raw.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(omega_raw),
+                _numpy_input(m_gap_raw),
+                _numpy_input(alpha_raw),
+                _numpy_input(h_rk_raw),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2251,7 +2263,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_om, d_mg, d_al, d_hr = rk2_midpoint_zpe_wave_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2315,12 +2327,12 @@ if HAS_TORCH:
                 return y
 
             y_np, cache = dbi_gauge_membrane_forward_numpy(
-                x.detach().cpu().numpy(),
-                tau_raw.detach().cpu().numpy(),
-                beta_raw.detach().cpu().numpy(),
-                chi_raw.detach().cpu().numpy(),
-                mu_mem.detach().cpu().numpy(),
-                a_gauge.detach().cpu().numpy(),
+                _numpy_input(x),
+                _numpy_input(tau_raw),
+                _numpy_input(beta_raw),
+                _numpy_input(chi_raw),
+                _numpy_input(mu_mem),
+                _numpy_input(a_gauge),
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2378,7 +2390,7 @@ if HAS_TORCH:
                 )
 
             dx_np, d_tau, d_bet, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(
-                dy.detach().cpu().numpy(), ctx.cache
+                _numpy_input(dy), ctx.cache
             )
             dev, dt = ctx.device, ctx.dtype
             pd = ctx.param_dtypes
@@ -2394,10 +2406,11 @@ if HAS_TORCH:
 
 
     class StormerVerletSymplecticModule(nn.Module):
-        def __init__(self, d_model: int, seed: int = 101):
+        def __init__(self, d_model: int, eps_zpe: float = EPS_ZPE, seed: int = 101):
             super().__init__()
             self.d_model = d_model
             self.dh = d_model // 2
+            self.eps_zpe = float(eps_zpe)
             rng = np.random.default_rng(seed)
             self.omega_raw = nn.Parameter(torch.from_numpy(rng.normal(0.35, 0.25, size=(self.dh,)).astype(np.float32)))
             self.gamma_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.3, 0.25, size=(self.dh,)).astype(np.float32)))
@@ -2407,7 +2420,7 @@ if HAS_TORCH:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return StormerVerletSymplecticAutogradFn.apply(
-                x, self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw, EPS_ZPE
+                x, self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw, self.eps_zpe
             )
 
 
@@ -2933,6 +2946,10 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
             "cn": grads_c,
             "rk2": grads_r,
             "dbi": grads_d,
+            "gate_verlet": np.sum(dy64 * self._outs["verlet"]) * d_sigmoid_np(self.gate_verlet),
+            "gate_cn": np.sum(dy64 * self._outs["cn"]) * d_sigmoid_np(self.gate_cn),
+            "gate_rk2": np.sum(dy64 * self._outs["rk2"]) * d_sigmoid_np(self.gate_rk2),
+            "gate_dbi": np.sum(dy64 * self._outs["dbi"]) * d_sigmoid_np(self.gate_dbi),
         }
 
 

@@ -912,17 +912,20 @@ if HAS_TORCH:
 
             if self.representation == "chiral4":
                 res = fit_chiral_procrustes(x, y, dt=dt)
+                report = dict(res)
+                report["theta_L"] = res["theta_L"] / factor
+                report["theta_R"] = res["theta_R"] / factor
                 if update:
                     with torch.no_grad():
-                        self.inner.theta_L.copy_(torch.as_tensor(res["theta_L"] / factor, dtype=param_dtype, device=dev))
-                        self.inner.theta_R.copy_(torch.as_tensor(res["theta_R"] / factor, dtype=param_dtype, device=dev))
+                        self.inner.theta_L.copy_(torch.as_tensor(report["theta_L"], dtype=param_dtype, device=dev))
+                        self.inner.theta_R.copy_(torch.as_tensor(report["theta_R"], dtype=param_dtype, device=dev))
                         self.inner.mass.zero_()
                         self.inner.B.zero_()
                         if self.config.absorption:
                             g_eff = -np.log(np.clip(res["scale"], 1e-12, 1.0)) / dt
                             g_raw = _inv_softplus_np(g_eff)
                             self.inner.gamma.copy_(torch.as_tensor(g_raw, dtype=param_dtype, device=dev))
-                return res
+                return report
 
             omega, scale, U = fit_su2_procrustes(x, y)
             omega_g = np.asarray(omega, dtype=np.float64).reshape(G, 3)
@@ -1012,19 +1015,45 @@ def propagator_sequence_numpy(params_seq, dt: float, absorption: bool = True, n_
     （theta_L/R 形状 (L,G) 或 (L,)，axis_L/R/B 在 G>1 时为 (L,3,G)、G=1 时可为 (L,3)）。
     """
     if isinstance(params_seq, dict):
-        th_l = np.asarray(params_seq["theta_L"], dtype=float)
-        L = th_l.shape[0]
-        step_dicts = []
-        for n in range(L):
-            d = {}
-            for k, v in params_seq.items():
-                arr = np.asarray(v, dtype=float)
-                if k in ("axis_L", "axis_R", "B"):
-                    is_tv = arr.ndim == 3 or (n_groups == 1 and arr.ndim == 2 and arr.shape == (L, 3))
-                    d[k] = arr[n] if is_tv else arr
+        parsed: Dict[str, Tuple[np.ndarray, bool]] = {}
+        time_lengths: List[int] = []
+        for key, value in params_seq.items():
+            arr = np.asarray(value, dtype=float)
+            if key in ("theta_L", "theta_R", "mu", "mass", "gamma"):
+                if arr.ndim == 0:
+                    is_time_varying = False
+                elif n_groups == 1:
+                    is_time_varying = arr.ndim == 1
                 else:
-                    d[k] = arr[n] if arr.ndim >= 1 and arr.shape[0] == L and (n_groups == 1 or arr.ndim >= 2) else arr
-            step_dicts.append(d)
+                    is_time_varying = arr.ndim == 2 and arr.shape[1] == n_groups
+                    if arr.ndim == 1 and arr.shape[0] != n_groups:
+                        raise ValueError(
+                            f"{key} has ambiguous shape {arr.shape} for n_groups={n_groups}; "
+                            "use (L, G) for time-varying values or (G,) for static values"
+                        )
+            elif key in ("axis_L", "axis_R", "B"):
+                if n_groups == 1:
+                    is_time_varying = arr.ndim == 2 and arr.shape[1] == 3
+                else:
+                    is_time_varying = arr.ndim == 3 and arr.shape[1:] == (3, n_groups)
+            else:
+                is_time_varying = False
+            parsed[key] = (arr, is_time_varying)
+            if is_time_varying:
+                time_lengths.append(int(arr.shape[0]))
+
+        if not time_lengths:
+            raise ValueError(
+                "params_seq dict must contain at least one time-varying parameter; "
+                "use a list of per-step dicts for an explicit sequence"
+            )
+        L = time_lengths[0]
+        if any(length != L for length in time_lengths):
+            raise ValueError(f"Time-varying parameter lengths must match, got {time_lengths}")
+        step_dicts = [
+            {key: (arr[n] if is_tv else arr) for key, (arr, is_tv) in parsed.items()}
+            for n in range(L)
+        ]
     else:
         step_dicts = list(params_seq)
         L = len(step_dicts)
@@ -1077,6 +1106,26 @@ def sequence_scan_numpy(u, M, coupling: float):
 
 if HAS_TORCH:
 
+    def _validate_sequence_shapes(u: torch.Tensor, M: torch.Tensor) -> None:
+        if u.ndim != 3:
+            raise ValueError(f"u must have shape (B, L, 4G), got {tuple(u.shape)}")
+        B, L, D = u.shape
+        if L <= 0:
+            raise ValueError(f"Sequence length must be positive, got {L}")
+        if D <= 0 or D % 4 != 0:
+            raise ValueError(f"u feature dimension must be a positive multiple of 4, got {D}")
+        G = D // 4
+        if M.ndim == 3:
+            if tuple(M.shape) != (G, 4, 4):
+                raise ValueError(f"Static M must have shape {(G, 4, 4)}, got {tuple(M.shape)}")
+        elif M.ndim == 4:
+            if tuple(M.shape) != (L, G, 4, 4):
+                raise ValueError(
+                    f"Time-varying M must have shape {(L, G, 4, 4)}, got {tuple(M.shape)}"
+                )
+        else:
+            raise ValueError(f"M must have 3 or 4 dimensions, got {M.ndim}")
+
     def propagator_torch(op: "SpinChiralityOperator", dtype=None):
         """从 torch 算子提取传播子 M（可微，(G,4,4) 满足 y = M @ x）。"""
         G = op.config.n_groups
@@ -1090,6 +1139,7 @@ if HAS_TORCH:
 
     def sequence_scan_torch(u, M, coupling):
         """结合律前缀扫描（torch，可微），支持静态 M(G,4,4) 与时变 M(L,G,4,4)。"""
+        _validate_sequence_shapes(u, M)
         B, L, D = u.shape
         G = D // 4
         if M.ndim == 3:
@@ -1113,6 +1163,7 @@ if HAS_TORCH:
 
     def sequence_sequential_torch(u, M, coupling):
         """序贯递推（torch，可微），支持静态与时变 M。"""
+        _validate_sequence_shapes(u, M)
         B, L, D = u.shape
         G = D // 4
         tv = M.ndim == 4
