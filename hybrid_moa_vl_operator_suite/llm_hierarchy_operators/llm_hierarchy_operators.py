@@ -315,6 +315,11 @@ def np_embedding_forward(
     ids: np.ndarray, table: np.ndarray, cfg: LLMHierarchyConfig
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """O0: x = E[ids] * sqrt(D)，把 token 空间提升到残差流空间。"""
+    if np.any(ids < 0) or np.any(ids >= table.shape[0]):
+        raise IndexError(
+            f"token ids must be in [0, {table.shape[0]}), got range "
+            f"[{int(np.min(ids))}, {int(np.max(ids))}]"
+        )
     scale = math.sqrt(float(cfg.dim))
     x = table[ids] * scale
     return x, {"ids": ids, "scale": scale}
@@ -1025,7 +1030,7 @@ if HAS_TORCH:
                 if am.dtype == torch.bool:
                     scores = scores.masked_fill(~am, float("-inf"))
                 elif am.is_floating_point():
-                    scores = scores + am
+                    scores = scores + am.to(scores.dtype)
                 else:
                     raise ValueError(
                         f"Unsupported attention_mask dtype={am.dtype}; pass torch.bool visibility "
@@ -1112,6 +1117,11 @@ if HAS_TORCH:
             _init_normal(self.weight, 0.02, cfg.seed + self._SALT)
 
         def forward(self, ids: "torch.Tensor") -> "torch.Tensor":
+            if ids.numel() and (bool((ids < 0).any()) or bool((ids >= self.cfg.vocab_size).any())):
+                raise IndexError(
+                    f"token ids must be in [0, {self.cfg.vocab_size}), "
+                    f"got range [{int(ids.min())}, {int(ids.max())}]"
+                )
             return self.weight[ids] * math.sqrt(float(self.cfg.dim))
 
         def numpy_params(self) -> Dict[str, np.ndarray]:
@@ -1330,7 +1340,7 @@ if HAS_TORCH:
                 if attention_mask.dtype == torch.bool:
                     valid = attention_mask
                 elif is_float_mask:
-                    valid = torch.isfinite(attention_mask) & (attention_mask > -1e9)
+                    valid = torch.isfinite(attention_mask) & (attention_mask > -1e4)
                 else:
                     raise ValueError(
                         f"Unsupported attention_mask dtype={attention_mask.dtype}; pass torch.bool "
@@ -2123,6 +2133,19 @@ if HAS_TORCH and HAS_TRITON:
             hk = k.shape[1]
             if not q.is_cuda or not k.is_cuda or not v.is_cuda:
                 raise ValueError("triton_flash_attention requires CUDA tensors")
+            if k.ndim != 4 or v.ndim != 4:
+                raise ValueError("k and v must be 4D tensors")
+            if k.shape[0] != b or v.shape[0] != b:
+                raise ValueError("q, k and v must have the same batch size")
+            if k.shape[1] != hk or v.shape[1] != hk:
+                raise ValueError("k and v must have the same number of KV heads")
+            if k.shape[2] != l or v.shape[2] != l:
+                raise ValueError(
+                    f"FlashAttention requires equal q/k/v sequence lengths, got "
+                    f"q={l}, k={k.shape[2]}, v={v.shape[2]}"
+                )
+            if k.shape[3] != d or v.shape[3] != d:
+                raise ValueError("q, k and v must have the same head dimension")
             if hk <= 0 or h % hk != 0:
                 raise ValueError(f"n_heads ({h}) must be divisible by n_kv_heads ({hk})")
             if d < 16 or (d & (d - 1)) != 0:

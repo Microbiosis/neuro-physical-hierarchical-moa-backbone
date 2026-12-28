@@ -92,6 +92,27 @@ class MoAOperatorConfig:
     num_sink_tokens: int = 2
     dilation_stride: int = 2
 
+    def __post_init__(self) -> None:
+        if self.proposer_mode not in ("homogeneous", "heterogeneous"):
+            raise ValueError(
+                f"proposer_mode must be 'homogeneous' or 'heterogeneous', got {self.proposer_mode!r}"
+            )
+        if self.aggregator_mode not in ("cross_attention", "sparse_router", "low_rank_concat"):
+            raise ValueError(
+                "aggregator_mode must be 'cross_attention', 'sparse_router' or "
+                f"'low_rank_concat', got {self.aggregator_mode!r}"
+            )
+        if self.spatial_conv_kernel <= 0:
+            raise ValueError("spatial_conv_kernel must be positive")
+        if self.conv_kernel_size <= 0:
+            raise ValueError("conv_kernel_size must be positive")
+        if self.sliding_window_size <= 0:
+            raise ValueError("sliding_window_size must be positive")
+        if self.num_sink_tokens < 0:
+            raise ValueError("num_sink_tokens must be non-negative")
+        if self.dilation_stride <= 0:
+            raise ValueError("dilation_stride must be positive")
+
 
 # ==============================================================================
 # 1B. Standalone Fused Triton Kernels (@triton.jit)
@@ -968,6 +989,14 @@ class NumpyMoAOperatorKernels:
         num_sinks: int = 2,
         dilation: int = 2,
     ) -> Tuple[np.ndarray, Dict[str, float]]:
+        if seq_len <= 0 or n_heads <= 0:
+            raise ValueError("seq_len and n_heads must be positive")
+        if window_size <= 0:
+            raise ValueError(f"window_size must be positive, got {window_size}")
+        if num_sinks < 0:
+            raise ValueError("num_sinks must be non-negative")
+        if dilation <= 0:
+            raise ValueError(f"dilation must be positive, got {dilation}")
         idx = np.arange(seq_len)
         q_idx = idx[:, None]
         k_idx = idx[None, :]
@@ -1384,8 +1413,15 @@ if HAS_TORCH:
             return_state: bool = False,
             causal: Optional[bool] = None,
         ):
+            if v_raw.ndim != 3 or t_raw.ndim != 3:
+                raise ValueError("v_raw and t_raw must be 3D tensors")
+            if v_raw.shape != t_raw.shape:
+                raise ValueError(
+                    f"v_raw and t_raw must have identical batch/sequence/feature shapes, "
+                    f"got {tuple(v_raw.shape)} and {tuple(t_raw.shape)}"
+                )
             use_causal = self.causal if causal is None else bool(causal)
-            if use_causal or state is not None or return_state:
+            if use_causal or state is not None:
                 out, new_state = self._forward_causal_projected(v_raw, t_raw, state=state)
                 if return_state:
                     return out, new_state
@@ -1396,7 +1432,11 @@ if HAS_TORCH:
 
             # Infer 2D spatial patch grid (H_g, W_g) when grid_hw is not explicitly passed
             if grid_hw is not None:
-                H_g, W_g = grid_hw
+                H_g, W_g = int(grid_hw[0]), int(grid_hw[1])
+                if H_g <= 0 or W_g <= 0 or H_g * W_g > L:
+                    raise ValueError(
+                        f"grid_hw={(H_g, W_g)} must be positive and fit within sequence length {L}"
+                    )
             else:
                 H_g = max(int(math.isqrt(L)), 1)
                 W_g = max(L // H_g, 1)
@@ -1404,7 +1444,7 @@ if HAS_TORCH:
 
             if L_2d >= 4 and H_g >= 2 and W_g >= 2:
                 v_patch_2d = v_raw[:, :L_2d, :].transpose(1, 2).contiguous().view(B, D, H_g, W_g)
-                v_conv_2d = self.spatial_dw_conv2d(v_patch_2d).view(B, D, L_2d).transpose(1, 2)
+                v_conv_2d = self.spatial_dw_conv2d(v_patch_2d)[..., :H_g, :W_g].contiguous().view(B, D, L_2d).transpose(1, 2)
                 if L_2d < L:
                     v_2d_full = torch.cat([v_conv_2d, v_1d[:, L_2d:, :]], dim=1)
                 else:
@@ -1432,7 +1472,8 @@ if HAS_TORCH:
                 v_vis, t_txt, c_align,
                 self.alpha_vis, self.alpha_txt, self.beta_bilin, self.lam_norm
             )
-            return self.dropout_layer(self.out_proj(fused))
+            out = self.dropout_layer(self.out_proj(fused))
+            return (out, None) if return_state else out
 
         def forward(
             self,

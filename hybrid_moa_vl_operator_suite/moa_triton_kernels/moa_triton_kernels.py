@@ -402,6 +402,11 @@ if HAS_TRITON:
     ) -> torch.Tensor:
         B, N, L, D = proposals.shape
         top_k = topk_idx.shape[-1]
+        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
+            raise ValueError(
+                f"topk_idx branch indices must be in [0, {N}), got "
+                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
+            )
         num_tokens = B * L
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(min(num_tokens, num_sms), 1),)
@@ -445,6 +450,11 @@ if HAS_TRITON:
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, N, L, D = proposals.shape
         top_k = topk_idx.shape[-1]
+        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
+            raise ValueError(
+                f"topk_idx branch indices must be in [0, {N}), got "
+                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
+            )
         num_tokens = B * L
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(min(num_tokens, num_sms), 1),)

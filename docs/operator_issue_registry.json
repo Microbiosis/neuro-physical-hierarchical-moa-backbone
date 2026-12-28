@@ -333,9 +333,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "负词元编号读取了词表末项 / 词表大小为 64 时，编号 −1 和 63 在张量与 NumPy 两条路径上都得到完全相同的向量。",
-      "source": "语言 / 319、1115"
+      "source": "语言 / 319、1115",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "028",
@@ -344,9 +346,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "单精度掩码与半精度模型发生类型冲突 / 给半精度模型传入单精度掩码，注意力计算时报类型错误。换成半精度掩码后正常。",
-      "source": "语言 / 1027–1039"
+      "source": "语言 / 1027–1039",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "029",
@@ -355,9 +359,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "半精度掩码把右侧填充误当成有效词元 / 16 条样本各生成 3 个词元。右填充用 −65504 屏蔽时，有 36 个词元与无填充对照不同，用布尔掩码时全部一致。",
-      "source": "语言 / 1333–1341"
+      "source": "语言 / 1333–1341",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "030",
@@ -366,9 +372,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "verified_existing",
       "finding": "加入一条右填充样本会改变同批其他结果 / 原批次含 48 条内部有掩码空位的样本。加入一条右填充样本后，原有 20 条样本的生成结果改变，共涉及 47 个词元。",
-      "source": "语言 / 1341–1366"
+      "source": "语言 / 1341–1366",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "现有右填充生成与缓存偏移回归通过"
     },
     {
       "id": "031",
@@ -377,9 +385,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "verified_existing",
       "finding": "缓存续算丢失非零起始位置 / 从位置 20 缓存 4 个词元后续算。显式指定位置 24 时误差约 5.6×10⁻¹⁶，省略偏移后误差增至 0.4031。",
-      "source": "语言 / 874–875 / 931–970"
+      "source": "语言 / 874–875 / 931–970",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "现有右填充生成与缓存偏移回归通过"
     },
     {
       "id": "032",
@@ -399,9 +409,11 @@
       "batch": "B3",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "查询比键值短时，第二条样本取值错误 / 查询长度 8、键值长度 9 时能进入融合内核。对比显式截为 8 的结果，首条差为 0，第二条相差 3.6896。键值更短的情况只检查到调用前。",
-      "source": "语言 / 2122–2144"
+      "source": "语言 / 2122–2144",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "034",
@@ -421,9 +433,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "contract_decision",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "请求返回状态会切换到因果计算 / 已设置 causal=False，仅增加返回状态的请求，输出就与因果模式完全相同，与原非因果输出相差 0.2522。",
-      "source": "混合 / 1387–1392"
+      "source": "混合 / 1387–1392",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "036",
@@ -432,9 +446,11 @@
       "batch": "B3",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "卷积核或网格尺寸与序列长度冲突 / 在长度为 8 的序列上，分别选择大小为 4 的偶数卷积核和 3×3 网格，两组输入均在重排张量时失败。",
-      "source": "混合 / 1256–1265 / 1403–1407"
+      "source": "混合 / 1256–1265 / 1403–1407",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "037",
@@ -443,9 +459,11 @@
       "batch": "B3",
       "priority": "P1",
       "disposition": "verify_first",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "文本和视觉批量不一致时会广播 / CPU 上把一条文本与两条视觉输入配对，结果与显式复制文本完全相同。本次没有验证 GPU 上是否会发生越界。",
-      "source": "混合 / 1335、1419"
+      "source": "混合 / 1335、1419",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "038",
@@ -454,9 +472,11 @@
       "batch": "B3",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "窗口长度为零使数组结果失效 / 窗口设为 0 时，NumPy 路径产生除法警告和 64 个 NaN。同样配置下，张量路径的输出全部有限。",
-      "source": "混合 / 1016–1020 / 1857–1859"
+      "source": "混合 / 1016–1020 / 1857–1859",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "039",
@@ -465,9 +485,11 @@
       "batch": "B3",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "拼错模式名称后静默采用其他算法 / 提议模式和聚合模式传入拼写错误的名称，输出分别与异构提议、低秩拼接完全一致，接口没有报告配置错误。",
-      "source": "混合 / 1493–1496 / 1659–1675"
+      "source": "混合 / 1493–1496 / 1659–1675",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "040",
@@ -487,9 +509,11 @@
       "batch": "B3",
       "priority": "P2",
       "disposition": "verify_first",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "分支编号越界未在内核启动前被拒绝 / 仅有 2 个分支时传入编号 2，调用到达启动内核的步骤。探针在此截停，没有执行可能越界的访问。",
-      "source": "融合核 / 213–226 / 403–416"
+      "source": "融合核 / 213–226 / 403–416",
+      "regression_test": "tests/test_b3_llm_moa_regressions.py",
+      "verification_note": "B3 回归与 ATG/语言/MoA 验收通过"
     },
     {
       "id": "042",
