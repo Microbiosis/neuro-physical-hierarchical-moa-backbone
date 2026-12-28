@@ -147,6 +147,10 @@ class ImplicitFixedPointRooflineConfig:
             raise ValueError("d_model must be positive.")
         if self.num_pairs is None:
             self.num_pairs = max(1, self.d_model // 2)
+        if self.num_pairs <= 0:
+            raise ValueError("num_pairs must be positive.")
+        if not 0.0 < self.alpha_init < 1.0:
+            raise ValueError("alpha_init must lie in (0, 1).")
         if not 0.0 < self.rho_max < 0.99:
             raise ValueError("rho_max must lie in (0, 0.99) to guarantee Banach contraction.")
         if self.max_newton_iters <= 0:
@@ -2213,13 +2217,8 @@ if HAS_TORCH:
             u_rv = l_vsetvli * n_rv * inv_rv
 
             # 4. Tri-ISA Coherent CPU Synthesis
-            e8 = torch.exp(w8_b)
-            ea = torch.exp(wa_b)
-            ev = torch.exp(wv_b)
-            s_isa = e8 + ea + ev
-            pi8 = e8 / s_isa
-            pia = ea / s_isa
-            piv = ev / s_isa
+            isa_weights = torch.softmax(torch.stack([w8_b, wa_b, wv_b], dim=0), dim=0)
+            pi8, pia, piv = isa_weights.unbind(dim=0)
             y_cpu = pi8 * u_x86 + pia * u_arm + piv * u_rv
 
             # 5. GPU SIMT Warp Active-Mask & Williams Roofline

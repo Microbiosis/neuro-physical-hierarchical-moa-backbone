@@ -488,6 +488,10 @@ if HAS_TORCH:
 
             """
             if self.cfg.interface == "real_imag":
+                if x.shape[-1] != 2:
+                    raise ValueError(
+                        f"real_imag interface requires last dimension 2, got {x.shape[-1]}"
+                    )
                 psi = torch.complex(x[..., 0], x[..., 1])
             else:
                 psi = x

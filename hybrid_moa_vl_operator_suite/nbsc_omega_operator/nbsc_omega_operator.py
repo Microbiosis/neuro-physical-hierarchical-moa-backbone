@@ -260,12 +260,17 @@ class NBSCOperator(_NBSC_MODULE_BASE):
         target_count = self.target_neurons.numel()
         zeros = self.weight_logits.new_zeros
         device = self.weight_logits.device
+        plasticity_dtype = (
+            torch.float32
+            if self.weight_logits.dtype in (torch.float16, torch.bfloat16)
+            else self.weight_logits.dtype
+        )
         return NBSCState(
             zeros((batch_size, n)), torch.zeros(batch_size, n, dtype=torch.long, device=device),
             zeros((batch_size, self.history_length)),
             zeros((batch_size, e)), zeros((batch_size, e)) + 1, zeros((batch_size, target_count)),
             zeros((batch_size, e)), zeros((batch_size, target_count)),
-            zeros((batch_size, e)) + .5,
+            zeros((batch_size, e), dtype=plasticity_dtype) + .5,
             zeros((batch_size, k, 2)), zeros((batch_size, k, 2)),
             zeros((batch_size, k)), zeros((batch_size, k)),
             zeros((batch_size, k)), zeros((batch_size, 1)), zeros((batch_size, 1)),
@@ -343,7 +348,9 @@ class NBSCOperator(_NBSC_MODULE_BASE):
                         + (self.release_sites - score_count) * torch.log1p(-score_prob))
             log_probability = torch.where(arrivals, binomial, 0.).sum(dim=-1)
 
-        edge_weight = self.base_weight * (.5 + self.weight_logits.sigmoid()) * (.5 + state.plasticity)
+        edge_weight = self.base_weight * (.5 + self.weight_logits.sigmoid()) * (
+            .5 + state.plasticity.to(self.weight_logits.dtype)
+        )
         sensory_gate = (1 - self.gate_alpha * state.post_trace[:, self.gate_inh]) * (
             1 + self.gate_beta * state.post_trace[:, self.gate_fac]
         )
@@ -367,7 +374,7 @@ class NBSCOperator(_NBSC_MODULE_BASE):
         gain = (self.return_weak + (1 - self.return_weak) * state.return_strong.to(power.dtype)) * (
             1 - .1 * state.return_power
         )
-        emission = torch.ones_like(state.plasticity).index_copy(1, self.return_edge, gain)
+        emission = torch.ones_like(state.plasticity, dtype=history.dtype).index_copy(1, self.return_edge, gain)
 
         # The same fiber geometry supplies force and the next neural drive.
         arm, rest_length = .025, .10
@@ -431,8 +438,15 @@ class NBSCOperator(_NBSC_MODULE_BASE):
         rates = .01 + .10 * self.stdp_logits.sigmoid()
         ltp = rates[:, 0] * pre * spikes[:, self.target]
         ltd = rates[:, 1] * post[:, self.target_slot] * arrivals
-        slow = .5 + exp(-h / 120.) * (state.plasticity - .5)
-        plasticity = (1 - ltp - ltd) * slow + ltp
+        plasticity_dtype = state.plasticity.dtype
+        plasticity_acc = state.plasticity.to(
+            torch.float64 if plasticity_dtype == torch.float64 else torch.float32
+        )
+        slow = .5 + exp(-h / 120.) * (plasticity_acc - .5)
+        plasticity = (
+            (1.0 - ltp.to(plasticity_acc.dtype) - ltd.to(plasticity_acc.dtype)) * slow
+            + ltp.to(plasticity_acc.dtype)
+        ).to(plasticity_dtype)
         pre_trace = torch.where(arrivals, 1., pre)
         post_trace = torch.where(spikes[:, self.target_neurons], 1., post)
 

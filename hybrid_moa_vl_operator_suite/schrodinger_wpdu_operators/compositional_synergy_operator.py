@@ -445,7 +445,7 @@ def butterfly_cascade_apply_np(
         Mixed array of shape ``(..., N)`` with ``||out||_2 <= ||x||_2``.
 
     """
-    out = np.array(x, copy=True)
+    out = np.array(x, dtype=np.result_type(np.asarray(x).dtype, np.float64), copy=True)
     dim = out.shape[-1]
     if dim <= 1:
         return out
@@ -568,7 +568,8 @@ def mcwf_single_step_np(
     branch_norms_sq = np.real(np.sum(branches * branches.conj(), axis=-1))
     probs = branch_norms_sq / np.sum(branch_norms_sq)
     idx = int(rng.choice(len(probs), p=probs))
-    scale = math.sqrt(norm_sq / max(float(branch_norms_sq[idx]), 1e-30))
+    branch_norm_sq = float(branch_norms_sq[idx])
+    scale = math.sqrt(norm_sq / branch_norm_sq) if branch_norm_sq > 0.0 else 0.0
     return branches[idx] * scale, idx, probs
 
 
@@ -1151,6 +1152,10 @@ if HAS_TORCH:
 
         def forward(self, x: torch.Tensor) -> CompositionalSynergyOutput:
             """Execute ``Stage 1 → Stage 2 → Stage 3 → Stage 4``."""
+            if self.cfg.interface == "real_imag" and x.shape[-1] != 2:
+                raise ValueError(
+                    f"real_imag interface requires last dimension 2, got {x.shape[-1]}"
+                )
             psi = (
                 torch.complex(x[..., 0], x[..., 1])
                 if self.cfg.interface == "real_imag"

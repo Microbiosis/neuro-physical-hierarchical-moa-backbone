@@ -533,9 +533,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "等量平移三个权重导致 CPU 输出失效 / 在单精度下，把三路等权参数从 0 同时改为 100。CPU 输出出现 128 个 NaN，GPU 输出仍有限，与平移前最大相差约 5.96×10⁻⁷。",
-      "source": "自举 / 2216–2222"
+      "source": "自举 / 2216–2222",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "044",
@@ -577,9 +579,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "两个零值配置触发不同的运行错误 / 将 num_pairs 设为 0 时，程序对空张量取最大值。将 alpha_init 设为 0 时，对数运算超出定义域。常规参数下能正常运行。",
-      "source": "自举 / 146–153、2818 / 2869"
+      "source": "自举 / 146–153、2818 / 2869",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "048",
@@ -588,9 +592,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "旧格式状态在分段续算时丢失步数 / 把 16 步拆为 7 步和 9 步。六元状态只计 9 步，输出与连续计算相差 0.00615。七元状态计满 16 步，输出一致。",
-      "source": "宇称 / 1447 / 1748–1750"
+      "source": "宇称 / 1447 / 1748–1750",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "049",
@@ -599,9 +605,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "单份状态用于两个样本时，模块处理不一致 / 宇称模块把同一份状态广播给两个样本，输出与显式复制状态一致。局部更新模块到第二步后堆叠状态时，批量维分别为 1 和 2，导致计算失败。",
-      "source": "宇称 1748–1775 / 局部 / 1345–1357 / 1475"
+      "source": "宇称 1748–1775 / 局部 / 1345–1357 / 1475",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "050",
@@ -610,9 +618,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "末态全零时，半精度诊断指标变为 NaN / 仅输入零值时默认配置正常。再将投影偏置清零，使末态全为零，半精度指标变为 NaN，单精度指标为 0。两种精度的主输出都保持有限。",
-      "source": "宇称 / 1791"
+      "source": "宇称 / 1791",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "051",
@@ -621,9 +631,11 @@
       "batch": "B4",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "半精度熵失效，模式拼错后能读到未来输入 / 使用半精度因果注意力时，主输出有限，熵为 NaN。模式名称拼错后结果与全可见模式一致，改变未来输入使首位输出变化 1.82，正常因果模式下变化为 0。",
-      "source": "量子资源 / 1141 / 1160–1186"
+      "source": "量子资源 / 1141 / 1160–1186",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "052",
@@ -632,9 +644,11 @@
       "batch": "B4",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "相关系数与标准皮尔逊相关系数不符 / 序列长度为 1 时指标为 NaN。长度为 4 时，模块给出 −0.05266，按标准公式计算为 −0.07022，前者只有后者的 75%。",
-      "source": "脊髓 / 1597–1606"
+      "source": "脊髓 / 1597–1606",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "053",
@@ -643,9 +657,11 @@
       "batch": "B4",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "半精度舍入使多步衰减没有生效 / 初值设为 1，使用默认步长，在无驱动条件下运行 100 步。半精度结果仍为 1，单精度和双精度结果分别约为 0.9995827 和 0.9995835。",
-      "source": "可塑性 / 434"
+      "source": "可塑性 / 434",
+      "regression_test": "tests/test_b4_bootstrap_state_regressions.py",
+      "verification_note": "B4 回归与相关算子验收通过"
     },
     {
       "id": "054",
@@ -654,9 +670,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "verified_existing",
       "finding": "通道数从 255 增至 256 后半精度损失失效 / 保持通道内容相同，半精度下 255 通道的损失为 0.02248，256 通道变为 NaN。改用单精度后，256 通道的损失为 0.0225。",
-      "source": "波粒 / 481–496"
+      "source": "波粒 / 481–496",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "现有实现回归通过"
     },
     {
       "id": "055",
@@ -665,9 +683,11 @@
       "batch": "B5",
       "priority": "P1",
       "disposition": "regression_only",
-      "verification_status": "pending",
+      "verification_status": "verified_existing",
       "finding": "撤回零波态反向传播会产生非有限梯度的判断 / 对零波态的范数漂移求导，覆盖 CPU 与 GPU、单精度与双精度、复数与实虚分量两种表示。8 组的输入梯度和参数梯度都保持有限。",
-      "source": "波粒 / 195、742"
+      "source": "波粒 / 195、742",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "现有实现回归通过"
     },
     {
       "id": "056",
@@ -676,9 +696,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "零截断限或零次迭代破坏矩阵归一化 / 对 3×3 的全零得分矩阵做归一化。截断限设为 0 时产生非有限值，迭代次数设为 0 时列和为 3，默认参数下列和约为 0.999999。",
-      "source": "波粒 / 449–455"
+      "source": "波粒 / 449–455",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "057",
@@ -698,9 +720,11 @@
       "batch": "B5",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "恒等通道显著压低极小的非零输入 / 恒等通道能保持输入 1 不变，但输入降为 10⁻²⁰ 时，输出只剩约 10⁻²⁵，缩小了五个数量级。",
-      "source": "组合 / 568–572"
+      "source": "组合 / 568–572",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "059",
@@ -742,9 +766,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "均匀混合的结果被整数类型截断 / 用整数向量 [1, 0] 做均匀混合，得到 [0, 0]。相同数值改用浮点类型，输出为 [0.5, 0.5]。",
-      "source": "组合 / 448、471–472"
+      "source": "组合 / 448、471–472",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "063",
@@ -753,9 +779,11 @@
       "batch": "B5",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "缩放度量后，公共支撑空间被判为空 / 比较单位矩阵与其 10⁻¹² 倍缩放，方向相同却报“无公共非退化支撑子空间”。比较两个单位矩阵时，公共秩为 2。",
-      "source": "黎曼 / 333–347"
+      "source": "黎曼 / 333–347",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "064",
@@ -764,9 +792,11 @@
       "batch": "B5",
       "priority": "P1",
       "disposition": "contract_decision",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "含负特征值的矩阵也能通过度量计算 / 传入两个相同的对角矩阵，对角元素为 1 和 −1。计算未拒绝不定矩阵，返回的有效秩为 1，距离为 0。",
-      "source": "黎曼 / 317–328"
+      "source": "黎曼 / 317–328",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "065",
@@ -775,9 +805,11 @@
       "batch": "B5",
       "priority": "P1",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "配置和计算对零容差的要求不一致 / 秩容差设为 0 时，配置对象可创建。把同一参数传入对齐损失后，接口要求容差必须严格大于 0。",
-      "source": "跨模态 104–109 / 黎曼 308–309"
+      "source": "跨模态 104–109 / 黎曼 308–309",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "066",
@@ -786,9 +818,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "无效权重或空点集会使诊断返回 NaN / 分别传入 NaN 权重、无穷大权重和空点集，三种情况均得到 NaN。使用有效权重的对照结果约为 1.11×10⁻¹⁶。",
-      "source": "黎曼 / 427–430 / 653–658"
+      "source": "黎曼 / 427–430 / 653–658",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "067",
@@ -797,9 +831,11 @@
       "batch": "B5",
       "priority": "P0",
       "disposition": "fix_or_reject",
-      "verification_status": "pending",
+      "verification_status": "fixed",
       "finding": "末维含三个分量时，第三个分量被忽略 / 组合模块和交错模块均接受末维长度为 3 的输入。删除第三个分量后，两者的输出与删除前完全相同。",
-      "source": "组合 1154–1158 / 交错 490–493"
+      "source": "组合 1154–1158 / 交错 490–493",
+      "regression_test": "tests/test_b5_wpdu_metric_regressions.py",
+      "verification_note": "B5 回归与 WPDU/度量验收通过"
     },
     {
       "id": "068",

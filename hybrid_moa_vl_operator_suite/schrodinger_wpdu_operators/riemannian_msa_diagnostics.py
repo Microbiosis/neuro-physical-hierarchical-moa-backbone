@@ -320,7 +320,11 @@ def common_subspace_spectral_ratio_np(
     max2 = float(np.max(evals2))
     if max1 <= 0.0 or max2 <= 0.0:
         raise ValueError("Both metric matrices must have at least one positive eigval.")
+    if float(np.min(evals1)) < -rank_tol * max1 or float(np.min(evals2)) < -rank_tol * max2:
+        raise ValueError("Metric matrices must be positive semi-definite.")
 
+    g1 = g1 / max1
+    g2 = g2 / max2
     mask1 = evals1 > rank_tol * max1
     mask2 = evals2 > rank_tol * max2
     r1 = int(np.sum(mask1))
@@ -425,8 +429,13 @@ def snn_fisher_rao_msa_np(
         w = np.full(num_pts, 1.0 / num_pts, dtype=np.float64)
     else:
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if w.shape[0] != num_pts or np.any(w < 0.0) or float(np.sum(w)) <= 0.0:
-            raise ValueError("weights must be non-negative with positive sum.")
+        if (
+            w.shape[0] != num_pts
+            or not np.isfinite(w).all()
+            or np.any(w < 0.0)
+            or float(np.sum(w)) <= 0.0
+        ):
+            raise ValueError("weights must be finite, non-negative with positive sum.")
         w = w / float(np.sum(w))
 
     dists = np.empty(num_pts, dtype=np.float64)
@@ -479,8 +488,13 @@ def metric_similarity_analysis_np(
         w = np.full(num_pts, 1.0 / num_pts, dtype=np.float64)
     else:
         w = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if w.shape[0] != num_pts or np.any(w < 0.0) or float(np.sum(w)) <= 0.0:
-            raise ValueError("weights must be non-negative with positive sum.")
+        if (
+            w.shape[0] != num_pts
+            or not np.isfinite(w).all()
+            or np.any(w < 0.0)
+            or float(np.sum(w)) <= 0.0
+        ):
+            raise ValueError("weights must be finite, non-negative with positive sum.")
         w = w / float(np.sum(w))
 
     dists = np.empty(num_pts, dtype=np.float64)
@@ -649,6 +663,8 @@ if HAS_TORCH:
             points: torch.Tensor,
         ) -> dict[str, Any]:
             """Compute mean Spectral Ratio MSA distance over ``points (K, m)``."""
+            if points.ndim != 2 or points.shape[0] == 0:
+                raise ValueError("points must be a non-empty 2D array of shape (K, m).")
             dists: list[float] = []
             for idx in range(points.shape[0]):
                 g1 = self.pullback_metric(fn1, points[idx]).detach().cpu().numpy()

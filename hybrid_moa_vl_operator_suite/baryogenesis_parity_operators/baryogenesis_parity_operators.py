@@ -1746,7 +1746,11 @@ if HAS_TORCH:
                 yx0 = torch.full((B, M), yeq0, device=x.device, dtype=x.dtype)
                 yb0 = z_bm
             elif len(state) == 6:
-                lr0, li0, rr0, ri0, yx0, yb0 = state
+                raise ValueError(
+                    "Legacy six-element ChiralBoltzmann state is ambiguous because it "
+                    "does not contain the absolute step offset. Use the seven-element "
+                    "state returned by return_state=True."
+                )
             elif len(state) == 7:
                 lr0, li0, rr0, ri0, yx0, yb0, step_tensor = state
                 if not isinstance(step_tensor, torch.Tensor) or step_tensor.numel() != 1:
@@ -1783,11 +1787,11 @@ if HAS_TORCH:
             out = self.out_norm(x + self.out_proj(chiral_out))
 
             with torch.no_grad():
-                n_l = (lrt.pow(2) + lit.pow(2)).mean()
-                n_r = (rrt.pow(2) + rit.pow(2)).mean()
+                n_l = (lrt.pow(2) + lit.pow(2)).float().mean()
+                n_r = (rrt.pow(2) + rit.pow(2)).float().mean()
                 diagnostics = {
-                    "terminal_baryon_asymmetry_yb": float(ybt.mean().item()),
-                    "terminal_heavy_boson_yx": float(yxt.mean().item()),
+                    "terminal_baryon_asymmetry_yb": float(ybt.float().mean().item()),
+                    "terminal_heavy_boson_yx": float(yxt.float().mean().item()),
                     "chiral_lr_imbalance": float(((n_l - n_r) / (n_l + n_r + 1e-8)).item()),
                     "mean_phi_cp": float(self.phi_cp.mean().item()),
                     "step_offset": step_offset + L,

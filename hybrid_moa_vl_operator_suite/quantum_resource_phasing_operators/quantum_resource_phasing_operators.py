@@ -81,6 +81,10 @@ class QuantumResourcePhasingConfig:
             raise ValueError("Distance softening constants must be positive.")
         if self.energy_eps <= 0.0:
             raise ValueError("energy_eps must be positive.")
+        if self.mixing_mode not in ("causal", "full"):
+            raise ValueError(
+                f"mixing_mode must be 'causal' or 'full', got {self.mixing_mode!r}"
+            )
 
 
 @dataclass
@@ -1183,7 +1187,8 @@ if HAS_TORCH:
                     "mean_dqi_reliability": float(reliability.mean().item()),
                     "mean_lambda_eff": float(lambda_eff.mean().item()),
                     "mean_pair_attention_entropy": float(
-                        (-(attention.clamp_min(1e-12) * attention.clamp_min(1e-12).log())
+                        (-(attention.float().clamp_min(1e-12)
+                           * attention.float().clamp_min(1e-12).log())
                          .sum(dim=-1).mean()).item()
                     ),
                 }

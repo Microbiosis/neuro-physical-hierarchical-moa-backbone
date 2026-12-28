@@ -1783,6 +1783,18 @@ if HAS_TORCH:
             eta_gate, gamma_forget = gates.chunk(2, dim=-1)
 
             w_init = self.w_base if state is None else state
+            if state is not None:
+                if state.ndim != 4:
+                    raise ValueError(
+                        f"state must have shape [B, G, D_g, D_g], got {tuple(state.shape)}"
+                    )
+                if state.shape[0] == 1 and B != 1:
+                    state = state.expand(B, -1, -1, -1).contiguous()
+                    w_init = state
+                elif state.shape[0] != B:
+                    raise ValueError(
+                        f"state batch size {state.shape[0]} does not match input batch size {B}"
+                    )
             y_rec_4d, w_fast = PersistentDeltaOjaSRAMFunction.apply(
                 q, k, v, w_init, eta_gate, gamma_forget, self.config.recurrent_beta_oja
             )

@@ -446,6 +446,12 @@ def sinkhorn_doubly_stochastic(
 ) -> Tensor:
     """Project ``[..., N, N]`` logits onto the Birkhoff polytope ``B_N``."""
     _require_torch("sinkhorn_doubly_stochastic")
+    if not math.isfinite(logit_bound) or logit_bound <= 0.0:
+        raise ValueError(f"logit_bound must be finite and positive, got {logit_bound}")
+    if int(n_iters) < 1:
+        raise ValueError(f"n_iters must be positive, got {n_iters}")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps}")
     bounded = logit_bound * torch.tanh(logits / logit_bound)
     x = bounded - bounded.amax(dim=(-2, -1), keepdim=True)
     m = torch.exp(x).clamp_min(eps)

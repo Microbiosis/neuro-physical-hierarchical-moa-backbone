@@ -101,12 +101,14 @@ class CrossModalSemigroupConfig:
         for name, value in (
             ("dt", self.dt),
             ("lindblad_gamma", self.lindblad_gamma),
-            ("rank_tol", self.rank_tol),
             ("fiber_floor", self.fiber_floor),
         ):
             if not math.isfinite(value) or value < 0.0:
                 msg = f"{name} must be finite and non-negative (got {value})."
                 raise ValueError(msg)
+        if not math.isfinite(self.rank_tol) or self.rank_tol <= 0.0:
+            msg = f"rank_tol must be finite and strictly positive (got {self.rank_tol})."
+            raise ValueError(msg)
 
 
 def _validate_nonneg_dt(dt: float, name: str = "dt") -> None:

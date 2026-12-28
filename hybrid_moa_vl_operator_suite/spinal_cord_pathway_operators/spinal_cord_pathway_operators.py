@@ -1596,9 +1596,9 @@ if HAS_TORCH:
             with torch.no_grad():
                 yf_c = yf.float() - yf.float().mean(dim=1, keepdim=True)
                 ye_c = ye.float() - ye.float().mean(dim=1, keepdim=True)
-                corr = (yf_c * ye_c).mean(dim=1) / (
-                    yf_c.std(dim=1).clamp_min(1e-6) * ye_c.std(dim=1).clamp_min(1e-6)
-                )
+                corr = (yf_c * ye_c).mean(dim=1) / torch.sqrt(
+                    (yf_c * yf_c).mean(dim=1) * (ye_c * ye_c).mean(dim=1)
+                ).clamp_min(1e-6)
                 diagnostics = {
                     "mean_flexor_rate": float(yf.float().mean().item()),
                     "mean_extensor_rate": float(ye.float().mean().item()),
