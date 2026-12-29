@@ -922,6 +922,39 @@ class QuantumResourcePhasingAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root-mean-square normalization."""
@@ -1244,15 +1277,15 @@ if HAS_TORCH:
                 gap = F.softplus(gap_raw.to(acc_dtype)) + self.config.energy_eps
                 spectral_norm = gap + F.softplus(norm_raw.to(acc_dtype)) + self.config.energy_eps
                 lambda_eff = torch.sqrt(gap * (2.0 * spectral_norm - gap))
-                diagnostics = {
-                    "mean_inverse_sqrt": float(inv_sqrt.mean().item()),
-                    "mean_failure_proxy": float(failure.mean().item()),
-                    "mean_dqi_reliability": float(reliability.mean().item()),
-                    "mean_lambda_eff": float(lambda_eff.mean().item()),
-                    "mean_pair_attention_entropy": float(
-                        (entropy_sum / (batch * self.n_heads * seq_len)).item()
+                diagnostics = _LazyDiagDict({
+                    "mean_inverse_sqrt": inv_sqrt.mean(),
+                    "mean_failure_proxy": failure.mean(),
+                    "mean_dqi_reliability": reliability.mean(),
+                    "mean_lambda_eff": lambda_eff.mean(),
+                    "mean_pair_attention_entropy": (
+                        (entropy_sum / (batch * self.n_heads * seq_len))
                     ),
-                }
+                })
             return out, diagnostics
 
         def _pair_attention_chunk(
@@ -1597,21 +1630,21 @@ if HAS_TORCH:
 
             with torch.no_grad():
                 r_norm = torch.sqrt((rx * rx + ry * ry + rz * rz).float())
-                min_eig = float((0.5 * (1.0 - r_norm)).min().item())
-                max_purity = float((0.5 * (1.0 + r_norm * r_norm)).max().item())
-                c_l1 = float(torch.sqrt((rx * rx + ry * ry).float()).mean().item())
+                min_eig = (0.5 * (1.0 - r_norm)).min()
+                max_purity = (0.5 * (1.0 + r_norm * r_norm)).max()
+                c_l1 = torch.sqrt((rx * rx + ry * ry).float()).mean()
                 p_r = (0.5 * (1.0 + r_norm.clamp(max=1.0 - 1e-7))).clamp(1e-7, 1.0 - 1e-7)
                 p_z = (0.5 * (1.0 + rz.float().abs().clamp(max=1.0 - 1e-7))).clamp(1e-7, 1.0 - 1e-7)
                 h_r = -(p_r * torch.log2(p_r) + (1.0 - p_r) * torch.log2(1.0 - p_r))
                 h_z = -(p_z * torch.log2(p_z) + (1.0 - p_z) * torch.log2(1.0 - p_z))
-                c_rel = float((h_z - h_r).clamp_min(0.0).mean().item())
-                diagnostics = {
+                c_rel = (h_z - h_r).clamp_min(0.0).mean()
+                diagnostics = _LazyDiagDict({
                     "min_density_eigenvalue": min_eig,
                     "max_purity": max_purity,
                     "mean_coherence_l1": c_l1,
                     "mean_coherence_rel_bits": c_rel,
-                    "mean_vn_entropy_bits": float(h_r.mean().item()),
-                }
+                    "mean_vn_entropy_bits": h_r.mean(),
+                })
             return out, diagnostics
 
 

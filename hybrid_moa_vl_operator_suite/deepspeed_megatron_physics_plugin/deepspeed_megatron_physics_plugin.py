@@ -115,6 +115,7 @@ __all__ = [
     "HybridPhysicalMoABlock",
     "HybridPhysicalMoABlockFunction",
     "DeepSpeedZeROCompatibleWrapper",
+    "consolidate_partition_checkpoints_to_full_state_dict",
     "MegatronSequenceParallelPlugin",
 ]
 
@@ -198,23 +199,25 @@ def fused_stage0_schwinger_zpe_kernel(
 def fused_stage0_schwinger_zpe_bwd_kernel(
     Dy_ptr, X_ptr, Omega_raw_ptr, M_gap_raw_ptr, Alpha_raw_ptr, W0_ptr,
     DX_ptr, DOm_raw_ptr, DM_raw_ptr, DAl_raw_ptr,
-    stride_bl, stride_d,
+    stride_bl, stride_d, N_ROWS, BLOCK_ROWS: tl.constexpr,
     D: tl.constexpr, BLOCK_D: tl.constexpr,
     ACC: tl.constexpr = tl.float32,
     FP64: tl.constexpr = False,
 ):
-    """Stage 0 Native GPU Backward Kernel (dX + atomic param grads in ACC)."""
+    """Stage 0 Native GPU Backward Kernel (dX + independent parameter partials in ACC)."""
     pid_bl = tl.program_id(0)
     pid_d = tl.program_id(1)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
+    rows = pid_bl * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    valid = (rows[:, None] < N_ROWS) & mask_d[None, :]
     eps_v = tl.full((), 1e-4, dtype=ACC)
     zero_v = tl.full((), 0.0, dtype=ACC)
 
-    base = pid_bl * stride_bl + offs_d * stride_d
+    base = rows[:, None] * stride_bl + offs_d * stride_d
     w0 = tl.load(W0_ptr).to(ACC)
-    dy = tl.load(Dy_ptr + base, mask=mask_d, other=0.0).to(ACC) * w0
-    x = tl.load(X_ptr + base, mask=mask_d, other=0.0).to(ACC)
+    dy = tl.load(Dy_ptr + base, mask=valid, other=0.0).to(ACC) * w0
+    x = tl.load(X_ptr + base, mask=valid, other=0.0).to(ACC)
 
     omega_raw = tl.load(Omega_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
     m_raw = tl.load(M_gap_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
@@ -249,10 +252,10 @@ def fused_stage0_schwinger_zpe_bwd_kernel(
     d_mg_raw = (dy * amp * (-g_s * 2.0 * mg * inv_e)) * d_sp_mg
     d_al_raw = (dy * g_s * om * x * inv_s) * (al * (1.0 - al))
 
-    tl.store(DX_ptr + base, dx.to(DX_ptr.dtype.element_ty), mask=mask_d)
-    tl.atomic_add(DOm_raw_ptr + offs_d, d_om_raw.to(DOm_raw_ptr.dtype.element_ty), mask=mask_d)
-    tl.atomic_add(DM_raw_ptr + offs_d, d_mg_raw.to(DM_raw_ptr.dtype.element_ty), mask=mask_d)
-    tl.atomic_add(DAl_raw_ptr + offs_d, d_al_raw.to(DAl_raw_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DX_ptr + base, dx.to(DX_ptr.dtype.element_ty), mask=valid)
+    tl.store(DOm_raw_ptr + pid_bl * D + offs_d, tl.sum(d_om_raw, axis=0).to(DOm_raw_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DM_raw_ptr + pid_bl * D + offs_d, tl.sum(d_mg_raw, axis=0).to(DM_raw_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DAl_raw_ptr + pid_bl * D + offs_d, tl.sum(d_al_raw, axis=0).to(DAl_raw_ptr.dtype.element_ty), mask=mask_d)
 
 
 @triton.jit
@@ -441,10 +444,10 @@ def fused_stage1_symplectic_reflex_bwd_kernel(
     tl.store(DQ_init_ptr + init_off, lam_q_next.to(DQ_init_ptr.dtype.element_ty), mask=mask_dh)
     tl.store(DP_init_ptr + init_off, lam_p_next.to(DP_init_ptr.dtype.element_ty), mask=mask_dh)
 
-    tl.atomic_add(DOm_raw_ptr + offs_dh, (acc_omega * d_sp_om).to(DOm_raw_ptr.dtype.element_ty), mask=mask_dh)
-    tl.atomic_add(DGm_raw_ptr + offs_dh, (acc_gamma * gamma_eff * (1.0 - gamma_eff)).to(DGm_raw_ptr.dtype.element_ty), mask=mask_dh)
-    tl.atomic_add(DDt_raw_ptr + offs_dh, (acc_dt * dt_eff * (1.0 - dt_eff)).to(DDt_raw_ptr.dtype.element_ty), mask=mask_dh)
-    tl.atomic_add(DKp_raw_ptr + offs_dh, (acc_kappa * d_sp_kp).to(DKp_raw_ptr.dtype.element_ty), mask=mask_dh)
+    tl.store(DOm_raw_ptr + pid_b * Dh + offs_dh, (acc_omega * d_sp_om).to(DOm_raw_ptr.dtype.element_ty), mask=mask_dh)
+    tl.store(DGm_raw_ptr + pid_b * Dh + offs_dh, (acc_gamma * gamma_eff * (1.0 - gamma_eff)).to(DGm_raw_ptr.dtype.element_ty), mask=mask_dh)
+    tl.store(DDt_raw_ptr + pid_b * Dh + offs_dh, (acc_dt * dt_eff * (1.0 - dt_eff)).to(DDt_raw_ptr.dtype.element_ty), mask=mask_dh)
+    tl.store(DKp_raw_ptr + pid_b * Dh + offs_dh, (acc_kappa * d_sp_kp).to(DKp_raw_ptr.dtype.element_ty), mask=mask_dh)
 
 
 @triton.jit
@@ -483,7 +486,7 @@ def fused_stage3_crossmodal_fastweight_kernel(
 def fused_stage3_crossmodal_fastweight_bwd_kernel(
     Dy_ptr, X_ptr, Branch_mix_raw_ptr, W3_ptr,
     DX_ptr, DBm_raw_ptr,
-    stride_bl, stride_d,
+    stride_bl, stride_d, N_ROWS, BLOCK_ROWS: tl.constexpr,
     D: tl.constexpr, BLOCK_D: tl.constexpr,
     ACC: tl.constexpr = tl.float32,
     FP64: tl.constexpr = False,
@@ -493,17 +496,19 @@ def fused_stage3_crossmodal_fastweight_bwd_kernel(
     pid_d = tl.program_id(1)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
+    rows = pid_bl * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    valid = (rows[:, None] < N_ROWS) & mask_d[None, :]
 
     w3 = tl.load(W3_ptr).to(ACC)
-    row_base = pid_bl * stride_bl
+    row_base = rows[:, None] * stride_bl
     base = row_base + offs_d * stride_d
     offs_prev = (offs_d - 1 + D) % D
     offs_next = (offs_d + 1) % D
 
-    dy_d = tl.load(Dy_ptr + base, mask=mask_d, other=0.0).to(ACC) * w3
-    dy_next = tl.load(Dy_ptr + row_base + offs_next * stride_d, mask=mask_d, other=0.0).to(ACC) * w3
-    x_d = tl.load(X_ptr + base, mask=mask_d, other=0.0).to(ACC)
-    x_prev = tl.load(X_ptr + row_base + offs_prev * stride_d, mask=mask_d, other=0.0).to(ACC)
+    dy_d = tl.load(Dy_ptr + base, mask=valid, other=0.0).to(ACC) * w3
+    dy_next = tl.load(Dy_ptr + row_base + offs_next * stride_d, mask=valid, other=0.0).to(ACC) * w3
+    x_d = tl.load(X_ptr + base, mask=valid, other=0.0).to(ACC)
+    x_prev = tl.load(X_ptr + row_base + offs_prev * stride_d, mask=valid, other=0.0).to(ACC)
 
     bm_raw = tl.load(Branch_mix_raw_ptr + offs_d, mask=mask_d, other=0.0).to(ACC)
     bm_next = tl.load(Branch_mix_raw_ptr + offs_next, mask=mask_d, other=0.0).to(ACC)
@@ -517,8 +522,8 @@ def fused_stage3_crossmodal_fastweight_bwd_kernel(
     dx = (1.0 - w_mix) * dy_d + w_mix_next * dy_next
     d_bm = dy_d * (x_prev - x_d) * w_mix * (1.0 - w_mix)
 
-    tl.store(DX_ptr + base, dx.to(DX_ptr.dtype.element_ty), mask=mask_d)
-    tl.atomic_add(DBm_raw_ptr + offs_d, d_bm.to(DBm_raw_ptr.dtype.element_ty), mask=mask_d)
+    tl.store(DX_ptr + base, dx.to(DX_ptr.dtype.element_ty), mask=valid)
+    tl.store(DBm_raw_ptr + pid_bl * D + offs_d, tl.sum(d_bm, axis=0).to(DBm_raw_ptr.dtype.element_ty), mask=mask_d)
 
 
 @triton.jit
@@ -566,7 +571,7 @@ def fused_stage6_dbi_membrane_kernel(
 def fused_stage6_dbi_membrane_bwd_kernel(
     Dy_ptr, X_ptr, Tau_raw_ptr, Beta_raw_ptr, W6_ptr,
     DX_ptr, DTau_raw_ptr, DBeta_raw_ptr,
-    stride_bl, stride_d,
+    stride_bl, stride_d, N_ROWS, BLOCK_ROWS: tl.constexpr,
     Dg: tl.constexpr, BLOCK_DG: tl.constexpr,
     ACC: tl.constexpr = tl.float32,
     FP64: tl.constexpr = False,
@@ -576,15 +581,17 @@ def fused_stage6_dbi_membrane_bwd_kernel(
     pid_dg = tl.program_id(1)
     offs_dg = pid_dg * BLOCK_DG + tl.arange(0, BLOCK_DG)
     mask_dg = offs_dg < Dg
+    rows = pid_bl * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    valid = (rows[:, None] < N_ROWS) & mask_dg[None, :]
     eps_v = tl.full((), 1e-4, dtype=ACC)
     zero_v = tl.full((), 0.0, dtype=ACC)
 
     w6 = tl.load(W6_ptr).to(ACC)
-    base = pid_bl * stride_bl + offs_dg * stride_d
-    dy1 = tl.load(Dy_ptr + base, mask=mask_dg, other=0.0).to(ACC) * w6
-    dy2 = tl.load(Dy_ptr + base + Dg * stride_d, mask=mask_dg, other=0.0).to(ACC) * w6
-    x1 = tl.load(X_ptr + base, mask=mask_dg, other=0.0).to(ACC)
-    x2 = tl.load(X_ptr + base + Dg * stride_d, mask=mask_dg, other=0.0).to(ACC)
+    base = rows[:, None] * stride_bl + offs_dg * stride_d
+    dy1 = tl.load(Dy_ptr + base, mask=valid, other=0.0).to(ACC) * w6
+    dy2 = tl.load(Dy_ptr + base + Dg * stride_d, mask=valid, other=0.0).to(ACC) * w6
+    x1 = tl.load(X_ptr + base, mask=valid, other=0.0).to(ACC)
+    x2 = tl.load(X_ptr + base + Dg * stride_d, mask=valid, other=0.0).to(ACC)
 
     tau_raw = tl.load(Tau_raw_ptr + offs_dg, mask=mask_dg, other=0.0).to(ACC)
     beta_raw = tl.load(Beta_raw_ptr + offs_dg, mask=mask_dg, other=0.0).to(ACC)
@@ -617,10 +624,10 @@ def fused_stage6_dbi_membrane_bwd_kernel(
     dx1 = -dy1 * d_dbi * tau_eff + 2.0 * x1 * g_estr + g_fflx * x2
     dx2 = dy2 * d_dbi * tau_eff + 2.0 * x2 * g_estr + g_fflx * x1
 
-    tl.store(DX_ptr + base, dx1.to(DX_ptr.dtype.element_ty), mask=mask_dg)
-    tl.store(DX_ptr + base + Dg * stride_d, dx2.to(DX_ptr.dtype.element_ty), mask=mask_dg)
-    tl.atomic_add(DTau_raw_ptr + offs_dg, d_tau_raw.to(DTau_raw_ptr.dtype.element_ty), mask=mask_dg)
-    tl.atomic_add(DBeta_raw_ptr + offs_dg, d_beta_raw.to(DBeta_raw_ptr.dtype.element_ty), mask=mask_dg)
+    tl.store(DX_ptr + base, dx1.to(DX_ptr.dtype.element_ty), mask=valid)
+    tl.store(DX_ptr + base + Dg * stride_d, dx2.to(DX_ptr.dtype.element_ty), mask=valid)
+    tl.store(DTau_raw_ptr + pid_bl * Dg + offs_dg, tl.sum(d_tau_raw, axis=0).to(DTau_raw_ptr.dtype.element_ty), mask=mask_dg)
+    tl.store(DBeta_raw_ptr + pid_bl * Dg + offs_dg, tl.sum(d_beta_raw, axis=0).to(DBeta_raw_ptr.dtype.element_ty), mask=mask_dg)
 
 
 # ==============================================================================
@@ -820,25 +827,28 @@ def dispatch_triton_cuda_backward(
     dq_init = torch.empty_like(q_init_c, memory_format=torch.contiguous_format)
     dp_init = torch.empty_like(p_init_c, memory_format=torch.contiguous_format)
 
-    d_s0_om = torch.zeros_like(s0_om, dtype=acc_dtype)
-    d_s0_mg = torch.zeros_like(s0_mg, dtype=acc_dtype)
-    d_s0_al = torch.zeros_like(s0_al, dtype=acc_dtype)
+    # 每个线程块只写自己的行和通道区间，随后沿第一维按固定顺序归约。
+    block_rows = 8 if is_fp64 else 16
+    partial_rows = triton.cdiv(B * L, block_rows)
+    d_s0_om = torch.empty((partial_rows, D), dtype=acc_dtype, device=dev)
+    d_s0_mg = torch.empty((partial_rows, D), dtype=acc_dtype, device=dev)
+    d_s0_al = torch.empty((partial_rows, D), dtype=acc_dtype, device=dev)
 
-    d_s1_om = torch.zeros_like(s1_om, dtype=acc_dtype)
-    d_s1_gm = torch.zeros_like(s1_gm, dtype=acc_dtype)
-    d_s1_dt = torch.zeros_like(s1_dt, dtype=acc_dtype)
-    d_s1_kp = torch.zeros_like(s1_kp, dtype=acc_dtype)
+    d_s1_om = torch.empty((B, Dh), dtype=acc_dtype, device=dev)
+    d_s1_gm = torch.empty((B, Dh), dtype=acc_dtype, device=dev)
+    d_s1_dt = torch.empty((B, Dh), dtype=acc_dtype, device=dev)
+    d_s1_kp = torch.empty((B, Dh), dtype=acc_dtype, device=dev)
 
-    d_s3_bm = torch.zeros_like(s3_bm, dtype=acc_dtype)
-    d_s6_tu = torch.zeros_like(s6_tu, dtype=acc_dtype)
-    d_s6_bt = torch.zeros_like(s6_bt, dtype=acc_dtype)
+    d_s3_bm = torch.empty((partial_rows, D), dtype=acc_dtype, device=dev)
+    d_s6_tu = torch.empty((partial_rows, Dg), dtype=acc_dtype, device=dev)
+    d_s6_bt = torch.empty((partial_rows, Dg), dtype=acc_dtype, device=dev)
 
     BLOCK_D = triton.next_power_of_2(min(D, 128))
-    grid_bl_d = (B * L, triton.cdiv(D, BLOCK_D))
+    grid_bl_d = (partial_rows, triton.cdiv(D, BLOCK_D))
     fused_stage0_schwinger_zpe_bwd_kernel[grid_bl_d](
         dy_c, x_c, s0_om.contiguous(), s0_mg.contiguous(), s0_al.contiguous(), w0_acc,
         dx0, d_s0_om, d_s0_mg, d_s0_al,
-        D, 1, D=D, BLOCK_D=BLOCK_D, ACC=tl_acc, FP64=is_fp64,
+        D, 1, B * L, BLOCK_ROWS=block_rows, D=D, BLOCK_D=BLOCK_D, ACC=tl_acc, FP64=is_fp64,
     )
 
     BLOCK_DH = triton.next_power_of_2(min(Dh, 64))
@@ -858,15 +868,15 @@ def dispatch_triton_cuda_backward(
     fused_stage3_crossmodal_fastweight_bwd_kernel[grid_bl_d](
         dy_c, x_c, s3_bm.contiguous(), w3_acc,
         dx3, d_s3_bm,
-        D, 1, D=D, BLOCK_D=BLOCK_D, ACC=tl_acc, FP64=is_fp64,
+        D, 1, B * L, BLOCK_ROWS=block_rows, D=D, BLOCK_D=BLOCK_D, ACC=tl_acc, FP64=is_fp64,
     )
 
     BLOCK_DG = triton.next_power_of_2(min(Dg, 64))
-    grid_bl_dg = (B * L, triton.cdiv(Dg, BLOCK_DG))
+    grid_bl_dg = (partial_rows, triton.cdiv(Dg, BLOCK_DG))
     fused_stage6_dbi_membrane_bwd_kernel[grid_bl_dg](
         dy_c, x_c, s6_tu.contiguous(), s6_bt.contiguous(), w6_acc,
         dx6, d_s6_tu, d_s6_bt,
-        D, 1, Dg=Dg, BLOCK_DG=BLOCK_DG, ACC=tl_acc, FP64=is_fp64,
+        D, 1, B * L, BLOCK_ROWS=block_rows, Dg=Dg, BLOCK_DG=BLOCK_DG, ACC=tl_acc, FP64=is_fp64,
     )
 
     dx_tot = dy_c + dx0 + dx1 + dx3 + dx6
@@ -879,10 +889,10 @@ def dispatch_triton_cuda_backward(
 
     return (
         dx_tot, dq_init, dp_init,
-        d_s0_om.to(s0_om.dtype), d_s0_mg.to(s0_mg.dtype), d_s0_al.to(s0_al.dtype),
-        d_s1_om.to(s1_om.dtype), d_s1_gm.to(s1_gm.dtype), d_s1_dt.to(s1_dt.dtype), d_s1_kp.to(s1_kp.dtype),
-        d_s3_bm.to(s3_bm.dtype),
-        d_s6_tu.to(s6_tu.dtype), d_s6_bt.to(s6_bt.dtype),
+        d_s0_om.sum(dim=0).to(s0_om.dtype), d_s0_mg.sum(dim=0).to(s0_mg.dtype), d_s0_al.sum(dim=0).to(s0_al.dtype),
+        d_s1_om.sum(dim=0).to(s1_om.dtype), d_s1_gm.sum(dim=0).to(s1_gm.dtype), d_s1_dt.sum(dim=0).to(s1_dt.dtype), d_s1_kp.sum(dim=0).to(s1_kp.dtype),
+        d_s3_bm.sum(dim=0).to(s3_bm.dtype),
+        d_s6_tu.sum(dim=0).to(s6_tu.dtype), d_s6_bt.sum(dim=0).to(s6_bt.dtype),
         dg0, dg1, dg3, dg6,
     )
 
@@ -1273,7 +1283,7 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
             ctx.x_dtype = x.dtype
             return y_tot, q_term, p_term
 
-        raw_gates = [float(g.item()) for g in [g_s0, g_s1, g_s3, g_s6]]
+        raw_gates = [_to_np64(g).reshape(()) for g in (g_s0, g_s1, g_s3, g_s6)]
         w0, w1, w3, w6 = [sigmoid_np(np.array(g, dtype=np.float64)) for g in raw_gates]
         ctx.mode = "cpu_numpy"
         x_np = _to_np64(x)
@@ -1654,6 +1664,89 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
 # ==============================================================================
 # 6. Real DeepSpeed ZeRO-3 Parameter Sharding, AllGather & ReduceScatter Wrapper
 # ==============================================================================
+def _partition_meta(shape, count, rank):
+    total = math.prod(shape)
+    width = (total + count - 1) // count
+    offset = rank * width
+    return dict(shape=tuple(shape), numel=total, chunk_size=width,
+                shard_offset=offset, valid_len=max(0, min(width, total - offset)))
+
+
+def _validated_checkpoints(shards, *, local=None):
+    """先验证完整分片集合或指定进程的单个分片，避免中途修改目标模型。"""
+    parts = list(shards)
+    required = {"rank", "world_size", "zero_stage", "param_meta", "params",
+                "buffers", "ds_grad_shard", "aliases"}
+    if not parts or any(not isinstance(s, dict) or not required.issubset(s) for s in parts):
+        raise ValueError("Invalid or empty ZeRO-3 checkpoint")
+    ref = parts[0]
+    count = ref["world_size"]
+    if type(count) is not int or count < 1 or (local is None and count != len(parts)):
+        raise ValueError("Missing ZeRO-3 shards or invalid world_size")
+    if local is not None and (count, ref["rank"]) != local:
+        raise ValueError("Single shard requires matching world_size and rank")
+    names, grads, buffers = ref["params"], ref["ds_grad_shard"], ref["buffers"]
+    if (not grads.keys() <= names.keys() or names.keys() & buffers.keys()
+            or ref["aliases"].keys() & (names.keys() | buffers.keys())
+            or not set(ref["aliases"].values()) <= names.keys()):
+        raise ValueError("Inconsistent checkpoint keys")
+    seen = set()
+    for s in parts:
+        rank = s["rank"]
+        if (type(rank) is not int or rank in seen or not 0 <= rank < count
+                or s["zero_stage"] != 3 or s["world_size"] != count):
+            raise ValueError("Duplicate or invalid rank, stage or world_size")
+        seen.add(rank)
+        if (s["param_meta"].keys() != names.keys() or s["params"].keys() != names.keys()
+                or s["ds_grad_shard"].keys() != grads.keys() or s["buffers"].keys() != buffers.keys()
+                or s["aliases"] != ref["aliases"]):
+            raise ValueError("Shard keys do not match")
+        for name, first in names.items():
+            shape = ref["param_meta"][name].get("shape")
+            if not isinstance(shape, tuple) or any(type(n) is not int or n < 0 for n in shape):
+                raise ValueError(f"Invalid shape for {name}")
+            meta = _partition_meta(shape, count, rank)
+            if s["param_meta"][name] != meta:
+                raise ValueError(f"Invalid shard metadata for {name}")
+            for field in ("params", "ds_grad_shard") if name in grads else ("params",):
+                t = s[field][name]
+                if (not torch.is_tensor(t) or t.shape != (meta["chunk_size"],)
+                        or t.dtype != first.dtype):
+                    raise ValueError(f"Invalid {field} shard for {name}")
+        for name, buf in s["buffers"].items():
+            if buf.shape != buffers[name].shape or buf.dtype != buffers[name].dtype:
+                raise ValueError(f"Invalid buffer {name}")
+    return sorted(parts, key=lambda s: s["rank"])
+
+
+def _read_partition(parts, field, name, target, rank, count):
+    """只拷贝旧分片与目标区间的交集，跳过补齐位，无需拼接全量权重。"""
+    meta = _partition_meta(parts[0]["param_meta"][name]["shape"], count, rank)
+    out = target.new_zeros(meta["chunk_size"])
+    start = meta["shard_offset"]
+    for s in parts:
+        old = s["param_meta"][name]
+        offset = old["shard_offset"]
+        a = max(start, offset)
+        b = min(start + meta["valid_len"], offset + old["valid_len"])
+        if a < b:
+            out[a-start:b-start].copy_(s[field][name].detach()[a-offset:b-offset])
+    return out
+
+
+def consolidate_partition_checkpoints_to_full_state_dict(shards) -> Dict[str, Any]:
+    """离线恢复标准 state_dict。跨进程可变缓冲区以原进程 0 的值为准。"""
+    parts = _validated_checkpoints(shards)
+    ref = parts[0]
+    state = {k: v.detach().clone() for k, v in ref["buffers"].items()}
+    for name, param in ref["params"].items():
+        flat = _read_partition(parts, "params", name, param, 0, 1)
+        state[name] = flat.view(ref["param_meta"][name]["shape"])
+    for alias, key in ref["aliases"].items():
+        state[alias] = state[key]
+    return state
+
+
 class DeepSpeedZeROCompatibleWrapper:
     """
     Real DeepSpeed ZeRO-1/2/3 Parameter Sharding, All-Gather & Reduce-Scatter Engine.
@@ -1724,6 +1817,89 @@ class DeepSpeedZeROCompatibleWrapper:
             and dist.is_initialized()
             and dist.get_world_size(group=self.dp_group) == self.world_size
         )
+
+    consolidate_partition_checkpoints_to_full_state_dict = staticmethod(
+        consolidate_partition_checkpoints_to_full_state_dict
+    )
+
+    def _checkpoint_layout(self):
+        if not HAS_TORCH or not isinstance(self.block, nn.Module) or self.zero_stage != 3:
+            raise ValueError("Partition checkpoints require a PyTorch ZeRO-3 module")
+        params = dict(self.block.named_parameters())
+        keys = {id(p): k for k, p in params.items()}
+        aliases = {k: keys[id(p)] for k, p in self.block.named_parameters(remove_duplicate=False)
+                   if k not in params}
+        state = self.block.state_dict(keep_vars=True)
+        buffers = {k: v for k, v in self.block.named_buffers(remove_duplicate=False) if k in state}
+        return params, aliases, buffers
+
+    def export_partition_checkpoint(self) -> Dict[str, Any]:
+        """导出当前分片的独立快照，不通信，不改变参数分片状态。"""
+        params, aliases, buffers = self._checkpoint_layout()
+        meta, data, grads = {}, {}, {}
+        for name, p in params.items():
+            m = meta[name] = _partition_meta(p.ds_shape, self.world_size, self.rank)
+            shard = data[name] = p.new_zeros(m["chunk_size"])
+            n = m["valid_len"]
+            offset = 0 if p.ds_status == "PARTITIONED" else m["shard_offset"]
+            shard[:n].copy_(p.detach().reshape(-1)[offset:offset+n])
+            grad = getattr(p, "ds_grad_shard", None)
+            reduced = getattr(p, "_ds_reduced_grad_ref", None)
+            if grad is not None and (
+                getattr(p, "_pending_ds_grad_shard", None) is grad
+                or (p.grad is not None and p.grad is reduced
+                    and p.grad._version == p._ds_reduced_grad_version)
+            ):
+                grads[name] = grad.detach().reshape(-1).clone()
+        return dict(zero_stage=self.zero_stage, rank=self.rank, world_size=self.world_size,
+                    param_meta=meta, params=data, ds_grad_shard=grads, aliases=aliases,
+                    buffers={k: v.detach().clone() for k, v in buffers.items()})
+
+    def load_partition_checkpoint(self, checkpoint_or_shards) -> None:
+        """载入本进程分片或任意旧并行度的完整分片集合。单进程目标保留原始形状。"""
+        params, aliases, buffers = self._checkpoint_layout()
+        single = isinstance(checkpoint_or_shards, dict)
+        parts = _validated_checkpoints(
+            [checkpoint_or_shards] if single else checkpoint_or_shards,
+            local=(self.world_size, self.rank) if single else None,
+        )
+        ref = parts[0]
+        if (ref["params"].keys() != params.keys() or ref["buffers"].keys() != buffers.keys()
+                or ref["aliases"] != aliases):
+            raise ValueError("Checkpoint does not match target module")
+        for name, p in params.items():
+            if p.ds_shape != ref["param_meta"][name]["shape"]:
+                raise ValueError(f"Parameter shape mismatch for {name}")
+        for name, buf in buffers.items():
+            if buf.shape != ref["buffers"][name].shape:
+                raise ValueError(f"Buffer shape mismatch for {name}")
+
+        # 单进程模拟需要其它进程的权重才能重组。仅给一个分片时，禁止混入旧权重。
+        simulate = not self._is_dist_active() and len(parts) == ref["world_size"]
+        self._all_rank_shards.clear()
+        for name, p in params.items():
+            if simulate:
+                ranks = [_read_partition(parts, "params", name, p, r, self.world_size)
+                         for r in range(self.world_size)]
+                self._all_rank_shards[name] = ranks
+                local = ranks[self.rank]
+            else:
+                local = _read_partition(parts, "params", name, p, self.rank, self.world_size)
+            p.grad = None
+            p.ds_tensor = local
+            p.data = local if self.world_size > 1 else local.view(p.ds_shape)
+            p.ds_status = "PARTITIONED" if self.world_size > 1 else "AVAILABLE"
+            if name in ref["ds_grad_shard"]:
+                grad = _read_partition(parts, "ds_grad_shard", name, p, self.rank, self.world_size)
+                p.grad = grad.view_as(p)
+            p.ds_grad_shard = p.grad
+            p._pending_ds_grad_shard = None
+            p._ds_reduced_grad_ref = p.grad
+            p._ds_reduced_grad_version = p.grad._version if p.grad is not None else None
+        with torch.no_grad():
+            for name, buf in buffers.items():
+                buf.copy_(ref["buffers"][name])
+        self.is_sharded = self.world_size > 1
 
     def _initialize_torch_zero_metadata(self) -> None:
         use_dist = self._is_dist_active()
@@ -1851,6 +2027,8 @@ class DeepSpeedZeROCompatibleWrapper:
             shards = [torch.empty_like(local) for _ in range(self.world_size)]
             dist.all_gather(shards, local, group=self.dp_group)
         else:
+            if name not in self._all_rank_shards:
+                raise RuntimeError("Local simulation needs all checkpoint shards to reconstruct parameters")
             shards = [s.to(device=p.device, dtype=p.dtype) for s in self._all_rank_shards[name]]
             shards[self.rank] = local
         return torch.cat(shards)[:meta["numel"]].view(meta["shape"])
@@ -2196,7 +2374,7 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             else:
                 y_local, q_term, p_term, _ = res
         else:
-            raw_gates = [float(g.item()) for g in [g_s0, g_s1, g_s3, g_s6]]
+            raw_gates = [_to_np64(g).reshape(()) for g in (g_s0, g_s1, g_s3, g_s6)]
             w0, w1, w3, w6 = [sigmoid_np(np.array(g, dtype=np.float64)) for g in raw_gates]
             ctx.mode = "cpu_numpy"
             x_np = _to_np64(x_local)

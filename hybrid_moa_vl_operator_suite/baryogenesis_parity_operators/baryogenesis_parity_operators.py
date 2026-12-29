@@ -213,11 +213,11 @@ if HAS_TRITON:
         Beta2G_ptr,         # [D]
         GradX_ptr,          # [B, L, D]
         GradDWeak_ptr,      # [B, L, D]
-        GradEpsParity_ptr,  # [D] atomic-accumulated parameter grad in ACC
-        GradPhiCp_ptr,      # [D] atomic-accumulated parameter grad in ACC
-        GradGammaCp_ptr,    # [D] atomic-accumulated parameter grad in ACC
-        GradSigmaAnn_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradBeta2G_ptr,     # [D] atomic-accumulated parameter grad in ACC
+        GradEpsParity_ptr,  # [rows, D] partial parameter grad in ACC
+        GradPhiCp_ptr,      # [rows, D] partial parameter grad in ACC
+        GradGammaCp_ptr,    # [rows, D] partial parameter grad in ACC
+        GradSigmaAnn_ptr,   # [rows, D] partial parameter grad in ACC
+        GradBeta2G_ptr,     # [rows, D] partial parameter grad in ACC
         stride_row,
         D_MODEL: tl.constexpr,
         delta_mass_sq: tl.constexpr,
@@ -314,11 +314,11 @@ if HAS_TRITON:
 
             tl.store(GradX_ptr + off, dx.to(GradX_ptr.dtype.element_ty), mask=mask)
             tl.store(GradDWeak_ptr + off, dd_weak.to(GradDWeak_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradEpsParity_ptr + cols, d_epsp.to(GradEpsParity_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradPhiCp_ptr + cols, d_phicp.to(GradPhiCp_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradGammaCp_ptr + cols, d_gamcp.to(GradGammaCp_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradSigmaAnn_ptr + cols, d_sigann.to(GradSigmaAnn_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradBeta2G_ptr + cols, d_beta2g.to(GradBeta2G_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradEpsParity_ptr + row_id * D_MODEL + cols, d_epsp.to(GradEpsParity_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradPhiCp_ptr + row_id * D_MODEL + cols, d_phicp.to(GradPhiCp_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradGammaCp_ptr + row_id * D_MODEL + cols, d_gamcp.to(GradGammaCp_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradSigmaAnn_ptr + row_id * D_MODEL + cols, d_sigann.to(GradSigmaAnn_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradBeta2G_ptr + row_id * D_MODEL + cols, d_beta2g.to(GradBeta2G_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def persistent_chiral_boltzmann_fwd_kernel(
@@ -513,7 +513,7 @@ if HAS_TRITON:
         GInLR_ptr, GInLI_ptr, GInRR_ptr, GInRI_ptr,       # [B, L, M] chiral drive grads
         GLR0_ptr, GLI0_ptr, GRR0_ptr, GRI0_ptr,           # [B, M] initial spinor grads
         GYX0_ptr, GYB0_ptr,                               # [B, M] initial abundance grads
-        GOmBar_ptr, GDeltaP_ptr, GMassM_ptr, GPhiCP_ptr,  # [M] atomic param grads
+        GOmBar_ptr, GDeltaP_ptr, GMassM_ptr, GPhiCP_ptr,  # [B, M] partial param grads
         GRLoop_ptr, GKDecay_ptr, GDzRate_ptr, GAlphaSrc_ptr,
         stride_b, stride_l, stride_bm,
         L,
@@ -822,14 +822,14 @@ if HAS_TRITON:
         d_massm = g_hx * c_phi + g_hy * s_phi
         d_phicp = acc_phicp + (-g_hx * mass_m * s_phi + g_hy * mass_m * c_phi)
 
-        tl.atomic_add(GOmBar_ptr + offs_m, d_ombar.to(GOmBar_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GDeltaP_ptr + offs_m, d_deltap.to(GDeltaP_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GMassM_ptr + offs_m, d_massm.to(GMassM_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GPhiCP_ptr + offs_m, d_phicp.to(GPhiCP_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GRLoop_ptr + offs_m, acc_rloop.to(GRLoop_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GKDecay_ptr + offs_m, acc_kdecay.to(GKDecay_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GDzRate_ptr + offs_m, acc_dzrate.to(GDzRate_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GAlphaSrc_ptr + offs_m, acc_alphasrc.to(GAlphaSrc_ptr.dtype.element_ty), mask=mask)
+        tl.store(GOmBar_ptr + pid_b * M_MODES + offs_m, d_ombar.to(GOmBar_ptr.dtype.element_ty), mask=mask)
+        tl.store(GDeltaP_ptr + pid_b * M_MODES + offs_m, d_deltap.to(GDeltaP_ptr.dtype.element_ty), mask=mask)
+        tl.store(GMassM_ptr + pid_b * M_MODES + offs_m, d_massm.to(GMassM_ptr.dtype.element_ty), mask=mask)
+        tl.store(GPhiCP_ptr + pid_b * M_MODES + offs_m, d_phicp.to(GPhiCP_ptr.dtype.element_ty), mask=mask)
+        tl.store(GRLoop_ptr + pid_b * M_MODES + offs_m, acc_rloop.to(GRLoop_ptr.dtype.element_ty), mask=mask)
+        tl.store(GKDecay_ptr + pid_b * M_MODES + offs_m, acc_kdecay.to(GKDecay_ptr.dtype.element_ty), mask=mask)
+        tl.store(GDzRate_ptr + pid_b * M_MODES + offs_m, acc_dzrate.to(GDzRate_ptr.dtype.element_ty), mask=mask)
+        tl.store(GAlphaSrc_ptr + pid_b * M_MODES + offs_m, acc_alphasrc.to(GAlphaSrc_ptr.dtype.element_ty), mask=mask)
 
 else:
     def persistent_chiral_boltzmann_fwd_kernel(*args, **kwargs):
@@ -1065,6 +1065,60 @@ class ParityBaryogenesisAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
+    def _read_step_offset(step_tensor):
+        """新状态时钟存放于主机，仍支持读取旧版的 CUDA 标量。"""
+        if type(step_tensor) is int:
+            step_offset = step_tensor
+        else:
+            if not isinstance(step_tensor, torch.Tensor) or step_tensor.numel() != 1:
+                raise ValueError(
+                    "ChiralBoltzmann step_tensor must be a single-element integer tensor."
+                )
+            if step_tensor.dtype not in (
+                torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8
+            ):
+                raise ValueError(
+                    f"ChiralBoltzmann step_tensor must have integer dtype (got {step_tensor.dtype})."
+                )
+            step_offset = int(step_tensor.detach().reshape(-1)[0].item())
+        if step_offset < 0:
+            raise ValueError(f"step_offset must be non-negative (got {step_offset}).")
+        return step_offset
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -1184,11 +1238,12 @@ if HAS_TORCH:
 
                 d_x = torch.empty_like(x, memory_format=torch.contiguous_format)
                 d_deltaweak = torch.empty_like(delta_weak, memory_format=torch.contiguous_format)
-                d_epsparity = torch.zeros_like(eps_parity, dtype=acc_dtype)
-                d_phicp = torch.zeros_like(phi_cp, dtype=acc_dtype)
-                d_gammacp = torch.zeros_like(gamma_cp, dtype=acc_dtype)
-                d_sigmaann = torch.zeros_like(sigma_ann, dtype=acc_dtype)
-                d_beta2gamma = torch.zeros_like(beta_2gamma, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_epsparity = eps_parity.new_empty((num_rows, *eps_parity.shape), dtype=acc_dtype)
+                d_phicp = phi_cp.new_empty((num_rows, *phi_cp.shape), dtype=acc_dtype)
+                d_gammacp = gamma_cp.new_empty((num_rows, *gamma_cp.shape), dtype=acc_dtype)
+                d_sigmaann = sigma_ann.new_empty((num_rows, *sigma_ann.shape), dtype=acc_dtype)
+                d_beta2gamma = beta_2gamma.new_empty((num_rows, *beta_2gamma.shape), dtype=acc_dtype)
 
                 fused_parity_cp_annihilation_baryogenesis_bwd_kernel[grid](
                     grad_out.contiguous(), x, delta_weak,
@@ -1199,6 +1254,11 @@ if HAS_TORCH:
                     kappa_asym=ctx.kappa_asym, lam_therm=ctx.lam_therm,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_epsparity = d_epsparity.sum(dim=0)
+                d_phicp = d_phicp.sum(dim=0)
+                d_gammacp = d_gammacp.sum(dim=0)
+                d_sigmaann = d_sigmaann.sum(dim=0)
+                d_beta2gamma = d_beta2gamma.sum(dim=0)
                 return (
                     d_x, d_deltaweak,
                     d_epsparity.to(eps_parity.dtype),
@@ -1342,11 +1402,11 @@ if HAS_TORCH:
                 r_x = torch.sqrt(x_field.pow(2) + self.config.delta_mass ** 2)
                 psi_p = 0.5 * (r_x + x_field) * (1.0 + self.eps_parity.view(1, 1, -1))
                 psi_n = 0.5 * (r_x - x_field) * (1.0 - self.eps_parity.view(1, 1, -1))
-                ratio_pn = float((psi_p.mean() / (psi_n.mean() + 1e-6)).item())
-                diagnostics = {
+                ratio_pn = (psi_p.mean() / (psi_n.mean() + 1e-6))
+                diagnostics = _LazyDiagDict({
                     "matter_to_antimatter_ratio": ratio_pn,
-                    "mean_net_baryon_surplus": float(baryon_out.mean().item()),
-                }
+                    "mean_net_baryon_surplus": baryon_out.mean(),
+                })
             return out, diagnostics
 
 
@@ -1637,14 +1697,15 @@ if HAS_TORCH:
                 g_yx0 = torch.empty((B, M), device=dev, dtype=out_dt)
                 g_yb0 = torch.empty((B, M), device=dev, dtype=out_dt)
 
-                grad_om = torch.zeros_like(om_c, dtype=acc_dt)
-                grad_dp = torch.zeros_like(dp_c, dtype=acc_dt)
-                grad_mm = torch.zeros_like(mm_c, dtype=acc_dt)
-                grad_ph = torch.zeros_like(ph_c, dtype=acc_dt)
-                grad_rl = torch.zeros_like(rl_c, dtype=acc_dt)
-                grad_kd = torch.zeros_like(kd_c, dtype=acc_dt)
-                grad_dz = torch.zeros_like(dz_c, dtype=acc_dt)
-                grad_as = torch.zeros_like(as_c, dtype=acc_dt)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_om = om_c.new_empty((B, *om_c.shape), dtype=acc_dt)
+                grad_dp = dp_c.new_empty((B, *dp_c.shape), dtype=acc_dt)
+                grad_mm = mm_c.new_empty((B, *mm_c.shape), dtype=acc_dt)
+                grad_ph = ph_c.new_empty((B, *ph_c.shape), dtype=acc_dt)
+                grad_rl = rl_c.new_empty((B, *rl_c.shape), dtype=acc_dt)
+                grad_kd = kd_c.new_empty((B, *kd_c.shape), dtype=acc_dt)
+                grad_dz = dz_c.new_empty((B, *dz_c.shape), dtype=acc_dt)
+                grad_as = as_c.new_empty((B, *as_c.shape), dtype=acc_dt)
 
                 block_m = min(triton.next_power_of_2(M), 128)
                 grid = (B, triton.cdiv(M, block_m))
@@ -1664,6 +1725,14 @@ if HAS_TORCH:
                     gamma_spin=ctx.gamma_spin, eps_phase=ctx.eps_phase,
                     beta_chem=ctx.beta_chem, BLOCK_M=block_m, ACC=tl_acc, FP64=is_fp64,
                 )
+                grad_om = grad_om.sum(dim=0)
+                grad_dp = grad_dp.sum(dim=0)
+                grad_mm = grad_mm.sum(dim=0)
+                grad_ph = grad_ph.sum(dim=0)
+                grad_rl = grad_rl.sum(dim=0)
+                grad_kd = grad_kd.sum(dim=0)
+                grad_dz = grad_dz.sum(dim=0)
+                grad_as = grad_as.sum(dim=0)
                 return (
                     g_ilr, g_ili, g_irr, g_iri,
                     g_lr0, g_li0, g_rr0, g_ri0, g_yx0, g_yb0,
@@ -1771,19 +1840,7 @@ if HAS_TORCH:
                             f"ChiralBoltzmann state '{name}' must match input device/dtype "
                             f"({x.device}, {x.dtype}), got ({s_tensor.device}, {s_tensor.dtype})."
                         )
-                if not isinstance(step_tensor, torch.Tensor) or step_tensor.numel() != 1:
-                    raise ValueError(
-                        "ChiralBoltzmann step_tensor must be a single-element integer tensor."
-                    )
-                if step_tensor.dtype not in (
-                    torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8
-                ):
-                    raise ValueError(
-                        f"ChiralBoltzmann step_tensor must have integer dtype (got {step_tensor.dtype})."
-                    )
-                step_offset = int(step_tensor.detach().reshape(-1)[0].item())
-                if step_offset < 0:
-                    raise ValueError(f"step_offset must be non-negative (got {step_offset}).")
+                step_offset = _read_step_offset(step_tensor)
             else:
                 raise ValueError(
                     f"Expected ChiralBoltzmann state tuple of length 6 or 7 (got {len(state)})."
@@ -1807,15 +1864,15 @@ if HAS_TORCH:
             with torch.no_grad():
                 n_l = (lrt.pow(2) + lit.pow(2)).float().mean()
                 n_r = (rrt.pow(2) + rit.pow(2)).float().mean()
-                diagnostics = {
-                    "terminal_baryon_asymmetry_yb": float(ybt.float().mean().item()),
-                    "terminal_heavy_boson_yx": float(yxt.float().mean().item()),
-                    "chiral_lr_imbalance": float(((n_l - n_r) / (n_l + n_r + 1e-8)).item()),
-                    "mean_phi_cp": float(self.phi_cp.mean().item()),
+                diagnostics = _LazyDiagDict({
+                    "terminal_baryon_asymmetry_yb": ybt.float().mean(),
+                    "terminal_heavy_boson_yx": yxt.float().mean(),
+                    "chiral_lr_imbalance": ((n_l - n_r) / (n_l + n_r + 1e-8)),
+                    "mean_phi_cp": self.phi_cp.mean(),
                     "step_offset": step_offset + L,
-                }
+                })
             if return_state:
-                next_step = torch.tensor([step_offset + L], dtype=torch.int64, device=x.device)
+                next_step = torch.tensor([step_offset + L], dtype=torch.int64, device="cpu")
                 return out, (lrt, lit, rrt, rit, yxt, ybt, next_step), diagnostics
             return out, diagnostics
 

@@ -205,8 +205,8 @@ if HAS_TRITON:
         GradS_ptr,      # [B, L, D]
         GradG_ptr,      # [B, L, D]
         GradW_ptr,      # [B, L, D]
-        GradGNmda_ptr,  # [D] atomic-accumulated parameter grad in ACC
-        GradAlpha_ptr,  # [D] atomic-accumulated parameter grad in ACC
+        GradGNmda_ptr,  # [rows, D] partial parameter grad in ACC
+        GradAlpha_ptr,  # [rows, D] partial parameter grad in ACC
         stride_row,
         D_MODEL: tl.constexpr,
         eta_mg: tl.constexpr,
@@ -273,8 +273,8 @@ if HAS_TRITON:
             tl.store(GradS_ptr + offset, d_s.to(GradS_ptr.dtype.element_ty), mask=mask)
             tl.store(GradG_ptr + offset, d_gshunt.to(GradG_ptr.dtype.element_ty), mask=mask)
             tl.store(GradW_ptr + offset, d_w.to(GradW_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradGNmda_ptr + cols, d_gnmda.to(GradGNmda_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlpha_ptr + cols, d_alphamg.to(GradAlpha_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradGNmda_ptr + row_id * D_MODEL + cols, d_gnmda.to(GradGNmda_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlpha_ptr + row_id * D_MODEL + cols, d_alphamg.to(GradAlpha_ptr.dtype.element_ty), mask=mask)
 
 
     @triton.jit
@@ -990,6 +990,39 @@ class NeuroNonlinearAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -1102,8 +1135,9 @@ if HAS_TORCH:
                 d_s = torch.empty_like(s, memory_format=torch.contiguous_format)
                 d_gshunt = torch.empty_like(g_shunt, memory_format=torch.contiguous_format)
                 d_wadapt = torch.empty_like(w_adapt, memory_format=torch.contiguous_format)
-                d_gnmda = torch.zeros_like(g_nmda, dtype=acc_dtype)
-                d_alphamg = torch.zeros_like(alpha_mg, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_gnmda = g_nmda.new_empty((num_rows, *g_nmda.shape), dtype=acc_dtype)
+                d_alphamg = alpha_mg.new_empty((num_rows, *alpha_mg.shape), dtype=acc_dtype)
 
                 fused_dendritic_nmda_shunting_fhn_bwd_kernel[grid](
                     grad_out.contiguous(), v, s, g_shunt, w_adapt, g_nmda, alpha_mg,
@@ -1112,6 +1146,8 @@ if HAS_TORCH:
                     kappa_sq3=ctx.kappa_sq3, fhn_beta=ctx.fhn_beta,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_gnmda = d_gnmda.sum(dim=0)
+                d_alphamg = d_alphamg.sum(dim=0)
                 return (
                     d_v, d_s, d_gshunt, d_wadapt,
                     d_gnmda.to(g_nmda.dtype),
@@ -1245,11 +1281,11 @@ if HAS_TORCH:
 
             with torch.no_grad():
                 nmda_gate = torch.reciprocal(1.0 + self.config.eta_mg * torch.exp(-self.alpha_mg.view(1, 1, -1) * v))
-                diagnostics = {
-                    "mean_nmda_unblock": float(nmda_gate.mean().item()),
-                    "mean_shunting_div": float((1.0 / (1.0 + self.config.gamma_shunt * g_shunt)).mean().item()),
-                    "mean_stp_efficacy": float(stp_efficacy.mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_nmda_unblock": nmda_gate.mean(),
+                    "mean_shunting_div": (1.0 / (1.0 + self.config.gamma_shunt * g_shunt)).mean(),
+                    "mean_stp_efficacy": stp_efficacy.mean(),
+                })
             return out, diagnostics
 
 
@@ -1541,12 +1577,12 @@ if HAS_TORCH:
             out = self.out_norm(x + self.out_proj(obs))
 
             with torch.no_grad():
-                diagnostics = {
-                    "mean_dendritic_v": float(vd.float().mean().item()),
-                    "mean_somatic_v": float(vs.float().mean().item()),
-                    "somatic_spike_frac": float((vs.float() > 0.5).float().mean().item()),
-                    "mean_stp_efficacy": float((u_stp.float() * x_stp.float()).mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_dendritic_v": vd.float().mean(),
+                    "mean_somatic_v": vs.float().mean(),
+                    "somatic_spike_frac": (vs.float() > 0.5).float().mean(),
+                    "mean_stp_efficacy": (u_stp.float() * x_stp.float()).mean(),
+                })
             return out, diagnostics
 
 

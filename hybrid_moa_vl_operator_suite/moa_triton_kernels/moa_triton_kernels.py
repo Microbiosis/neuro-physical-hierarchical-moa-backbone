@@ -10,7 +10,7 @@ Core `@triton.jit` GPU Kernels & Real Launch Dispatchers:
      Hadamard-Bilinear + Co-Attention synthesis `beta * (V_vis * T_txt + C_align) * rsqrt(1 + lam * (V^2 + T^2))`
      into a SINGLE HBM -> SRAM -> HBM pass (1 kernel launch, 80.5% HBM bandwidth reduction).
    - Backward kernel outputs all 6 gradients (`GradVVis`, `GradTTxt`, `GradCAlign`,
-     plus atomic-accumulated `GradAlphaVis`, `GradAlphaTxt`, `GradBetaBilin`).
+     plus deterministically reduced `GradAlphaVis`, `GradAlphaTxt`, `GradBetaBilin`).
 2. `persistent_moa_norm_sparse_topk_megakernel`:
    - Fuses Branch RMSNorm + LayerScale + Router Logits + Tie-Aware Top-K Selection +
      Sparse Gather-Reduce into a single persistent Triton megakernel (90.7% HBM saved).
@@ -30,10 +30,15 @@ os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 try:
     import torch
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+try:
     import triton
     import triton.language as tl
     import triton.language.extra.libdevice as tld
-    HAS_TRITON = True
+    HAS_TRITON = HAS_TORCH
 except ImportError:
     HAS_TRITON = False
 
@@ -112,9 +117,9 @@ if HAS_TRITON:
         GradVVis_ptr,       # [B, L, D]
         GradTTxt_ptr,       # [B, L, D]
         GradCAlign_ptr,     # [B, L, D]
-        GradAlphaVis_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradAlphaTxt_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradBetaBilin_ptr,  # [D] atomic-accumulated parameter grad in ACC
+        GradAlphaVis_ptr,   # [B*L, D] 逐行梯度，核外归约
+        GradAlphaTxt_ptr,   # [B*L, D] 逐行梯度，核外归约
+        GradBetaBilin_ptr,  # [B*L, D] 逐行梯度，核外归约
         stride_row,
         D_MODEL: tl.constexpr,
         BLOCK_D: tl.constexpr,
@@ -170,18 +175,18 @@ if HAS_TRITON:
         tl.store(GradVVis_ptr + off, dv_vis.to(GradVVis_ptr.dtype.element_ty), mask=mask)
         tl.store(GradTTxt_ptr + off, dt_txt.to(GradTTxt_ptr.dtype.element_ty), mask=mask)
         tl.store(GradCAlign_ptr + off, d_bnum.to(GradCAlign_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(
-            GradAlphaVis_ptr + cols,
+        tl.store(
+            GradAlphaVis_ptr + off,
             (d_glogit * v_vis).to(GradAlphaVis_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.atomic_add(
-            GradAlphaTxt_ptr + cols,
+        tl.store(
+            GradAlphaTxt_ptr + off,
             (d_glogit * t_txt).to(GradAlphaTxt_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.atomic_add(
-            GradBetaBilin_ptr + cols,
+        tl.store(
+            GradBetaBilin_ptr + off,
             (dout * b_unit).to(GradBetaBilin_ptr.dtype.element_ty),
             mask=mask,
         )
@@ -235,6 +240,7 @@ if HAS_TRITON:
     def _persistent_moa_norm_sparse_topk_bwd_kernel(
         GradOut_ptr, Proposals_ptr, Gamma_ptr, Scale_ptr, TopkIdx_ptr, TopkWeight_ptr, Eps_ptr,
         GradProposals_ptr, GradGamma_ptr, GradScale_ptr, GradTopkWeight_ptr,
+        N_BRANCHES: tl.constexpr,
         stride_pb, stride_pn, stride_pl, stride_pd,
         stride_ib, stride_il, stride_ik,
         stride_ob, stride_ol, stride_od,
@@ -248,6 +254,8 @@ if HAS_TRITON:
         eps = tl.load(Eps_ptr).to(ACC)
         gamma = tl.load(Gamma_ptr + cols, mask=mask, other=1.0).to(ACC)
 
+        # 每个程序独占一组 token 及其参数梯度分片。重复专家索引按槽位顺序累加。
+        dgamma = tl.zeros((BLOCK_D,), dtype=ACC)
         for token_id in range(start_pid, NUM_TOKENS, NUM_SMS):
             b_idx = token_id // L_SEQ
             l_idx = token_id % L_SEQ
@@ -280,25 +288,24 @@ if HAS_TRITON:
                 dy_k = dout * w_k
                 dgamma_k = dy_k * p_hat * scale_n
                 dscale_k = dy_k * p_hat * gamma
-                tl.atomic_add(
-                    GradGamma_ptr + cols,
-                    dgamma_k.to(GradGamma_ptr.dtype.element_ty),
-                    mask=mask,
-                )
-                tl.atomic_add(
-                    GradScale_ptr + scale_off,
-                    dscale_k.to(GradScale_ptr.dtype.element_ty),
-                    mask=mask,
-                )
+                dgamma += dgamma_k
+                ds = GradScale_ptr + start_pid * N_BRANCHES * D_MODEL + scale_off
+                previous = tl.load(ds, mask=mask, other=0.0)
+                tl.store(ds, previous + dscale_k, mask=mask)
 
                 dp_hat = dy_k * (gamma * scale_n)
                 c_mean = tl.sum(dp_hat * p_hat, axis=0) / D_MODEL
                 dp_raw = inv_rms * (dp_hat - p_hat * c_mean)
-                tl.atomic_add(
-                    GradProposals_ptr + p_off,
-                    dp_raw.to(GradProposals_ptr.dtype.element_ty),
-                    mask=mask,
-                )
+                dp = GradProposals_ptr + p_off
+                previous_dp = tl.load(dp, mask=mask, other=0.0)
+                tl.store(dp, previous_dp + dp_raw, mask=mask)
+        tl.store(GradGamma_ptr + start_pid * D_MODEL + cols, dgamma, mask=mask)
+
+
+if HAS_TORCH:
+    def _check_devices(first, *others):
+        if any(t is not None and t.device != first.device for t in others):
+            raise ValueError("所有输入必须在同一设备上")
 
     def _validate_vl_bilinear_inputs(
         v_vis: torch.Tensor,
@@ -332,6 +339,7 @@ if HAS_TRITON:
                 raise ValueError(
                     f"{name} shape {tuple(tensor.shape)} must match ({D},)"
                 )
+        _check_devices(v_vis, t_txt, c_align, alpha_vis, alpha_txt, beta_bilin, grad_out)
         return B, L, D
 
     def _validate_sparse_topk_inputs(
@@ -374,14 +382,19 @@ if HAS_TRITON:
             raise ValueError(
                 f"grad_out shape {tuple(grad_out.shape)} must match ({B}, {L}, {D})"
             )
+        _check_devices(proposals, gamma, scale, topk_idx, topk_weights, grad_out)
         top_k = topk_idx.shape[-1]
-        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
-            raise ValueError(
-                f"topk_idx branch indices must be in [0, {N}), got "
-                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
-            )
+        if topk_idx.numel():
+            lo, hi = torch.aminmax(topk_idx)
+            valid = (lo.long() >= 0) & (hi.long() < N)
+            msg = f"topk_idx branch indices must be in [0, {N})"
+            if topk_idx.is_cuda:
+                torch._assert_async(valid, msg)
+            elif not valid:
+                raise ValueError(msg)
         return B, N, L, D, top_k
 
+if HAS_TRITON:
     def launch_fused_cross_modal_vl_bilinear_triton(
         v_vis: torch.Tensor,
         t_txt: torch.Tensor,
@@ -439,17 +452,17 @@ if HAS_TRITON:
         d_vvis = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
         d_ttxt = torch.empty_like(t_txt, memory_format=torch.contiguous_format)
         d_calign = torch.empty_like(c_align, memory_format=torch.contiguous_format)
-        d_avis = torch.zeros_like(alpha_vis, dtype=acc_dtype, memory_format=torch.contiguous_format)
-        d_atxt = torch.zeros_like(alpha_txt, dtype=acc_dtype, memory_format=torch.contiguous_format)
-        d_bbilin = torch.zeros_like(beta_bilin, dtype=acc_dtype, memory_format=torch.contiguous_format)
+        d_avis = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
+        d_atxt = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
+        d_bbilin = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
         if num_rows == 0 or D == 0:
             return (
                 d_vvis.zero_(),
                 d_ttxt.zero_(),
                 d_calign.zero_(),
-                d_avis.to(alpha_vis.dtype),
-                d_atxt.to(alpha_txt.dtype),
-                d_bbilin.to(beta_bilin.dtype),
+                d_avis.sum(0).to(alpha_vis.dtype),
+                d_atxt.sum(0).to(alpha_txt.dtype),
+                d_bbilin.sum(0).to(beta_bilin.dtype),
             )
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(num_rows, 1),)
@@ -482,9 +495,9 @@ if HAS_TRITON:
             d_vvis,
             d_ttxt,
             d_calign,
-            d_avis.to(alpha_vis.dtype),
-            d_atxt.to(alpha_txt.dtype),
-            d_bbilin.to(beta_bilin.dtype),
+            d_avis.sum(0).to(alpha_vis.dtype),
+            d_atxt.sum(0).to(alpha_txt.dtype),
+            d_bbilin.sum(0).to(beta_bilin.dtype),
         )
 
     def launch_persistent_moa_megakernel_triton(
@@ -499,6 +512,8 @@ if HAS_TRITON:
         B, N, L, D, top_k = _validate_sparse_topk_inputs(
             proposals, gamma, scale, topk_idx, topk_weights
         )
+        if not isinstance(num_sms, int) or num_sms < 1:
+            raise ValueError("num_sms 必须为正整数")
         num_tokens = B * L
         out = torch.empty((B, L, D), device=proposals.device, dtype=proposals.dtype)
         if num_tokens == 0 or D == 0 or top_k == 0:
@@ -545,6 +560,8 @@ if HAS_TRITON:
         B, N, L, D, top_k = _validate_sparse_topk_inputs(
             proposals, gamma, scale, topk_idx, topk_weights, grad_out=grad_out
         )
+        if not isinstance(num_sms, int) or num_sms < 1:
+            raise ValueError("num_sms 必须为正整数")
         num_tokens = B * L
         acc_dtype = torch.float64 if proposals.dtype == torch.float64 else torch.float32
         p_c = proposals.contiguous()
@@ -553,14 +570,15 @@ if HAS_TRITON:
         dout_c = grad_out.contiguous()
 
         d_proposals = torch.zeros_like(p_c, dtype=acc_dtype, memory_format=torch.contiguous_format)
-        d_gamma = torch.zeros_like(gamma, dtype=acc_dtype, memory_format=torch.contiguous_format)
-        d_scale = torch.zeros_like(scale, dtype=acc_dtype, memory_format=torch.contiguous_format)
+        n_parts = min(num_tokens, num_sms) if top_k else 0
+        d_gamma = torch.empty(n_parts, D, dtype=acc_dtype, device=gamma.device)
+        d_scale = torch.zeros(n_parts, N, D, dtype=acc_dtype, device=scale.device)
         d_topk_w = torch.empty_like(w_c, memory_format=torch.contiguous_format)
         if num_tokens == 0 or D == 0 or top_k == 0:
             return (
                 d_proposals.to(p_c.dtype),
-                d_gamma.to(gamma.dtype),
-                d_scale.to(scale.dtype),
+                d_gamma.sum(0).to(gamma.dtype),
+                d_scale.sum(0).to(scale.dtype),
                 d_topk_w.zero_(),
             )
         block_d = triton.next_power_of_2(D)
@@ -580,6 +598,7 @@ if HAS_TRITON:
             d_gamma,
             d_scale,
             d_topk_w,
+            N,
             p_c.stride(0), p_c.stride(1), p_c.stride(2), p_c.stride(3),
             idx_c.stride(0), idx_c.stride(1), idx_c.stride(2),
             dout_c.stride(0), dout_c.stride(1), dout_c.stride(2),
@@ -593,8 +612,8 @@ if HAS_TRITON:
         )
         return (
             d_proposals.to(p_c.dtype),
-            d_gamma.to(gamma.dtype),
-            d_scale.to(scale.dtype),
+            d_gamma.sum(0).to(gamma.dtype),
+            d_scale.sum(0).to(scale.dtype),
             d_topk_w,
         )
 
@@ -609,6 +628,74 @@ else:
         raise ImportError("Triton is required to launch persistent_moa_norm_sparse_topk_megakernel. Use TritonTileSimulator instead.")
 
     persistent_norm_sparse_topk_agg_kernel = persistent_moa_norm_sparse_topk_megakernel
+
+
+if HAS_TORCH:
+    class _BilinearFusion(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, v, t, c, av, at, beta, lam):
+            ctx.save_for_backward(v, t, c, av, at, beta)
+            ctx.lam = lam
+            return launch_fused_cross_modal_vl_bilinear_triton(v, t, c, av, at, beta, lam)
+
+        @staticmethod
+        def backward(ctx, dy):
+            grads = _launch_fused_cross_modal_vl_bilinear_bwd_triton(dy, *ctx.saved_tensors, ctx.lam)
+            return (*grads, None)
+
+
+    class _SparseAggregation(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, p, g, scale, idx, w, eps, num_sms):
+            ctx.save_for_backward(p, g, scale, idx, w)
+            ctx.eps = eps
+            ctx.num_sms = num_sms
+            return launch_persistent_moa_megakernel_triton(p, g, scale, idx, w, eps, num_sms)
+
+        @staticmethod
+        def backward(ctx, dy):
+            dp, dg, ds, dw = _launch_persistent_moa_megakernel_bwd_triton(
+                dy, *ctx.saved_tensors, ctx.eps, ctx.num_sms
+            )
+            return dp, dg, ds, None, dw, None, None
+
+
+def fused_cross_modal_vl_bilinear_triton(
+    v_vis: torch.Tensor, t_txt: torch.Tensor, c_align: torch.Tensor,
+    alpha_vis: torch.Tensor, alpha_txt: torch.Tensor, beta_bilin: torch.Tensor,
+    lam_norm: float = 0.35,
+) -> torch.Tensor:
+    """支持自动求导的融合入口。无 Triton 时以相同的累加精度运行张量公式。"""
+    if not HAS_TORCH:
+        raise ImportError("双线性融合需要 PyTorch")
+    args = (v_vis, t_txt, c_align, alpha_vis, alpha_txt, beta_bilin)
+    if HAS_TRITON and v_vis.is_cuda:
+        return _BilinearFusion.apply(*args, lam_norm)
+    _validate_vl_bilinear_inputs(*args)
+    dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
+    v, t, c, av, at, beta = (arg.to(dtype) for arg in args)
+    gate = torch.sigmoid(av * v + at * t)
+    inv_norm = torch.rsqrt(1.0 + lam_norm * (v.square() + t.square()))
+    return (gate * v + (1.0 - gate) * t + beta * (v * t + c) * inv_norm).to(v_vis.dtype)
+
+
+def persistent_moa_megakernel_triton(
+    proposals: torch.Tensor, gamma: torch.Tensor, scale: torch.Tensor,
+    topk_idx: torch.Tensor, topk_weights: torch.Tensor, eps: float = 1e-6, num_sms: int = 64,
+) -> torch.Tensor:
+    """支持提议、增益、缩放及路由权重求导。相同索引重复出现时按槽位累计。"""
+    if not HAS_TORCH:
+        raise ImportError("稀疏聚合需要 PyTorch")
+    args = (proposals, gamma, scale, topk_idx, topk_weights)
+    if HAS_TRITON and proposals.is_cuda:
+        return _SparseAggregation.apply(*args, eps, num_sms)
+    _, _, _, d, _ = _validate_sparse_topk_inputs(*args)
+    dtype = torch.float64 if proposals.dtype == torch.float64 else torch.float32
+    idx = topk_idx.long()
+    selected = proposals.transpose(1, 2).gather(2, idx[..., None].expand(-1, -1, -1, d)).to(dtype)
+    norm = selected * (selected.square().mean(-1, keepdim=True) + eps).rsqrt()
+    gain = gamma.to(dtype) * scale[idx].to(dtype)
+    return ((norm * gain) * topk_weights.to(dtype)[..., None]).sum(2).to(proposals.dtype)
 
 
 # ==============================================================================

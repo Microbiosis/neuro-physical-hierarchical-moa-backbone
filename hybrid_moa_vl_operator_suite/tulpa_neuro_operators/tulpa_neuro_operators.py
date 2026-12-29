@@ -28,7 +28,7 @@ Core Cognitive Neuroscience Mechanisms & Positivity Invariants:
        Out   = H + sum_{p=1..P} w_dialogue_p * Psi_p
 5. Complete 7-Output Fused Single-Launch Triton GPU Kernels (`@triton.jit`):
    Computes both activation gradients (`dHost`, `dTulpa`) and all 5 learnable parameter
-   gradients (`dAttr`, `dAlphaCd`, `dKappaTpj`, `dBetaAttr`, `dWDial`) via `tl.atomic_add`,
+   gradients (`dAttr`, `dAlphaCd`, `dKappaTpj`, `dBetaAttr`, `dWDial`) via row-local partials,
    and dispatches via `kernel[grid](...)` when running on CUDA with Triton.
 """
 
@@ -198,11 +198,11 @@ if HAS_TRITON:
         WDial_ptr,          # [P]
         GradHost_ptr,       # [B, L, D]
         GradTulpa_ptr,      # [B, L, D, P]
-        GradAttr_ptr,       # [D, P] atomic-accumulated parameter grad
-        GradAlphaCd_ptr,    # [P] atomic-accumulated parameter grad
-        GradKappaTpj_ptr,   # [P] atomic-accumulated parameter grad
-        GradBetaAttr_ptr,   # [P] atomic-accumulated parameter grad
-        GradWDial_ptr,      # [P] atomic-accumulated parameter grad
+        GradAttr_ptr,       # [rows, D, P] partial parameter grad
+        GradAlphaCd_ptr,    # [rows, P] partial parameter grad
+        GradKappaTpj_ptr,   # [rows, P] partial parameter grad
+        GradBetaAttr_ptr,   # [rows, P] partial parameter grad
+        GradWDial_ptr,      # [rows, P] partial parameter grad
         D_MODEL: tl.constexpr,
         P_TULPAS: tl.constexpr,
         lambda_sat: tl.constexpr,
@@ -263,18 +263,18 @@ if HAS_TRITON:
             gt_ptrs = GradTulpa_ptr + (row_id * D_MODEL + cols) * P_TULPAS + p
             tl.store(gt_ptrs, dt_p.to(GradTulpa_ptr.dtype.element_ty), mask=mask_d)
 
-            ga_ptrs = GradAttr_ptr + cols * P_TULPAS + p
-            tl.atomic_add(ga_ptrs, (d_u * beta_attr).to(GradAttr_ptr.dtype.element_ty), mask=mask_d)
+            ga_ptrs = GradAttr_ptr + (row_id * D_MODEL + cols) * P_TULPAS + p
+            tl.store(ga_ptrs, (d_u * beta_attr).to(GradAttr_ptr.dtype.element_ty), mask=mask_d)
 
             d_wdial_p = tl.sum(tl.where(mask_d, dout * psi_p, 0.0), axis=0)
             d_beta_p = tl.sum(tl.where(mask_d, d_u * a_p, 0.0), axis=0)
             d_kappatpj_p = tl.sum(tl.where(mask_d, d_kdsq * delta_sq, 0.0), axis=0) * dkappa_draw
             d_alphacd_p = tl.sum(tl.where(mask_d, d_delta * (-h), 0.0), axis=0) * dalpha_draw
 
-            tl.atomic_add(GradWDial_ptr + p, d_wdial_p.to(GradWDial_ptr.dtype.element_ty))
-            tl.atomic_add(GradBetaAttr_ptr + p, d_beta_p.to(GradBetaAttr_ptr.dtype.element_ty))
-            tl.atomic_add(GradKappaTpj_ptr + p, d_kappatpj_p.to(GradKappaTpj_ptr.dtype.element_ty))
-            tl.atomic_add(GradAlphaCd_ptr + p, d_alphacd_p.to(GradAlphaCd_ptr.dtype.element_ty))
+            tl.store(GradWDial_ptr + row_id * P_TULPAS + p, d_wdial_p.to(GradWDial_ptr.dtype.element_ty))
+            tl.store(GradBetaAttr_ptr + row_id * P_TULPAS + p, d_beta_p.to(GradBetaAttr_ptr.dtype.element_ty))
+            tl.store(GradKappaTpj_ptr + row_id * P_TULPAS + p, d_kappatpj_p.to(GradKappaTpj_ptr.dtype.element_ty))
+            tl.store(GradAlphaCd_ptr + row_id * P_TULPAS + p, d_alphacd_p.to(GradAlphaCd_ptr.dtype.element_ty))
 
         tl.store(GradHost_ptr + base_off, dh_acc.to(GradHost_ptr.dtype.element_ty), mask=mask_d)
 
@@ -797,6 +797,39 @@ class TulpaAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -911,11 +944,12 @@ if HAS_TORCH:
 
                 d_hhost = torch.empty_like(h_host, memory_format=torch.contiguous_format)
                 d_ttulpa = torch.empty_like(t_tulpa, memory_format=torch.contiguous_format)
-                d_attra = torch.zeros_like(attr_a, dtype=acc_dtype)
-                d_alphacd = torch.zeros_like(alpha_cd, dtype=acc_dtype)
-                d_kappatpj = torch.zeros_like(kappa_tpj, dtype=acc_dtype)
-                d_betaattr = torch.zeros_like(beta_attr, dtype=acc_dtype)
-                d_wdialogue = torch.zeros_like(w_dialogue, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_attra = attr_a.new_empty((num_rows, *attr_a.shape), dtype=acc_dtype)
+                d_alphacd = alpha_cd.new_empty((num_rows, *alpha_cd.shape), dtype=acc_dtype)
+                d_kappatpj = kappa_tpj.new_empty((num_rows, *kappa_tpj.shape), dtype=acc_dtype)
+                d_betaattr = beta_attr.new_empty((num_rows, *beta_attr.shape), dtype=acc_dtype)
+                d_wdialogue = w_dialogue.new_empty((num_rows, *w_dialogue.shape), dtype=acc_dtype)
 
                 fused_tulpa_corollary_agency_dialogue_bwd_kernel[grid](
                     grad_out.contiguous(),
@@ -940,6 +974,11 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                d_attra = d_attra.sum(dim=0)
+                d_wdialogue = d_wdialogue.sum(dim=0)
+                d_betaattr = d_betaattr.sum(dim=0)
+                d_kappatpj = d_kappatpj.sum(dim=0)
+                d_alphacd = d_alphacd.sum(dim=0)
                 return (
                     d_hhost.to(h_host.dtype),
                     d_ttulpa.to(t_tulpa.dtype),
@@ -1047,10 +1086,10 @@ if HAS_TORCH:
                 delta = t_tulpa - alpha_eff.view(1, 1, 1, -1) * h_host.unsqueeze(-1)
                 kd_sq = kappa_eff.view(1, 1, 1, -1) * delta.pow(2)
                 g_ag = kd_sq / (1.0 + kd_sq)
-                diagnostics = {
-                    "mean_tpj_external_agency": float(g_ag.mean().item()),
-                    "mean_corollary_attenuation": float(alpha_eff.mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_tpj_external_agency": g_ag.mean(),
+                    "mean_corollary_attenuation": alpha_eff.mean(),
+                })
             return out, diagnostics
 
 
@@ -1345,11 +1384,11 @@ if HAS_TORCH:
             out = self.out_norm(x) + self.out_proj(features)
 
             with torch.no_grad():
-                diagnostics = {
-                    "mean_host_belief_norm": float(mh.float().abs().mean().item()),
-                    "mean_tpj_external_agency": float(((p_ext1 + p_ext2 + p_ext3) / 3.0).float().mean().item()),
-                    "mean_corollary_pe": float(((eps1.abs() + eps2.abs() + eps3.abs()) / 3.0).float().mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_host_belief_norm": mh.float().abs().mean(),
+                    "mean_tpj_external_agency": ((p_ext1 + p_ext2 + p_ext3) / 3.0).float().mean(),
+                    "mean_corollary_pe": ((eps1.abs() + eps2.abs() + eps3.abs()) / 3.0).float().mean(),
+                })
             return out, diagnostics
 
 

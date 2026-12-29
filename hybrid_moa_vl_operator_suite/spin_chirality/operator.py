@@ -542,6 +542,106 @@ def fit_su2_procrustes(x, y) -> tuple[np.ndarray, float | np.ndarray, np.ndarray
     return omegas, scales, Us
 
 
+def _dirac_coefficients(cross):
+    """将质量半步夹心矩阵的互相关分解为三个实四元数系数。"""
+    def coeff(block):
+        return np.array([np.trace(block).real,
+                         *(-np.trace(sigma @ block).imag for sigma in (S1, S2, S3))])
+
+    diagonal = coeff((cross[:2, :2] + cross[2:, 2:]) / 2)
+    coupling = coeff(0.5j * (cross[:2, 2:] + cross[2:, :2]))
+    difference = coeff((cross[:2, :2] - cross[2:, 2:]) / 2)
+    return diagonal, coupling, difference
+
+
+def _fit_dirac_group(cross, polar):
+    """在完整物理传播子族内最大化 Re tr(U† C)，无需猜测不可辨识的磁场。"""
+    # 实际分裂为 K diag(L,R) K，K = exp(-i t σ_x/2) ⊗ I，t = m dt。
+    # 对固定 t，左右 SU(2) 单位四元数分别沿 v ± d，其中 v = e cos(t)+f sin(t)。
+    # 无噪声时极分解的两个系数列平行，主右奇异向量直接给出质量角（模 π）。
+    pe, pf, _ = _dirac_coefficients(polar)
+    _, _, vh = np.linalg.svd(np.stack([pe, pf], axis=1), full_matrices=False)
+    t0 = np.arctan2(vh[0, 1], vh[0, 0])
+    e, f, d = _dirac_coefficients(cross)
+    candidates = [t0, 0., np.pi / 2]
+
+    # 含噪样本下直接拟合原始互相关。消去两侧旋转后的目标平方为
+    # 2(a + sqrt(a²-4p))，a = |d|²+|v|²，p = (d·v)²。
+    # 令 z=tan(t)，则 a=A/Q，p=P/Q。驻点满足 p'²-a a'p'+p a'²=0。
+    # 同时纳入各自极值及不可导点，覆盖正交、共线和常数目标的退化情况。
+    poly = np.polynomial.Polynomial
+    q = poly([1., 0., 1.])
+    a = (d @ d) * q + poly([e @ e, 2 * (e @ f), f @ f])
+    p = poly([d @ e, d @ f]) ** 2
+    da = a.deriv() * q - a * q.deriv()
+    dp = p.deriv() * q - p * q.deriv()
+    for equation in (dp * dp * q - a * da * dp + p * da * da, da, dp, a * a - 4 * p * q):
+        candidates.extend(np.arctan(z.real) for z in equation.roots() if abs(z.imag) < 1e-6)
+
+    def pair(t):
+        v = np.cos(t) * e + np.sin(t) * f
+        return v + d, v - d
+
+    def score(t):
+        return sum(np.linalg.norm(b) for b in pair(t))
+
+    t = max(candidates, key=score)
+    # 完全可实现的目标优先采用极分解精确解，避免近多重根引入的微小角度偏差。
+    if abs(score(t0) - score(t)) <= 1e-14 * score(t):
+        t = t0
+    wl, wr = (_su2_quat_to_omega(b / np.linalg.norm(b)) if np.any(b) else np.zeros(3)
+              for b in pair(t))
+    return t, wl, -wr, score(t)
+
+
+def fit_dirac_procrustes(x, y, dt: float = 1.0, gauge_mode: str = "protocol",
+                         *, absorption: bool = True, splitting_order: int | None = None) -> dict:
+    """分组求解实数 dirac8 样本的质量、手性旋转和非负衰减率。
+
+    单次观测无法分离 μ、B 与独立的左右 SU(2) 旋转。取等价规范 μ=1、B=0，
+    将磁旋转并入两侧手性旋转。两种分裂阶数在此规范下对应同一传播子。
+    返回的轴和 B 按 NumPy 传播子约定为 (3,G)，unitary_target 为无约束极因子。
+    """
+    if not np.isfinite(dt) or dt <= 0:
+        raise ValueError("dt 必须为有限正数")
+    xa, ya = _to_real_numpy(x), _to_real_numpy(y)
+    if xa.shape != ya.shape or not xa.size:
+        raise ValueError("x 与 y 必须非空且形状一致")
+    if not (np.isfinite(xa).all() and np.isfinite(ya).all()):
+        raise ValueError("x 与 y 必须为有限实数")
+    xc, groups = _pack_real_spinor_np(xa, "dirac8")
+    yc, _ = _pack_real_spinor_np(ya, "dirac8")
+    cfg = SpinChiralityConfig(4 * groups, dt, absorption, gauge_mode=gauge_mode,
+                              splitting_order=splitting_order)
+    xg, yg = xc.reshape(-1, groups, 4), yc.reshape(-1, groups, 4)
+    cross = np.einsum("ngi,ngj->gij", yg, xg.conj())
+    u, singular, vh = np.linalg.svd(cross)
+    polar = u @ vh
+    energy = np.sum(np.abs(xg) ** 2, axis=(0, 2))
+    if np.any(energy == 0):
+        raise ValueError("每组 x 至少需要一个非零样本")
+    params = dict(mu=np.ones(groups), B=np.zeros((3, groups)), mass=np.empty(groups))
+    rotations = np.empty((2, groups, 3))
+    scales = np.empty(groups)
+    for g in range(groups):
+        t, rotations[0, g], rotations[1, g], score = _fit_dirac_group(cross[g], polar[g])
+        params["mass"][g] = t / dt
+        scales[g] = np.clip(score / energy[g], _SCALE_CLIP_MIN, 1.) if absorption else 1.
+    params["gamma"] = -np.log(scales) / dt
+    for name, w in zip(("L", "R"), rotations):
+        norm = np.linalg.norm(w, axis=1)
+        axis = np.zeros_like(w)
+        axis[:, 2] = 1.
+        np.divide(w, norm[:, None], out=axis, where=norm[:, None] > 0)
+        params["axis_" + name] = axis.T
+        params["theta_" + name] = norm / (dt if gauge_mode == "generator" else 1.)
+    fitted = propagator_numpy(params, dt, absorption, groups, gauge_mode, cfg.splitting_order)
+    residual = yg - np.einsum("gij,ngj->ngi", fitted, xg)
+    return dict(params, scale=scales, unitary_target=polar,
+                unconstrained_scale=np.maximum(singular.sum(axis=1) / energy, _SCALE_CLIP_MIN),
+                residual_fro=np.linalg.norm(residual, axis=(0, 2)))
+
+
 # ==============================================================================
 # 3. PyTorch 模块（复数张量，可微）
 # ==============================================================================
@@ -655,6 +755,7 @@ if HAS_TORCH:
             self.mu = param(G, value=1.0)
             self.mass = param(G, value=0.1)
             self.gamma = param(G, value=-6.0)  # softplus(-6) ≈ 2.5e-3
+            self.gamma.requires_grad_(config.absorption)
 
         def _gamma_eff(self):
             return torch.nn.functional.softplus(self.gamma)
@@ -939,11 +1040,25 @@ if HAS_TORCH:
             return None
 
         def fit_procrustes(self, x: torch.Tensor, y: torch.Tensor, update: bool = True) -> dict:
-            """在 ``chiral4`` / ``su2_quat4`` 表示下执行闭式 Procrustes 反演并可选写回参数。"""
+            """拟合当前实数表示并可选写回参数。"""
             if self.representation == "dirac8":
-                raise NotImplementedError(
-                    "dirac8 通用 4 分量 Dirac 旋量暂未定义全局闭式 Procrustes，请用梯度优化或 chiral4/su2_quat4"
+                report = fit_dirac_procrustes(
+                    x, y, self.config.dt, self.config.gauge_mode,
+                    absorption=self.config.absorption, splitting_order=self.config.splitting_order,
                 )
+                if len(report["scale"]) != self.n_groups:
+                    raise ValueError("dirac8 样本组数与算子不匹配")
+                if update:
+                    with torch.no_grad():
+                        for key in ("theta_L", "axis_L", "theta_R", "axis_R", "mass", "B", "mu", "gamma"):
+                            dest = getattr(self.inner, key)
+                            value = report[key]
+                            if key in ("axis_L", "axis_R", "B"):
+                                value = value.T
+                            if key == "gamma":
+                                value = _inv_softplus_np(value)
+                            dest.copy_(torch.as_tensor(value, device=dest.device, dtype=dest.dtype))
+                return report
             G = self.n_groups
             dt = self.config.dt
             factor = dt if self.config.gauge_mode == "generator" else 1.0
@@ -990,8 +1105,13 @@ if HAS_TORCH:
             return {"omega": omega, "scale": scale, "U": U}
 
 else:  # pragma: no cover
-    SpinChiralityOperator = None  # type: ignore
-    RealSpinChiralityOperator = None  # type: ignore
+    class SpinChiralityOperator:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("实例化 SpinChiralityOperator 需要 PyTorch")
+
+    class RealSpinChiralityOperator:
+        def __init__(self, *args, **kwargs):
+            raise ImportError("实例化 RealSpinChiralityOperator 需要 PyTorch")
 
 
 
@@ -1170,7 +1290,7 @@ if HAS_TORCH:
             return coupling.to(dtype=real_dtype, device=device)
         if isinstance(coupling, bool):
             raise TypeError("coupling must be a real scalar or tensor, not bool")
-        return torch.tensor(float(coupling), dtype=real_dtype, device=device)
+        return torch.full((), float(coupling), dtype=real_dtype, device=device)
 
     def _validate_sequence_shapes(u: torch.Tensor, M: torch.Tensor) -> None:
         if u.ndim != 3:
@@ -1331,8 +1451,8 @@ if HAS_TORCH and HAS_TRITON:
             u = tl.load(U + base + n * (BLOCK * G) + offs)
             dc_acc += lam * u
             tl.store(DU + base + n * (BLOCK * G) + offs, c * lam)
-        tl.atomic_add(DM + g * BLOCK * BLOCK + offs[:, None] * BLOCK + offs[None, :], dm_acc)
-        tl.atomic_add(DC, tl.sum(dc_acc))
+        tl.store(DM + pid * BLOCK * BLOCK + offs[:, None] * BLOCK + offs[None, :], dm_acc)
+        tl.store(DC + pid, tl.sum(dc_acc))
 
 
     @triton.jit
@@ -1401,12 +1521,12 @@ if HAS_TORCH and HAS_TRITON:
             if n > 0:
                 s_prev = tl.load(Y + base + (n - 1) * (BLOCK * G) + offs)
             dm_n = lam[:, None] * s_prev[None, :]
-            tl.atomic_add(DM + n * m_stride + g * BLOCK * BLOCK
+            tl.store(DM + (b * L + n) * m_stride + g * BLOCK * BLOCK
                           + offs[:, None] * BLOCK + offs[None, :], dm_n)
             u = tl.load(U + base + n * (BLOCK * G) + offs)
             dc_acc += lam * u
             tl.store(DU + base + n * (BLOCK * G) + offs, c * lam)
-        tl.atomic_add(DC, tl.sum(dc_acc))
+        tl.store(DC + pid, tl.sum(dc_acc))
 
     def sequence_triton_forward(u, M, coupling):
         """Triton 融合前向（fp64，CUDA），支持静态 M(G,4,4) 与时变 M(L,G,4,4)。"""
@@ -1421,7 +1541,7 @@ if HAS_TORCH and HAS_TRITON:
         else:
             raise ValueError(f"M 维度必须为 3 或 4，当前 {M.ndim}")
         yr = torch.empty_like(ur)
-        c_t = torch.tensor([float(coupling)], device=u.device, dtype=ur.dtype)
+        c_t = _prepare_coupling_tensor(coupling, ur.dtype, u.device, allow_complex=False).to(ur.dtype)
         big = 1
         while big < G:
             big *= 2
@@ -1450,14 +1570,14 @@ if HAS_TORCH and HAS_TRITON:
         else:
             raise ValueError(f"M 维度必须为 3 或 4，当前 {M.ndim}")
         dur = torch.empty_like(ur)
-        dMr = torch.zeros_like(Mr)
-        dC = torch.zeros(1, device=u.device, dtype=ur.dtype)
-        c_t = torch.tensor([float(coupling)], device=u.device, dtype=ur.dtype)
+        dMr = Mr.new_empty((B, *Mr.shape))
+        dC = ur.new_empty(B * G)
+        c_t = _prepare_coupling_tensor(coupling, ur.dtype, u.device, allow_complex=False).to(ur.dtype)
         if tv:
             _seq_bwd_tv_kernel[(B * G,)](g_ur, ur, yr, Mr, c_t, dur, dMr, dC, L, G, BLOCK=8)
         else:
             _seq_bwd_kernel[(B * G,)](g_ur, ur, yr, Mr, c_t, dur, dMr, dC, L, G, BLOCK=8)
-        return dur, dMr, dC
+        return dur, dMr.sum(dim=0), dC.sum(dim=0, keepdim=True)
 
 
 if HAS_TORCH:
@@ -1522,7 +1642,7 @@ if HAS_TORCH:
         def backward(ctx, grad_out):
             u, M, coupling, y = ctx.saved_tensors
             ur, gur, Mr, yr = _c2r_vec(u), _c2r_vec(grad_out), _c2r_mat(M), _c2r_vec(y)
-            c_scalar = float(coupling.detach().reshape(()).item())
+            c_scalar = coupling.detach().reshape(())
             dUr, dMr, dC = sequence_adjoint_real(gur, ur, yr, Mr, c_scalar)
             dU = _r2c_vec(dUr)
             A = dMr[..., :4, :4] + dMr[..., 4:, 4:]

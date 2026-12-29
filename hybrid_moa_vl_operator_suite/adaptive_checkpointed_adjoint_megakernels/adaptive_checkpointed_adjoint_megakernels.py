@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -313,7 +314,7 @@ def checkpointed_adaptive_verlet_adjoint_bwd_kernel(
     """
     True O(sqrt(L) * D) HBM + Strict O(L) Compute Segment-Recomputed Discrete Adjoint
     Backward Megakernel. Replays each segment once into a reused O(sqrt(L)*D) scratch
-    buffer (Q_work, P_work) and sweeps backward with zero tl.atomic_add.
+    buffer (Q_work, P_work) and sweeps backward with no atomic reductions.
     Grid: (B, triton.cdiv(Dh, BLOCK_DH))
     """
     pid_b = tl.program_id(0)
@@ -1913,6 +1914,19 @@ def adaptive_rk21_zpe_wave_backward_numpy(
 # ==============================================================================
 # 5. Operator IV: AdaptiveDBIGaugeMembraneOp (DBI 相对论膜应力与规范磁通算子)
 # ==============================================================================
+def _validate_dbi(x, eps_zpe, **params):
+    if x.ndim != 3 or x.shape[-1] <= 0 or x.shape[-1] % 2:
+        raise ValueError("DBI input requires shape (B, L, D) with positive even width D")
+    if not math.isfinite(eps_zpe) or eps_zpe < 0:
+        raise ValueError("eps_zpe must be finite and non-negative")
+    width = x.shape[-1] // 2
+    for name, value in params.items():
+        if np.shape(value) != (width,):
+            raise ValueError(f"Parameter '{name}' must have shape ({width},), got {tuple(np.shape(value))}")
+        if HAS_TORCH and isinstance(x, torch.Tensor) and value.device != x.device:
+            raise ValueError(f"Parameter '{name}' must be on {x.device}")
+
+
 def dbi_gauge_membrane_forward_numpy(
     x: np.ndarray,
     tau_raw: np.ndarray,
@@ -1923,8 +1937,9 @@ def dbi_gauge_membrane_forward_numpy(
     eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     x64 = np.asarray(x, dtype=np.float64)
-    B, L, D = x64.shape
-    Dg = D // 2
+    _validate_dbi(x64, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                  mu_mem=mu_mem, a_gauge=a_gauge)
+    Dg = x64.shape[-1] // 2
     x1 = x64[:, :, :Dg]
     x2 = x64[:, :, Dg:]
 
@@ -1951,6 +1966,7 @@ def dbi_gauge_membrane_forward_numpy(
 
     y = np.concatenate([d_dbi * m1, d_dbi * m2], axis=-1)
     cache = {
+        "eps_zpe": eps_zpe,
         "x1": x1,
         "x2": x2,
         "d1": d1,
@@ -1980,7 +1996,9 @@ def dbi_gauge_membrane_backward_numpy(
     dy64 = np.asarray(dy, dtype=np.float64)
     x1 = cache["x1"]
     x2 = cache["x2"]
-    Dg = x1.shape[-1]
+    B, L, Dg = x1.shape
+    if dy64.shape != (B, L, 2 * Dg):
+        raise ValueError(f"dy shape {dy64.shape} does not match {(B, L, 2 * Dg)}")
     dy1 = dy64[:, :, :Dg]
     dy2 = dy64[:, :, Dg:]
 
@@ -2505,18 +2523,10 @@ if HAS_TORCH:
             a_gauge: torch.Tensor,
             eps_zpe: float = EPS_ZPE,
         ) -> torch.Tensor:
+            _validate_dbi(x, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                          mu_mem=mu_mem, a_gauge=a_gauge)
             D = x.shape[-1]
-            if D % 2 != 0:
-                raise ValueError(f"Channel dimension D={D} must be even.")
             Dg = D // 2
-            _validate_param_widths(
-                Dg,
-                tau_raw=tau_raw,
-                beta_raw=beta_raw,
-                chi_raw=chi_raw,
-                mu_mem=mu_mem,
-                a_gauge=a_gauge,
-            )
             n_tokens = x.numel() // D if D > 0 else 0
             ctx.eps_zpe = float(eps_zpe)
 
@@ -2691,8 +2701,9 @@ if HAS_TORCH:
 
 
     class AdaptiveDBIGaugeMembraneModule(nn.Module):
-        def __init__(self, d_model: int, seed: int = 404):
+        def __init__(self, d_model: int, seed: int = 404, eps_zpe: float = EPS_ZPE):
             super().__init__()
+            self.eps_zpe = eps_zpe
             self.d_model = d_model
             self.dg = d_model // 2
             rng = np.random.default_rng(seed)
@@ -2704,20 +2715,24 @@ if HAS_TORCH:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return AdaptiveDBIGaugeMembraneAutogradFn.apply(
-                x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, EPS_ZPE
+                x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, self.eps_zpe
             )
 else:
     class CheckpointedAdaptiveStormerVerletAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate CheckpointedAdaptiveStormerVerletAutogradFn.")
 
     class AdaptiveCrankNicolsonIMEX2DAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveCrankNicolsonIMEX2DAutogradFn.")
 
     class AdaptiveEmbeddedRK21ZPEWaveAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveEmbeddedRK21ZPEWaveAutogradFn.")
 
     class AdaptiveDBIGaugeMembraneAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate AdaptiveDBIGaugeMembraneAutogradFn.")
 
     class CheckpointedAdaptiveStormerVerletModule:
         def __init__(self, *args, **kwargs):
@@ -2739,6 +2754,28 @@ else:
 # ==============================================================================
 # 6. Modular Operator Wrappers & Unified Layer
 # ==============================================================================
+class _NumpyContexts:
+    """普通前向按后进先出配对，显式上下文由调用方持有，可跨调用重用。"""
+
+    def __init__(self):
+        self._contexts = deque(maxlen=8)
+        self._last_cache = None
+
+    def _remember(self, ctx):
+        self._contexts.append(ctx)
+        self._last_cache = ctx  # 兼容检查点轨迹诊断
+
+    def _context(self, dy, ctx):
+        if ctx is None and not self._contexts:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._contexts[-1] if ctx is None else ctx
+        if np.shape(dy) != cache["output_shape"]:
+            raise ValueError(f"dy shape {np.shape(dy)} does not match output shape {cache['output_shape']}")
+        if ctx is None:
+            self._contexts.pop()
+        return cache
+
+
 def _snapshot_numpy_cache(cache: Dict[str, Any], share_input: bool = False) -> Dict[str, Any]:
     """Snapshot cache arrays; ``share_input`` keeps u/v storage shared with the caller."""
     return {
@@ -2751,7 +2788,7 @@ def _snapshot_numpy_cache(cache: Dict[str, Any], share_input: bool = False) -> D
     }
 
 
-class CheckpointedAdaptiveStormerVerletOp:
+class CheckpointedAdaptiveStormerVerletOp(_NumpyContexts):
     """O(sqrt(L) * D) Segment-Checkpointed & Step-Adaptive Störmer-Verlet Operator."""
 
     def __init__(self, d_model: int, seed: int = 101):
@@ -2764,7 +2801,7 @@ class CheckpointedAdaptiveStormerVerletOp:
         self.eta_err_raw = rng.normal(-0.2, 0.25, size=(self.dh,)).astype(np.float64)
         self.lam_raw = rng.normal(0.15, 0.25, size=(self.dh,)).astype(np.float64)
         self.kappa_raw = rng.normal(-0.1, 0.25, size=(self.dh,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2809,7 +2846,7 @@ class CheckpointedAdaptiveStormerVerletOp:
             seg_len=seg_len,
         )
         ctx = _snapshot_numpy_cache(cache, share_input=share_input)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any, seg_len: Optional[int] = None, share_input: bool = False) -> Any:
@@ -2825,7 +2862,8 @@ class CheckpointedAdaptiveStormerVerletOp:
                 seg_len,
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x, seg_len=seg_len, share_input=share_input)
+        y, ctx = self.forward_with_context(x, seg_len=seg_len, share_input=share_input)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2833,9 +2871,7 @@ class CheckpointedAdaptiveStormerVerletOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_gam, d_dt, d_eta, d_lam, d_kap = checkpointed_adaptive_verlet_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -2847,7 +2883,7 @@ class CheckpointedAdaptiveStormerVerletOp:
         }
 
 
-class AdaptiveCrankNicolsonIMEX2DOp:
+class AdaptiveCrankNicolsonIMEX2DOp(_NumpyContexts):
     """Stiffness-Adaptive Unconditionally A-Stable Crank-Nicolson 2D Operator."""
 
     def __init__(self, d_model: int, seed: int = 202):
@@ -2862,7 +2898,7 @@ class AdaptiveCrankNicolsonIMEX2DOp:
         self.eps_raw = rng.normal(0.65, 0.2, size=(self.dr,)).astype(np.float64)
         self.b_raw = rng.normal(0.40, 0.2, size=(self.dr,)).astype(np.float64)
         self.kappa_raw = rng.normal(0.05, 0.25, size=(self.dr,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2907,7 +2943,7 @@ class AdaptiveCrankNicolsonIMEX2DOp:
             self.kappa_raw,
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2924,7 +2960,8 @@ class AdaptiveCrankNicolsonIMEX2DOp:
                 torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype),
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2932,9 +2969,7 @@ class AdaptiveCrankNicolsonIMEX2DOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_du, d_dv, d_dt, d_mu, d_eta, d_eps, d_b, d_kap = adaptive_crank_nicolson_2d_backward_numpy(
             dy, cache
         )
@@ -2950,7 +2985,7 @@ class AdaptiveCrankNicolsonIMEX2DOp:
         }
 
 
-class AdaptiveEmbeddedRK21ZPEWaveOp:
+class AdaptiveEmbeddedRK21ZPEWaveOp(_NumpyContexts):
     """Embedded RK2(1) Local Truncation Error Adaptive Quantum ZPE Wave-Packet Operator."""
 
     def __init__(self, d_model: int, seed: int = 303):
@@ -2961,7 +2996,7 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
         self.alpha_raw = rng.normal(0.2, 0.3, size=(d_model,)).astype(np.float64)
         self.h_rk_raw = rng.normal(0.35, 0.25, size=(d_model,)).astype(np.float64)
         self.beta_tol_raw = rng.normal(0.2, 0.25, size=(d_model,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2992,7 +3027,7 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
             x, self.omega_raw, self.m_gap_raw, self.alpha_raw, self.h_rk_raw, self.beta_tol_raw
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -3006,7 +3041,8 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
                 torch.as_tensor(self.beta_tol_raw, device=x.device, dtype=x.dtype),
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -3014,9 +3050,7 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_mg, d_al, d_hrk, d_btol = adaptive_rk21_zpe_wave_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -3027,7 +3061,7 @@ class AdaptiveEmbeddedRK21ZPEWaveOp:
         }
 
 
-class AdaptiveDBIGaugeMembraneOp:
+class AdaptiveDBIGaugeMembraneOp(_NumpyContexts):
     """Dirac-Born-Infeld Relativistic Membrane Tension & Gauge Lorentz Flux Operator.
 
     Note: 独立单文件镜像实现（与 ``physical_wave_dynamics_operators.DBIGaugeMembraneDampingOp``
@@ -3035,7 +3069,8 @@ class AdaptiveDBIGaugeMembraneOp:
     遵循零兄弟依赖隔离约束；并发调用请使用 ``forward_with_context``）。
     """
 
-    def __init__(self, d_model: int, seed: int = 404):
+    def __init__(self, d_model: int, seed: int = 404, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         if d_model % 2 != 0:
             raise ValueError("d_model must be even.")
         self.d_model = d_model
@@ -3046,7 +3081,7 @@ class AdaptiveDBIGaugeMembraneOp:
         self.chi_raw = rng.normal(0.1, 0.25, size=(self.dg,)).astype(np.float64)
         self.mu_mem = rng.normal(0.2, 0.25, size=(self.dg,)).astype(np.float64)
         self.a_gauge = rng.normal(-0.25, 0.25, size=(self.dg,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -3061,7 +3096,7 @@ class AdaptiveDBIGaugeMembraneOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = AdaptiveDBIGaugeMembraneModule(self.d_model).to(dtype=dt)
+        mod = AdaptiveDBIGaugeMembraneModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.tau_raw.copy_(torch.from_numpy(self.tau_raw).to(dtype=dt))
             mod.beta_raw.copy_(torch.from_numpy(self.beta_raw).to(dtype=dt))
@@ -3074,10 +3109,10 @@ class AdaptiveDBIGaugeMembraneOp:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = dbi_gauge_membrane_forward_numpy(
-            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
+            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, eps_zpe=self.eps_zpe
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -3089,9 +3124,10 @@ class AdaptiveDBIGaugeMembraneOp:
                 torch.as_tensor(self.chi_raw, device=x.device, dtype=x.dtype),
                 torch.as_tensor(self.mu_mem, device=x.device, dtype=x.dtype),
                 torch.as_tensor(self.a_gauge, device=x.device, dtype=x.dtype),
-                EPS_ZPE,
+                self.eps_zpe,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -3099,9 +3135,7 @@ class AdaptiveDBIGaugeMembraneOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, cache)
         return dx, {
             "tau_raw": d_tau,

@@ -201,10 +201,10 @@ if HAS_TRITON:
         GradU_ptr,          # [B, L, D]
         GradV_ptr,          # [B, L, D]
         GradW_ptr,          # [B, L, D]
-        GradSigma_ptr,      # [D] atomic-accumulated parameter grad in ACC
-        GradRho_ptr,        # [D] atomic-accumulated parameter grad in ACC
-        GradGammaNl_ptr,    # [D] atomic-accumulated parameter grad in ACC
-        GradKappaCtrl_ptr,  # [D] atomic-accumulated parameter grad in ACC
+        GradSigma_ptr,      # [rows, D] partial parameter grad in ACC
+        GradRho_ptr,        # [rows, D] partial parameter grad in ACC
+        GradGammaNl_ptr,    # [rows, D] partial parameter grad in ACC
+        GradKappaCtrl_ptr,  # [rows, D] partial parameter grad in ACC
         stride_row,
         D_MODEL: tl.constexpr,
         dt_step: tl.constexpr,
@@ -310,10 +310,10 @@ if HAS_TRITON:
             tl.store(GradU_ptr + off, du.to(GradU_ptr.dtype.element_ty), mask=mask)
             tl.store(GradV_ptr + off, dv.to(GradV_ptr.dtype.element_ty), mask=mask)
             tl.store(GradW_ptr + off, dw.to(GradW_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradSigma_ptr + cols, d_sigma.to(GradSigma_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradRho_ptr + cols, d_rho.to(GradRho_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradGammaNl_ptr + cols, d_gammanl.to(GradGammaNl_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradKappaCtrl_ptr + cols, d_kappactrl.to(GradKappaCtrl_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradSigma_ptr + row_id * D_MODEL + cols, d_sigma.to(GradSigma_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradRho_ptr + row_id * D_MODEL + cols, d_rho.to(GradRho_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradGammaNl_ptr + row_id * D_MODEL + cols, d_gammanl.to(GradGammaNl_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappaCtrl_ptr + row_id * D_MODEL + cols, d_kappactrl.to(GradKappaCtrl_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def persistent_corticospinal_dde_fwd_kernel(
@@ -565,7 +565,7 @@ if HAS_TRITON:
         Single-Launch Exact Reverse-Time Delay Adjoint Kernel for the Delayed
         Cortico-Bulbo-Spinal Chaotic DDE. Computes exact analytical gradients w.r.t.
         all 13 inputs & parameters (including continuous delays `tau_p`, `tau_a`)
-        with zero cross-time race conditions and 1 final atomic reduction per channel.
+        with zero cross-time race conditions and 1 deterministic reduction per channel.
         """
         pid_b = tl.program_id(0)
         pid_d = tl.program_id(1)
@@ -1122,6 +1122,48 @@ class CorticospinalChaoticAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
+    def _validate_delays(pyragas, axon):
+        valid = (pyragas >= 0).all() & (axon >= 0).all()
+        message = "Continuous delays tau_p and tau_a must be non-negative (>= 0)."
+        if valid.is_cuda:
+            torch._assert_async(valid, message)
+        elif not valid:
+            raise ValueError(message)
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -1236,10 +1278,11 @@ if HAS_TORCH:
                 d_ucort = torch.empty_like(u_cort, memory_format=torch.contiguous_format)
                 d_vbulb = torch.empty_like(v_bulb, memory_format=torch.contiguous_format)
                 d_wspin = torch.empty_like(w_spin, memory_format=torch.contiguous_format)
-                d_sigma = torch.zeros_like(sigma_cbs, dtype=acc_dtype)
-                d_rho = torch.zeros_like(rho_gain, dtype=acc_dtype)
-                d_gammanl = torch.zeros_like(gamma_nl, dtype=acc_dtype)
-                d_kappactrl = torch.zeros_like(kappa_ctrl, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_sigma = sigma_cbs.new_empty((num_rows, *sigma_cbs.shape), dtype=acc_dtype)
+                d_rho = rho_gain.new_empty((num_rows, *rho_gain.shape), dtype=acc_dtype)
+                d_gammanl = gamma_nl.new_empty((num_rows, *gamma_nl.shape), dtype=acc_dtype)
+                d_kappactrl = kappa_ctrl.new_empty((num_rows, *kappa_ctrl.shape), dtype=acc_dtype)
 
                 fused_corticospinal_chaotic_manifold_bwd_kernel[grid](
                     grad_out.contiguous(), u_cort, v_bulb, w_spin,
@@ -1249,6 +1292,10 @@ if HAS_TORCH:
                     D, D_MODEL=D, dt_step=ctx.dt_step, beta_damp=ctx.beta_damp,
                     lambda_con=ctx.lambda_con, BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_sigma = d_sigma.sum(dim=0)
+                d_rho = d_rho.sum(dim=0)
+                d_gammanl = d_gammanl.sum(dim=0)
+                d_kappactrl = d_kappactrl.sum(dim=0)
                 return (
                     d_ucort, d_vbulb, d_wspin,
                     d_sigma.to(sigma_cbs.dtype),
@@ -1405,10 +1452,10 @@ if HAS_TORCH:
                 e_cas = (u_cort.pow(2) + v_bulb.pow(2) + w_spin.pow(2)) / 3.0
                 m_con = torch.rsqrt(1.0 + self.config.lambda_con * e_cas)
                 pyragas_err = (u_cort - w_spin).abs().mean()
-                diagnostics = {
-                    "mean_casimir_manifold_retraction": float(m_con.mean().item()),
-                    "mean_pyragas_corticospinal_error": float(pyragas_err.item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_casimir_manifold_retraction": m_con.mean(),
+                    "mean_pyragas_corticospinal_error": pyragas_err,
+                })
             return out, diagnostics
 
 
@@ -1498,8 +1545,7 @@ if HAS_TORCH:
         g_a = g_axon.to(acc_dt).view(1, D)
         tp_a = tau_p.to(acc_dt).view(1, D)
         ta_a = tau_a.to(acc_dt).view(1, D)
-        if bool((tp_a < 0).any().item()) or bool((ta_a < 0).any().item()):
-            raise ValueError("Continuous delays tau_p and tau_a must be non-negative (>= 0).")
+        _validate_delays(tp_a, ta_a)
         c_damp = 2.0 * float(dt_step) * float(eps_con)
 
         kp = torch.floor(tp_a).long()          # [1, D]
@@ -1613,8 +1659,7 @@ if HAS_TORCH:
             ctx.eps_con = float(eps_con)
             ctx.ctrl_sat = float(ctrl_sat)
             ctx.lambda_con = float(lambda_con)
-            if bool((tau_p < 0).any().item()) or bool((tau_a < 0).any().item()):
-                raise ValueError("Continuous delays tau_p and tau_a must be non-negative (>= 0).")
+            _validate_delays(tau_p, tau_a)
 
             if HAS_TRITON and iu.is_cuda:
                 B, L, D = iu.shape
@@ -1922,14 +1967,14 @@ if HAS_TORCH:
                 v_term = v_hist_out[:, -1, :]
                 w_term = w_hist_out[:, -1, :]
                 term_norm = torch.sqrt(u_term.pow(2) + v_term.pow(2) + w_term.pow(2)).mean()
-                diagnostics = {
-                    "mean_tau_pyragas": float(tau_p.mean().item()),
-                    "mean_tau_axon": float(tau_a.mean().item()),
-                    "mean_k_tdas": float(self.k_tdas.mean().item()),
-                    "mean_g_axon": float(self.g_axon.mean().item()),
-                    "terminal_state_norm": float(term_norm.item()),
+                diagnostics = _LazyDiagDict({
+                    "mean_tau_pyragas": tau_p.mean(),
+                    "mean_tau_axon": tau_a.mean(),
+                    "mean_k_tdas": self.k_tdas.mean(),
+                    "mean_g_axon": self.g_axon.mean(),
+                    "terminal_state_norm": term_norm,
                     "history_length": H,
-                }
+                })
             if return_state:
                 return out, (u_hist_out, v_hist_out, w_hist_out), diagnostics
             return out, diagnostics

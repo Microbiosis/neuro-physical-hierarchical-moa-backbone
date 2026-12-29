@@ -11,7 +11,7 @@ Spectrum (DID, Depersonalization/Derealization DPDR) and Trauma-Related Disorder
 
 Key Guarantees:
 1. Complete 7-Output Fused Triton Backward Kernel (`GradXSens`, `GradSAmyg`, `GradCVmpfc`,
-   plus atomic-accumulated `GradTheta`, `GradKappa`, `GradAlphaHyper`, `GradGammaDpdr`)
+   plus per-row partial `GradTheta`, `GradKappa`, `GradAlphaHyper`, `GradGammaDpdr`)
    and real `kernel[grid](...)` launch dispatch when running on CUDA with Triton.
 2. Live Differentiable Shutdown Gate (`g_shut_tensor` in `diagnostics`):
    `DissociativeTraumaNeuroOp.forward` computes `g_shut_tensor` inside the live PyTorch
@@ -215,10 +215,10 @@ if HAS_TRITON:
         tl.store(GradXSens_ptr + off, dx_sens.to(GradXSens_ptr.dtype.element_ty), mask=mask)
         tl.store(GradSAmyg_ptr + off, ds_amyg.to(GradSAmyg_ptr.dtype.element_ty), mask=mask)
         tl.store(GradCVmpfc_ptr + off, dc_vmpfc.to(GradCVmpfc_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradTheta_ptr + cols, d_theta.to(GradTheta_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradKappa_ptr + cols, d_kappa.to(GradKappa_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradAlphaHyper_ptr + cols, d_alphahyper.to(GradAlphaHyper_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradGammaDpdr_ptr + cols, d_gammadpdr.to(GradGammaDpdr_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTheta_ptr + row_id * D_MODEL + cols, d_theta.to(GradTheta_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradKappa_ptr + row_id * D_MODEL + cols, d_kappa.to(GradKappa_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradAlphaHyper_ptr + row_id * D_MODEL + cols, d_alphahyper.to(GradAlphaHyper_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradGammaDpdr_ptr + row_id * D_MODEL + cols, d_gammadpdr.to(GradGammaDpdr_ptr.dtype.element_ty), mask=mask)
 
 
     @triton.jit(do_not_specialize=["L", "M", "stride_b", "stride_l"])
@@ -813,6 +813,39 @@ class DissociativeTraumaAnalyticalKernels:
 
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6):
@@ -917,10 +950,11 @@ if HAS_TORCH:
                 d_xsens = torch.empty_like(x_sens, memory_format=torch.contiguous_format)
                 d_samyg = torch.empty_like(s_amyg, memory_format=torch.contiguous_format)
                 d_cvmpfc = torch.empty_like(c_vmpfc, memory_format=torch.contiguous_format)
-                d_theta = torch.zeros_like(theta_dissoc, dtype=acc_dtype)
-                d_kappa = torch.zeros_like(kappa_dissoc, dtype=acc_dtype)
-                d_alphahyper = torch.zeros_like(alpha_hyper, dtype=acc_dtype)
-                d_gammadpdr = torch.zeros_like(gamma_dpdr, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_theta = theta_dissoc.new_empty((num_rows, *theta_dissoc.shape), dtype=acc_dtype)
+                d_kappa = kappa_dissoc.new_empty((num_rows, *kappa_dissoc.shape), dtype=acc_dtype)
+                d_alphahyper = alpha_hyper.new_empty((num_rows, *alpha_hyper.shape), dtype=acc_dtype)
+                d_gammadpdr = gamma_dpdr.new_empty((num_rows, *gamma_dpdr.shape), dtype=acc_dtype)
 
                 fused_corticolimbic_dissociative_dpdr_bwd_kernel[grid](
                     grad_out.contiguous(),
@@ -945,6 +979,10 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                d_theta = d_theta.sum(dim=0)
+                d_kappa = d_kappa.sum(dim=0)
+                d_alphahyper = d_alphahyper.sum(dim=0)
+                d_gammadpdr = d_gammadpdr.sum(dim=0)
                 return (
                     d_xsens.to(x_sens.dtype),
                     d_samyg.to(s_amyg.dtype),
@@ -1059,14 +1097,14 @@ if HAS_TORCH:
             )
 
             with torch.no_grad():
-                mean_g_shut = float(g_shut_tensor.detach().mean().item())
+                mean_g_shut = g_shut_tensor.detach().mean()
                 offdiag = ~torch.eye(C, dtype=torch.bool, device=x.device)
-                mean_perm = float(perm_norm[offdiag].mean().item()) if C > 1 else 0.0
-            diagnostics: Dict[str, object] = {
+                mean_perm = (perm_norm.masked_fill(~offdiag, 0.0).sum() / (C * (C - 1))) if C > 1 else 0.0
+            diagnostics: Dict[str, object] = _LazyDiagDict({
                 "g_shut_tensor": g_shut_tensor,
                 "mean_corticolimbic_shutdown_gate": mean_g_shut,
                 "mean_offdiag_amnestic_permeability": mean_perm,
-            }
+            })
             return out, diagnostics
 
 
@@ -1406,20 +1444,20 @@ if HAS_TORCH:
             out = self.out_norm(x + self.out_proj(obs))
 
             with torch.no_grad():
-                diagnostics: Dict[str, object] = {
+                diagnostics: Dict[str, object] = _LazyDiagDict({
                     "g_shut_tensor": g_shut_tensor,
-                    "mean_amygdala_arousal": float(a.float().mean().item()),
-                    "mean_vmpfc_shutdown": float(c.float().mean().item()),
-                    "mean_allostatic_load": float(s.float().mean().item()),
-                    "max_state_bound_err": float(
-                        max(
-                            (a.float().max() - 1.0).clamp_min(0.0).item(),
-                            (-a.float().min()).clamp_min(0.0).item(),
-                            (c.float().max() - 1.0).clamp_min(0.0).item(),
-                            (-c.float().min()).clamp_min(0.0).item(),
-                        )
+                    "mean_amygdala_arousal": a.float().mean(),
+                    "mean_vmpfc_shutdown": c.float().mean(),
+                    "mean_allostatic_load": s.float().mean(),
+                    "max_state_bound_err": (
+                        torch.stack((
+                            (a.float().max() - 1.0).clamp_min(0.0),
+                            (-a.float().min()).clamp_min(0.0),
+                            (c.float().max() - 1.0).clamp_min(0.0),
+                            (-c.float().min()).clamp_min(0.0),
+                        )).max()
                     ),
-                }
+                })
             return out, diagnostics
 
 

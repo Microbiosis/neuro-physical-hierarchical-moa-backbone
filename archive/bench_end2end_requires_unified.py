@@ -8,7 +8,7 @@
 给出 held-out 准确率。
 
 三个变体（同底座、同数据、同种子、同头、同优化器）：
-  A  full    : UnifiedInterdisciplinaryMoALayer（Stage 0 → VI，14 算子）
+  A  full    : DomainStack（以现有 14 个算子重组的基准模型）
   B  cortex  : 仅 Stage III（MoA 注意力 + 3 个异构新皮层柱 + 聚合 + 迭代精炼）
   C  base    : 纯底座（冻结编码器 → mean-pool → 分类头）
 
@@ -34,8 +34,6 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "hybrid_moa_vl_operator_suite"))
 
-from hybrid_moa_vl_operator_suite.unified_hybrid_moa_architecture import (  # noqa: E402
-    UnifiedHybridArchitectureConfig, UnifiedInterdisciplinaryMoALayer)
 from hybrid_moa_vl_operator_suite.moa_operators import (  # noqa: E402
     CrossProposalAggregatorOp, CrossModalVisionLanguageFusionSubOp, MixtureOfAttentionOp,
     MoAOperatorConfig)
@@ -56,7 +54,7 @@ class CortexOnlyStack(nn.Module):
         super().__init__()
         self.refinement = max(int(refinement), 1)
         self.moa_cfg = MoAOperatorConfig(d_model=d_model, n_heads=n_heads,
-                                         num_proposers=3, top_k_proposers=top_k,
+                                         num_proposers=3, top_k_proposers=top_k, aggregator_mode="sparse_router",
                                          num_cross_modal_anchors=num_anchors)
         self.attn_norm = RMSNorm(d_model, eps=1e-6)
         self.mo_attention = MixtureOfAttentionOp(self.moa_cfg)
@@ -69,7 +67,7 @@ class CortexOnlyStack(nn.Module):
         self.branch_scale = nn.Parameter(torch.ones(1, 3, 1, d_model))
         self.aggregator = CrossProposalAggregatorOp(self.moa_cfg)
 
-    def forward(self, x):
+    def forward(self, x, capture=False):
         attn_out, _ = self.mo_attention(self.attn_norm(x))
         h_attn = x + attn_out
         h = h_attn
@@ -83,9 +81,72 @@ class CortexOnlyStack(nn.Module):
             props = torch.stack([c0, c1, c2], dim=1)
             props = self.branch_norm(props) * self.branch_scale
             syn, step_aux, metrics = self.aggregator(s3, props)
+            if capture:
+                router = self.aggregator
+                logits = torch.einsum("bld,bnld->bln", router.router_query(s3) * s3.size(-1)**-0.5,
+                                      router.router_key(props))
+                threshold = logits.topk(router.top_k, dim=-1).values[..., -1:]
+                above = logits > threshold + 1e-12
+                tied = (logits - threshold).abs() <= 1e-12
+                share = (router.top_k - above.sum(-1, keepdim=True)) / tied.sum(-1, keepdim=True).clamp_min(1)
+                weights = (above + share * tied) * (logits - logits.amax(-1, keepdim=True)).exp()
+                metrics["active_weights"] = weights / weights.sum(-1, keepdim=True)
+                metrics["proposals_raw"] = torch.stack([c0, c1, c2], dim=1)
             h = h_attn + syn
             aux_total = aux_total + step_aux
         return h, aux_total / self.refinement, metrics
+
+
+class DomainStack(nn.Module):
+    """以现有算子组合的基准。各阶段的状态可供动画采集，默认不持有。"""
+
+    def __init__(self, **cfg):
+        super().__init__()
+        from archive.build_film_requires_unified import build_op
+
+        self.before = nn.ModuleList(build_op(i, cfg=cfg) for i in range(8))
+        self.cortex = CortexOnlyStack(cfg["d_model"], cfg["n_heads"],
+                                      cfg["num_cross_modal_anchors"], cfg["num_local_groups"],
+                                      cfg["local_rank"], cfg.get("num_refinement_steps", 2),
+                                      cfg["top_k_proposers"])
+        self.after = nn.ModuleList(build_op(i, cfg=cfg) for i in (11, 12, 13))
+
+    def forward(self, x, capture=False):
+        state = {}
+        keys = ("zpe", "baryon", "brane", "qtf", "qrp", "spinal", "chaotic_bridge", "trauma")
+        for key, op in zip(keys, self.before):
+            h, diag = op(x)
+            if capture:
+                state[key + "_out"] = h
+            x = x + h
+        gate = diag["g_shut_tensor"]
+        cortex, aux, metrics = self.cortex(x, capture=capture)
+        x = gate * cortex + (1 - gate) * x
+        if capture:
+            state["g_shut_gate"] = gate
+            state["stage2c_corticolimbic_shutdown_gate"] = gate.mean()
+        for key, op in zip(("tulpa_out", "y_consolidated", "boot_out"), self.after):
+            h, _ = op(x)
+            if capture:
+                state[key] = h
+            x = x + h
+        return x, aux, {**metrics, **state}
+
+
+def smoke():
+    """使用真实算子离线执行一次小批量前向和反向。"""
+    torch.manual_seed(11)
+    torch.set_num_threads(2)
+    model = DomainStack(d_model=32, n_heads=4, num_cross_modal_anchors=4, num_local_groups=4,
+                        local_rank=2, top_k_proposers=2, num_vacuum_modes=4, num_extra_dims=3,
+                        num_tulpas=2, num_isa_anchors=4, num_dream_anchors=4)
+    x = torch.randn(2, 5, 32, requires_grad=True)
+    y, aux, state = model(x, capture=True)
+    (y.square().mean() + aux).backward()
+    if y.shape != x.shape or not torch.isfinite(y).all() or not torch.isfinite(x.grad).all():
+        raise RuntimeError("组合算子输出或梯度异常")
+    print("14 个算子前反向通过", tuple(y.shape))
+    return state
 
 
 class SingleColumn(nn.Module):
@@ -155,8 +216,7 @@ class Model(nn.Module):
             p.requires_grad_(False)
         self.variant = variant
         if variant == "full":
-            self.stack = UnifiedInterdisciplinaryMoALayer(
-                UnifiedHybridArchitectureConfig(d_model=d_model, **cfg_kwargs))
+            self.stack = DomainStack(d_model=d_model, **cfg_kwargs)
         elif variant == "cortex":
             self.stack = CortexOnlyStack(d_model=d_model, **cfg_kwargs)
         elif variant == "dense3":
@@ -308,8 +368,12 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--max-len", type=int, default=96)
     ap.add_argument("--variants", default="full,cortex,base")
-    ap.add_argument("--out", default="/kaggle/working/bench_end2end.json")
+    ap.add_argument("--out", default="bench_end2end.json")
+    ap.add_argument("--smoke", action="store_true", help="离线验证算子组合及梯度")
     args = ap.parse_args()
+    if args.smoke:
+        smoke()
+        return 0
 
     print("torch", torch.__version__, "| cuda", torch.cuda.is_available(),
           "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU", flush=True)

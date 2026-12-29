@@ -234,11 +234,11 @@ if HAS_TRITON:
         GradXAbeta_ptr,     # [B, L, D] output grad
         GradXC_ptr,         # [B, L, D] output grad
         GradXDesc_ptr,      # [B, L, D] output grad
-        GradKappaPad_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradGammaIa_ptr,    # [D_HALF] atomic-accumulated parameter grad in ACC
-        GradLambdaRc_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradAlphaCpg_ptr,   # [D] atomic-accumulated parameter grad in ACC
-        GradOmegaCpg_ptr,   # [D_HALF] atomic-accumulated parameter grad in ACC
+        GradKappaPad_ptr,   # [rows, D] partial parameter grad in ACC
+        GradGammaIa_ptr,    # [rows, D_HALF] partial parameter grad in ACC
+        GradLambdaRc_ptr,   # [rows, D] partial parameter grad in ACC
+        GradAlphaCpg_ptr,   # [rows, D] partial parameter grad in ACC
+        GradOmegaCpg_ptr,   # [rows, D_HALF] partial parameter grad in ACC
         L_SEQ,
         D_MODEL: tl.constexpr,
         D_HALF: tl.constexpr,
@@ -353,14 +353,14 @@ if HAS_TRITON:
             tl.store(GradXDesc_ptr + off_f, dxd_f.to(GradXDesc_ptr.dtype.element_ty), mask=mask)
             tl.store(GradXDesc_ptr + off_e, dxd_e.to(GradXDesc_ptr.dtype.element_ty), mask=mask)
 
-            tl.atomic_add(GradKappaPad_ptr + cols, d_kap_f.to(GradKappaPad_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradKappaPad_ptr + D_HALF + cols, d_kap_e.to(GradKappaPad_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradGammaIa_ptr + cols, d_gam_ia.to(GradGammaIa_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradLambdaRc_ptr + cols, d_lam_f.to(GradLambdaRc_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradLambdaRc_ptr + D_HALF + cols, d_lam_e.to(GradLambdaRc_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlphaCpg_ptr + cols, d_alp_f.to(GradAlphaCpg_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlphaCpg_ptr + D_HALF + cols, d_alp_e.to(GradAlphaCpg_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradOmegaCpg_ptr + cols, d_omega.to(GradOmegaCpg_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappaPad_ptr + row_id * D_MODEL + cols, d_kap_f.to(GradKappaPad_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappaPad_ptr + row_id * D_MODEL + D_HALF + cols, d_kap_e.to(GradKappaPad_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradGammaIa_ptr + row_id * D_HALF + cols, d_gam_ia.to(GradGammaIa_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradLambdaRc_ptr + row_id * D_MODEL + cols, d_lam_f.to(GradLambdaRc_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradLambdaRc_ptr + row_id * D_MODEL + D_HALF + cols, d_lam_e.to(GradLambdaRc_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlphaCpg_ptr + row_id * D_MODEL + cols, d_alp_f.to(GradAlphaCpg_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlphaCpg_ptr + row_id * D_MODEL + D_HALF + cols, d_alp_e.to(GradAlphaCpg_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradOmegaCpg_ptr + row_id * D_HALF + cols, d_omega.to(GradOmegaCpg_ptr.dtype.element_ty), mask=mask)
 
 
     @triton.jit(do_not_specialize=["L", "M", "stride_b", "stride_l"])
@@ -952,6 +952,39 @@ class SpinalCordAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -1070,11 +1103,12 @@ if HAS_TORCH:
                 d_xabeta = torch.empty_like(x_abeta, memory_format=torch.contiguous_format)
                 d_xcfiber = torch.empty_like(x_cfiber, memory_format=torch.contiguous_format)
                 d_xdesc = torch.empty_like(x_desc, memory_format=torch.contiguous_format)
-                d_kappa_pad = torch.zeros_like(kappa_pad, dtype=acc_dtype)
-                d_gamma_ia = torch.zeros_like(gamma_ia, dtype=acc_dtype)
-                d_lambda_rc = torch.zeros_like(lambda_rc, dtype=acc_dtype)
-                d_alpha_cpg = torch.zeros_like(alpha_cpg, dtype=acc_dtype)
-                d_omega_cpg = torch.zeros_like(omega_cpg, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_kappa_pad = kappa_pad.new_empty((num_rows, *kappa_pad.shape), dtype=acc_dtype)
+                d_gamma_ia = gamma_ia.new_empty((num_rows, *gamma_ia.shape), dtype=acc_dtype)
+                d_lambda_rc = lambda_rc.new_empty((num_rows, *lambda_rc.shape), dtype=acc_dtype)
+                d_alpha_cpg = alpha_cpg.new_empty((num_rows, *alpha_cpg.shape), dtype=acc_dtype)
+                d_omega_cpg = omega_cpg.new_empty((num_rows, *omega_cpg.shape), dtype=acc_dtype)
 
                 fused_spinal_dorsal_reflex_renshaw_bwd_kernel[grid](
                     grad_out.contiguous(), x_abeta, x_cfiber, x_desc,
@@ -1084,6 +1118,11 @@ if HAS_TORCH:
                     L, D_MODEL=D, D_HALF=D_half, beta_desc=ctx.beta_desc,
                     BLOCK_DH=block_dh, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_kappa_pad = d_kappa_pad.sum(dim=0)
+                d_gamma_ia = d_gamma_ia.sum(dim=0)
+                d_lambda_rc = d_lambda_rc.sum(dim=0)
+                d_alpha_cpg = d_alpha_cpg.sum(dim=0)
+                d_omega_cpg = d_omega_cpg.sum(dim=0)
                 return (
                     d_xabeta, d_xcfiber, d_xdesc,
                     d_kappa_pad.to(kappa_pad.dtype),
@@ -1237,12 +1276,12 @@ if HAS_TORCH:
                 g_pad = torch.exp(
                     -self.kappa_pad.view(1, 1, D) * (x_abeta.pow(2) + self.config.beta_desc * x_desc.pow(2))
                 )
-                diagnostics = {
-                    "mean_dorsal_pad_gate": float(g_pad.mean().item()),
-                    "mean_renshaw_suppression": float(
-                        (1.0 / (1.0 + self.lambda_rc.view(1, 1, D) * ventral_reflex.pow(2))).mean().item()
+                diagnostics = _LazyDiagDict({
+                    "mean_dorsal_pad_gate": g_pad.mean(),
+                    "mean_renshaw_suppression": (
+                        (1.0 / (1.0 + self.lambda_rc.view(1, 1, D) * ventral_reflex.pow(2))).mean()
                     ),
-                }
+                })
             return out, diagnostics
 
 
@@ -1609,12 +1648,12 @@ if HAS_TORCH:
                 corr = (yf_c * ye_c).mean(dim=1) / torch.sqrt(
                     (yf_c * yf_c).mean(dim=1) * (ye_c * ye_c).mean(dim=1)
                 ).clamp_min(1e-6)
-                diagnostics = {
-                    "mean_flexor_rate": float(yf.float().mean().item()),
-                    "mean_extensor_rate": float(ye.float().mean().item()),
-                    "mean_renshaw_rate": float(rc.float().mean().item()),
-                    "mean_antiphase_corr": float(corr.mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_flexor_rate": yf.float().mean(),
+                    "mean_extensor_rate": ye.float().mean(),
+                    "mean_renshaw_rate": rc.float().mean(),
+                    "mean_antiphase_corr": corr.mean(),
+                })
             return out, diagnostics
 
 

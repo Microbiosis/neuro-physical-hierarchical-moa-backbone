@@ -163,6 +163,12 @@ def pack_wave(
     im_part = torch.zeros_like(re) if im is None else im
     if complex_format == "real_imag":
         return torch.stack([re, im_part], dim=-1)
+    if re.dtype in (torch.float16, torch.bfloat16) or im_part.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        re = re.float()
+        im_part = im_part.float()
     return torch.complex(re, im_part)
 
 
@@ -218,24 +224,38 @@ def _wave_l2_norm(
 def _phase_rotate_wave(
     psi: Tensor, phase: Tensor, complex_format: ComplexFormat
 ) -> Tensor:
-    cos_p = torch.cos(phase)
-    sin_p = torch.sin(phase)
     if complex_format == "real_imag":
+        cos_p = torch.cos(phase)
+        sin_p = torch.sin(phase)
         re, im = psi[..., 0], psi[..., 1]
         return torch.stack([re * cos_p - im * sin_p, re * sin_p + im * cos_p], dim=-1)
-    return psi * torch.complex(cos_p, sin_p)
+    orig_dtype = psi.dtype
+    complex_half = getattr(torch, "complex32", None)
+    work_psi = psi.to(torch.complex64) if orig_dtype == complex_half else psi
+    work_phase = (
+        phase.float()
+        if phase.dtype in (torch.float16, torch.bfloat16)
+        or orig_dtype == complex_half
+        else phase
+    )
+    rot = torch.complex(torch.cos(work_phase), torch.sin(work_phase))
+    if work_psi.dtype != rot.dtype:
+        work_psi = work_psi.to(rot.dtype)
+    out = work_psi * rot
+    return out.to(orig_dtype) if orig_dtype == complex_half else out
 
 
 def _fft_ortho_wave(
     psi: Tensor, complex_format: ComplexFormat, spatial_layout: SpatialLayout
 ) -> Tensor:
     orig_dtype = psi.dtype
-    work_psi = (
-        psi.float()
-        if complex_format == "real_imag"
-        and orig_dtype in (torch.float16, torch.bfloat16)
-        else psi
-    )
+    complex_half = getattr(torch, "complex32", None)
+    if complex_format == "real_imag" and orig_dtype in (torch.float16, torch.bfloat16):
+        work_psi = psi.float()
+    elif complex_format == "complex" and orig_dtype == complex_half:
+        work_psi = psi.to(torch.complex64)
+    else:
+        work_psi = psi
     z = (
         torch.view_as_complex(work_psi.contiguous())
         if complex_format == "real_imag"
@@ -254,12 +274,13 @@ def _ifft_ortho_wave(
     psi_k: Tensor, complex_format: ComplexFormat, spatial_layout: SpatialLayout
 ) -> Tensor:
     orig_dtype = psi_k.dtype
-    work_psi_k = (
-        psi_k.float()
-        if complex_format == "real_imag"
-        and orig_dtype in (torch.float16, torch.bfloat16)
-        else psi_k
-    )
+    complex_half = getattr(torch, "complex32", None)
+    if complex_format == "real_imag" and orig_dtype in (torch.float16, torch.bfloat16):
+        work_psi_k = psi_k.float()
+    elif complex_format == "complex" and orig_dtype == complex_half:
+        work_psi_k = psi_k.to(torch.complex64)
+    else:
+        work_psi_k = psi_k
     zk = (
         torch.view_as_complex(work_psi_k.contiguous())
         if complex_format == "real_imag"
@@ -576,10 +597,15 @@ class CayleyUnitaryLinear(_MODULE_BASE):
 
     def unitary_matrix(self, dtype: torch.dtype, device: torch.device) -> Tensor:
         """Compute the exact complex unitary matrix ``U = (I - A)(I + A)^{-1}``."""
-        w = torch.complex(self.w_re, self.w_im).to(device=device, dtype=dtype)
+        complex_half = getattr(torch, "complex32", None)
+        solve_dtype = torch.complex64 if dtype == complex_half else dtype
+        w = torch.complex(self.w_re.float(), self.w_im.float()).to(
+            device=device, dtype=solve_dtype
+        )
         a = 0.5 * (w - w.conj().transpose(-2, -1))
-        eye = torch.eye(a.shape[-1], device=device, dtype=dtype)
-        return torch.linalg.solve(eye + a, eye - a)
+        eye = torch.eye(a.shape[-1], device=device, dtype=solve_dtype)
+        u = torch.linalg.solve(eye + a, eye - a)
+        return u.to(dtype) if u.dtype != dtype else u
 
     def unitary_real_imag(
         self, real_dtype: torch.dtype, device: torch.device
@@ -629,6 +655,10 @@ class CayleyUnitaryLinear(_MODULE_BASE):
             )
             return torch.stack([out_re, out_im], dim=-1)
 
+        complex_half = getattr(torch, "complex32", None)
+        if psi.dtype == complex_half:
+            u = self.unitary_matrix(dtype=torch.complex64, device=psi.device)
+            return torch.matmul(psi.to(torch.complex64), u.transpose(-2, -1)).to(psi.dtype)
         u = self.unitary_matrix(dtype=psi.dtype, device=psi.device)
         return torch.matmul(psi, u.transpose(-2, -1))
 
@@ -785,7 +815,10 @@ class UnitarySchrodingerOperator(_MODULE_BASE):
                     f"match wave spatial shape {tuple(spatial_shape)}."
                 )
                 raise ValueError(msg)
-            v_ext = v_base + self.potential_net(potential_ctx.to(real_dtype))
+            net_dtype = self.potential_net[1].weight.dtype
+            v_ext = v_base + self.potential_net(potential_ctx.to(net_dtype)).to(
+                real_dtype
+            )
         else:
             v_ext = v_base.expand(*spatial_shape)
 
@@ -910,9 +943,9 @@ class SchrodingerWPDUBlock(_MODULE_BASE):
 
         re_out, im_out = split_wave(sch_out.psi, fmt)
         h_wave_flat = self.wave_readout(
-            torch.cat([re_out, im_out], dim=-1).reshape(
-                batch_size, n_sites, 2 * d_model
-            )
+            torch.cat([re_out, im_out], dim=-1)
+            .to(x.dtype)
+            .reshape(batch_size, n_sites, 2 * d_model)
         )
         x_flat = x.reshape(batch_size, n_sites, d_model)
         x_norm_flat = x_norm.reshape(batch_size, n_sites, d_model)
@@ -921,7 +954,7 @@ class SchrodingerWPDUBlock(_MODULE_BASE):
         v_th = nn.functional.softplus(self.raw_vth).to(born_flat.dtype) + self.cfg.eps
         spike = BornSpikeCollapseFn.apply(born_flat, v_th, self.cfg.surrogate_slope)
         h_part_raw, vq_loss, token_ids_flat = self._vq_symbol_collapse(h_wave_flat)
-        h_part_flat = spike * h_part_raw
+        h_part_flat = (spike * h_part_raw).to(x.dtype)
 
         streams = torch.stack([x_flat, h_wave_flat, h_part_flat], dim=2)
         m_dyn = self.m_dyn_proj(x_norm_flat).view(
@@ -932,8 +965,10 @@ class SchrodingerWPDUBlock(_MODULE_BASE):
             n_iters=self.cfg.sinkhorn_iters,
             logit_bound=self.cfg.sinkhorn_logit_bound,
         )
-        mixed_streams = torch.einsum("bnij,bnjd->bnid", m_ds, streams)
-        readout_w = nn.functional.softmax(self.stream_readout_logits, dim=0)
+        mixed_streams = torch.einsum("bnij,bnjd->bnid", m_ds.to(streams.dtype), streams)
+        readout_w = nn.functional.softmax(self.stream_readout_logits, dim=0).to(
+            mixed_streams.dtype
+        )
         y_flat = torch.einsum("i,bnid->bnd", readout_w, mixed_streams)
 
         return WPDUBlockOutput(

@@ -22,7 +22,7 @@ Implements the formally verified three-solution architecture from
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -66,6 +66,7 @@ class HybridInterleavedConfig:
     eps: float = 1e-6
     init_gate_bias: float = -2.0
     interface: Literal["complex", "real_imag"] = "complex"
+    causal_intra_block: bool = False
 
     def __post_init__(self) -> None:
         """Validate configuration invariants."""
@@ -92,6 +93,13 @@ class HybridInterleavedOutput:
     kv_branch: Any
     gate: Any
     energy_ratio: float
+
+    def __getattribute__(self, name):
+        # 保留公开诊断值的标量接口，在实际读取时再取回设备值。
+        value = super().__getattribute__(name)
+        if HAS_TORCH and torch.is_tensor(value) and value.ndim == 0 and not value.requires_grad:
+            return value.item()
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +279,13 @@ def hybrid_interleaved_forward_np(
         or np.any(gamma_arr > 1.0)
     ):
         raise ValueError("Convex gate gamma must be finite and lie in [0, 1].")
-    u_branch = block_diag_woodbury_cayley_np(psi, v_factors, cfg.alpha)
+    if cfg.causal_intra_block:
+        # 每个位置仅由块内前缀确定实生成元，Cayley 相位逐位置保持模长。
+        power = np.cumsum(np.sum(np.abs(v_factors) ** 2, axis=-1), axis=1)
+        phase = 1j * cfg.alpha * power.reshape(-1, 1)
+        u_branch = psi * ((1 - phase) / (1 + phase))
+    else:
+        u_branch = block_diag_woodbury_cayley_np(psi, v_factors, cfg.alpha)
     r_branch = causal_born_sparse_kv_np(
         psi=psi,
         q=q,
@@ -282,7 +296,7 @@ def hybrid_interleaved_forward_np(
         eps=cfg.eps,
     )
     out = (1.0 - gamma_arr) * u_branch + gamma_arr * r_branch
-    shape = (*v_factors.shape[:2], psi.shape[-1])
+    shape = (len(psi), 1, psi.shape[-1]) if cfg.causal_intra_block else (*v_factors.shape[:2], psi.shape[-1])
     limit = np.linalg.norm(psi.reshape(shape), axis=(-2, -1), keepdims=True)
     actual = np.linalg.norm(out.reshape(shape), axis=(-2, -1), keepdims=True)
     scale = np.divide(limit, actual, out=np.ones_like(actual), where=actual > limit)
@@ -324,7 +338,7 @@ if HAS_TORCH:
             self.v_imag = nn.Linear(embed_dim * 2, woodbury_rank, bias=False)
             self.alpha = nn.Parameter(torch.tensor(float(alpha)))
 
-        def forward(self, psi: torch.Tensor) -> torch.Tensor:
+        def forward(self, psi: torch.Tensor, *, causal=False) -> torch.Tensor:
             """Apply exact ``O(M B r^2 + M r^3)`` intra-block Cayley step.
 
             Args:
@@ -344,7 +358,12 @@ if HAS_TORCH:
             num_blocks = psi_padded.shape[1] // self.block_size
             blocks = psi_padded.reshape(batch, num_blocks, self.block_size, dim)
             ri = torch.cat([blocks.real, blocks.imag], dim=-1)
-            v_factor = torch.complex(self.v_real(ri), self.v_imag(ri))
+            v_factor = torch.complex(F.linear(ri, self.v_real.weight.to(ri.dtype)), F.linear(ri, self.v_imag.weight.to(ri.dtype)))
+            if causal:
+                power = v_factor.abs().square().sum(-1, keepdim=True).cumsum(dim=2)
+                phase = 1j * self.alpha.to(power.dtype) * power
+                evolved = blocks * ((1 - phase) / (1 + phase))
+                return evolved.reshape(batch, -1, dim)[:, :seq_len]
             v_factor = v_factor / (
                 torch.linalg.vector_norm(v_factor, dim=-2, keepdim=True) + 1e-6
             )
@@ -424,9 +443,9 @@ if HAS_TORCH:
             """
             _, seq_len, dim = psi.shape
             ri = torch.cat([psi.real, psi.imag], dim=-1)
-            q = self._to_complex(self.q_proj(ri))
-            k = self._to_complex(self.k_proj(ri))
-            v = self._to_complex(self.v_proj(ri))
+            q = self._to_complex(F.linear(ri, self.q_proj.weight.to(ri.dtype)))
+            k = self._to_complex(F.linear(ri, self.k_proj.weight.to(ri.dtype)))
+            v = self._to_complex(F.linear(ri, self.v_proj.weight.to(ri.dtype)))
 
             if seq_len == 0:
                 raise ValueError("稀疏读出需要非空序列。")
@@ -481,6 +500,18 @@ if HAS_TORCH:
             nn.init.constant_(self.gate_proj.bias, cfg.init_gate_bias)
 
         def forward(self, x: torch.Tensor) -> HybridInterleavedOutput:
+            with torch.autocast(x.device.type, enabled=False):
+                original = x.dtype
+                if original in (torch.float16, torch.bfloat16):
+                    x = x.float()
+                elif original == getattr(torch, "complex32", None):
+                    x = x.to(torch.complex64)
+                result = self._evolve(x)
+                if original in (torch.float16, torch.bfloat16):
+                    result = replace(result, output=result.output.to(original))
+                return result
+
+        def _evolve(self, x: torch.Tensor) -> HybridInterleavedOutput:
             """Run convex-gated hybrid interleaved evolution.
 
             Args:
@@ -501,14 +532,14 @@ if HAS_TORCH:
             else:
                 psi = x
 
-            u_branch = self.path_b(psi)
+            u_branch = self.path_b(psi, causal=self.cfg.causal_intra_block)
             r_branch = self.path_a(psi)
             ri = torch.cat([psi.real, psi.imag], dim=-1)
-            gamma = torch.sigmoid(self.gate_proj(ri))
+            gamma = torch.sigmoid(F.linear(ri, self.gate_proj.weight.to(ri.dtype), self.gate_proj.bias.to(ri.dtype)))
             out_c = (1.0 - gamma) * u_branch + gamma * r_branch
             # 逐块投影。尾块只补零，不把后续块的能量借给前面的块。
             batch, length, dim = psi.shape
-            size = self.cfg.block_size
+            size = 1 if self.cfg.causal_intra_block else self.cfg.block_size
             pad = (-length) % size
             blocks = F.pad(out_c, (0, 0, 0, pad)).reshape(batch, -1, size, dim)
             inputs = F.pad(psi, (0, 0, 0, pad)).reshape_as(blocks)
@@ -518,9 +549,9 @@ if HAS_TORCH:
             scale = torch.where(over, limit / torch.where(over, actual, 1.0), 1.0)
             out_c = (blocks * scale).reshape(batch, -1, dim)[:, :length]
 
-            in_e = float((psi.real**2 + psi.imag**2).sum().detach().item())
-            out_e = float((out_c.real**2 + out_c.imag**2).sum().detach().item())
-            ratio = out_e / in_e if in_e > 0.0 else 0.0
+            in_e = (psi.real**2 + psi.imag**2).sum().detach()
+            out_e = (out_c.real**2 + out_c.imag**2).sum().detach()
+            ratio = out_e / torch.where(in_e > 0, in_e, 1.)
 
             if self.cfg.interface == "real_imag":
                 out_final = torch.stack([out_c.real, out_c.imag], dim=-1)

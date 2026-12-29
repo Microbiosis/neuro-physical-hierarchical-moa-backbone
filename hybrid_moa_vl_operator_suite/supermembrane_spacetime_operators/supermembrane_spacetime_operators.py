@@ -105,6 +105,7 @@ class SymplecticRelativisticBraneConfig:
     warp_eps: float = 1e-4                # Smoothness epsilon in Randall-Sundrum warp sqrt(phi^2 + eps)
     disable_spatial_tension: bool = False # Ablation switch: zeros Nambu-Goto spatial tension (local only)
     rms_norm_eps: float = 1e-6
+    causal: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
@@ -201,10 +202,10 @@ if HAS_TRITON:
         GradXBase_ptr,      # [B, L, D]
         GradYExtra_ptr,     # [B, L, D, K]
         GradFlux_ptr,       # [B, L, D]
-        GradWkk_ptr,        # [K] atomic-accumulated parameter grad in ACC
-        GradKappa_ptr,      # [K] atomic-accumulated parameter grad in ACC
-        GradOmega_ptr,      # [K] atomic-accumulated parameter grad in ACC
-        GradAlphaProj_ptr,  # [D] atomic-accumulated parameter grad in ACC
+        GradWkk_ptr,        # [rows, K] partial parameter grad in ACC
+        GradKappa_ptr,      # [rows, K] partial parameter grad in ACC
+        GradOmega_ptr,      # [rows, K] partial parameter grad in ACC
+        GradAlphaProj_ptr,  # [rows, D] partial parameter grad in ACC
         D_MODEL: tl.constexpr,
         K_EXTRA: tl.constexpr,
         tau_sq: tl.constexpr,
@@ -272,7 +273,7 @@ if HAS_TRITON:
 
             tl.store(GradXBase_ptr + base_offset, d_xbase.to(GradXBase_ptr.dtype.element_ty), mask=mask_d)
             tl.store(GradFlux_ptr + base_offset, d_flux.to(GradFlux_ptr.dtype.element_ty), mask=mask_d)
-            tl.atomic_add(GradAlphaProj_ptr + cols, d_alphaproj.to(GradAlphaProj_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(GradAlphaProj_ptr + row_id * D_MODEL + cols, d_alphaproj.to(GradAlphaProj_ptr.dtype.element_ty), mask=mask_d)
 
             for k in tl.static_range(0, K_EXTRA):
                 y_ptrs = YExtra_ptr + (row_id * D_MODEL + cols) * K_EXTRA + k
@@ -298,9 +299,9 @@ if HAS_TRITON:
                 dw_k_s = tl.sum(tl.where(mask_d, d_pi * mode_k, zero_v), axis=0)
                 dkap_k_s = tl.sum(tl.where(mask_d, d_mode * (-r_k * mode_k), zero_v), axis=0)
                 domg_k_s = tl.sum(tl.where(mask_d, d_mode * (-warp_k * y_sq * sin_k), zero_v), axis=0)
-                tl.atomic_add(GradWkk_ptr + k, dw_k_s.to(GradWkk_ptr.dtype.element_ty))
-                tl.atomic_add(GradKappa_ptr + k, dkap_k_s.to(GradKappa_ptr.dtype.element_ty))
-                tl.atomic_add(GradOmega_ptr + k, domg_k_s.to(GradOmega_ptr.dtype.element_ty))
+                tl.store(GradWkk_ptr + row_id * K_EXTRA + k, dw_k_s.to(GradWkk_ptr.dtype.element_ty))
+                tl.store(GradKappa_ptr + row_id * K_EXTRA + k, dkap_k_s.to(GradKappa_ptr.dtype.element_ty))
+                tl.store(GradOmega_ptr + row_id * K_EXTRA + k, domg_k_s.to(GradOmega_ptr.dtype.element_ty))
 
                 dterm_dyk = warp_k * (
                     cos_k * (1.0 - (kappa_k * y_sq / r_k)) - omega_k * y_k * sin_k
@@ -527,8 +528,8 @@ if HAS_TRITON:
                 acc_dT += (kick_dt * g_c) * ((flux_r - flux_l) * inv_dx)
                 acc_dm2 += gamma_c * phi_c
 
-        tl.atomic_add(GradTension_ptr + cols, acc_dT.to(GradTension_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradMassSq_ptr + cols, acc_dm2.to(GradMassSq_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTension_ptr + pid0 * M_CH + cols, acc_dT.to(GradTension_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradMassSq_ptr + pid0 * M_CH + cols, acc_dm2.to(GradMassSq_ptr.dtype.element_ty), mask=mask)
 
         # Pass 2: register-reduced scalar KK parameter gradients across TILE_L x BLOCK_M
         for k in tl.static_range(0, K_MODES):
@@ -563,9 +564,9 @@ if HAS_TRITON:
             dw_s = tl.sum(tl.where(mask, acc_dw, zero_v), axis=0)
             dk_s = tl.sum(tl.where(mask, acc_dk, zero_v), axis=0)
             do_s = tl.sum(tl.where(mask, acc_do, zero_v), axis=0)
-            tl.atomic_add(GradWkk_ptr + k, dw_s.to(GradWkk_ptr.dtype.element_ty))
-            tl.atomic_add(GradKappa_ptr + k, dk_s.to(GradKappa_ptr.dtype.element_ty))
-            tl.atomic_add(GradOmega_ptr + k, do_s.to(GradOmega_ptr.dtype.element_ty))
+            tl.store(GradWkk_ptr + (pid0 * tl.num_programs(1) + m_block) * K_MODES + k, dw_s.to(GradWkk_ptr.dtype.element_ty))
+            tl.store(GradKappa_ptr + (pid0 * tl.num_programs(1) + m_block) * K_MODES + k, dk_s.to(GradKappa_ptr.dtype.element_ty))
+            tl.store(GradOmega_ptr + (pid0 * tl.num_programs(1) + m_block) * K_MODES + k, do_s.to(GradOmega_ptr.dtype.element_ty))
 
     @triton.jit
     def fused_brane_relativistic_drift_fwd_kernel(
@@ -674,8 +675,8 @@ if HAS_TRITON:
                 tl.store(GradPhi_ptr + off, g.to(GradPhi_ptr.dtype.element_ty), mask=mask)
                 tl.store(GradPi_ptr + off, d_pi.to(GradPi_ptr.dtype.element_ty), mask=mask)
 
-        tl.atomic_add(GradTension_ptr + cols, acc_dT.to(GradTension_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradCLight_ptr + cols, acc_dc.to(GradCLight_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTension_ptr + pid0 * M_CH + cols, acc_dT.to(GradTension_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradCLight_ptr + pid0 * M_CH + cols, acc_dc.to(GradCLight_ptr.dtype.element_ty), mask=mask)
 
 
 # ==============================================================================
@@ -885,6 +886,39 @@ class SupermembraneAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -997,10 +1031,11 @@ if HAS_TORCH:
                 d_xbase = torch.empty_like(x_base, memory_format=torch.contiguous_format)
                 d_yextra = torch.empty_like(y_extra, memory_format=torch.contiguous_format)
                 d_flux = torch.empty_like(flux_f, memory_format=torch.contiguous_format)
-                d_wkk = torch.zeros_like(w_kk, dtype=acc_dtype)
-                d_kappa = torch.zeros_like(kappa_warp, dtype=acc_dtype)
-                d_omega = torch.zeros_like(omega_kk, dtype=acc_dtype)
-                d_alphaproj = torch.zeros_like(alpha_proj, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_wkk = w_kk.new_empty((num_rows, *w_kk.shape), dtype=acc_dtype)
+                d_kappa = kappa_warp.new_empty((num_rows, *kappa_warp.shape), dtype=acc_dtype)
+                d_omega = omega_kk.new_empty((num_rows, *omega_kk.shape), dtype=acc_dtype)
+                d_alphaproj = alpha_proj.new_empty((num_rows, *alpha_proj.shape), dtype=acc_dtype)
 
                 fused_supermembrane_dbi_warped_bwd_kernel[grid](
                     grad_out.contiguous(), x_base, y_extra, flux_f,
@@ -1010,6 +1045,10 @@ if HAS_TORCH:
                     D_MODEL=D, K_EXTRA=K, tau_sq=ctx.tau_sq, beta_sq=ctx.beta_sq,
                     warp_eps=ctx.warp_eps, BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_alphaproj = d_alphaproj.sum(dim=0)
+                d_wkk = d_wkk.sum(dim=0)
+                d_kappa = d_kappa.sum(dim=0)
+                d_omega = d_omega.sum(dim=0)
                 return (
                     d_xbase, d_yextra, d_flux,
                     d_wkk.to(w_kk.dtype),
@@ -1148,10 +1187,10 @@ if HAS_TORCH:
                 dbi_val = torch.rsqrt(
                     1.0 + (self.config.tau_brane ** 2) * e_str + (self.config.beta_flux ** 2) * flux_f.pow(2)
                 )
-                diagnostics = {
-                    "mean_dbi_action_factor": float(dbi_val.mean().item()),
-                    "mean_ads_geodesic_dist": float(d_ads.mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_dbi_action_factor": dbi_val.mean(),
+                    "mean_ads_geodesic_dist": d_ads.mean(),
+                })
             return out, diagnostics
 
 
@@ -1300,17 +1339,18 @@ if HAS_TORCH:
                 grad_phi = torch.empty_like(ph_c, memory_format=torch.contiguous_format)
                 grad_pi = torch.empty_like(ph_c, memory_format=torch.contiguous_format)
                 grad_fe = torch.empty_like(ph_c, memory_format=torch.contiguous_format)
-                grad_ts = torch.zeros_like(ts_c, dtype=acc_dtype)
-                grad_m2 = torch.zeros_like(m2_c, dtype=acc_dtype)
-                grad_wk = torch.zeros_like(wk_c, dtype=acc_dtype)
-                grad_kp = torch.zeros_like(kp_c, dtype=acc_dtype)
-                grad_om = torch.zeros_like(om_c, dtype=acc_dtype)
 
                 block_m = 64 if M >= 64 else max(16, triton.next_power_of_2(M))
                 tile_l = 32 if L >= 32 else max(1, triton.next_power_of_2(L))
                 n_l_tiles = triton.cdiv(L, tile_l)
                 grid = (B * n_l_tiles, triton.cdiv(M, block_m))
 
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_ts = ts_c.new_empty((B * n_l_tiles, *ts_c.shape), dtype=acc_dtype)
+                grad_m2 = m2_c.new_empty((B * n_l_tiles, *m2_c.shape), dtype=acc_dtype)
+                grad_wk = wk_c.new_empty((B * n_l_tiles * triton.cdiv(M, block_m), *wk_c.shape), dtype=acc_dtype)
+                grad_kp = kp_c.new_empty((B * n_l_tiles * triton.cdiv(M, block_m), *kp_c.shape), dtype=acc_dtype)
+                grad_om = om_c.new_empty((B * n_l_tiles * triton.cdiv(M, block_m), *om_c.shape), dtype=acc_dtype)
                 fused_brane_symplectic_kick_bwd_kernel[grid](
                     grad_out_pi.contiguous(), ph_c, ts_c, m2_c, wk_c, kp_c, om_c, scalars,
                     grad_phi, grad_pi, grad_fe, grad_ts, grad_m2, grad_wk, grad_kp, grad_om,
@@ -1322,6 +1362,11 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                grad_ts = grad_ts.sum(dim=0)
+                grad_m2 = grad_m2.sum(dim=0)
+                grad_wk = grad_wk.sum(dim=0)
+                grad_kp = grad_kp.sum(dim=0)
+                grad_om = grad_om.sum(dim=0)
                 return (
                     grad_phi,
                     grad_pi,
@@ -1477,14 +1522,15 @@ if HAS_TORCH:
 
                 grad_phi = torch.empty_like(pi_c, memory_format=torch.contiguous_format)
                 grad_pi = torch.empty_like(pi_c, memory_format=torch.contiguous_format)
-                grad_t = torch.zeros_like(t_c, dtype=acc_dtype)
-                grad_c = torch.zeros_like(c_c, dtype=acc_dtype)
 
                 block_m = 64 if M >= 64 else max(16, triton.next_power_of_2(M))
                 tile_l = 32 if L >= 32 else max(1, triton.next_power_of_2(L))
                 n_l_tiles = triton.cdiv(L, tile_l)
                 grid = (B * n_l_tiles, triton.cdiv(M, block_m))
 
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_t = t_c.new_empty((B * n_l_tiles, *t_c.shape), dtype=acc_dtype)
+                grad_c = c_c.new_empty((B * n_l_tiles, *c_c.shape), dtype=acc_dtype)
                 fused_brane_relativistic_drift_bwd_kernel[grid](
                     grad_out_phi.contiguous(), pi_c, t_c, c_c, scalars,
                     grad_phi, grad_pi, grad_t, grad_c,
@@ -1494,6 +1540,8 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                grad_t = grad_t.sum(dim=0)
+                grad_c = grad_c.sum(dim=0)
                 return grad_phi, grad_pi, grad_t.to(t_c.dtype), grad_c.to(c_c.dtype), None, None
 
             phi, pi, tension, c_light = ctx.saved_tensors
@@ -1688,6 +1736,30 @@ if HAS_TORCH:
             f_ext_override: Optional[torch.Tensor] = None,
             use_triton: bool = True,
         ) -> Tuple[torch.Tensor, Dict[str, float]]:
+            if not self.config.causal:
+                return self._evolve_lattice(x, f_ext_override, use_triton)
+            # L 是周期空间坐标，整段 FFT 或周期边界差分会读取未来位置。
+            # 因果模式为各前缀单独演化，取其末点，诊断值描述最后一张完整网格。
+            if x.size(1) == 0:
+                raise ValueError("因果模式要求非空序列")
+            field = None
+            if f_ext_override is not None:
+                field = _validate_and_broadcast_field(
+                    f_ext_override, (*x.shape[:2], self.m_channels), "f_ext_override"
+                )
+            outputs = []
+            for end in range(1, x.size(1) + 1):
+                prefix = None if field is None else field[:, :end]
+                y, diagnostics = self._evolve_lattice(x[:, :end], prefix, use_triton)
+                outputs.append(y[:, -1:])
+            return torch.cat(outputs, dim=1), diagnostics
+
+        def _evolve_lattice(
+            self,
+            x: torch.Tensor,
+            f_ext_override: Optional[torch.Tensor] = None,
+            use_triton: bool = True,
+        ) -> Tuple[torch.Tensor, Dict[str, float]]:
             x_norm = self.in_norm(x)
             phi_0 = self.phi_proj(x_norm)
             pi_0 = self.pi_proj(x_norm)
@@ -1757,17 +1829,17 @@ if HAS_TORCH:
                     phi_T, pi_T, fe_a, T_spatial, T_drift, c_light, mass_sq,
                     self.w_kk, self.kappa_warp, self.omega_kk, self.config.dx_grid, self.config.warp_eps,
                 )
-                energy_rel_drift = float(((H_out - H_in).abs() / (H_in.abs() + 1e-6)).max().item())
-                speed_ratio = float(((c_v * pi_T).abs() / torch.sqrt(T_v * T_v + (c_v * pi_T).pow(2))).max().item())
-                diagnostics = {
-                    "hamiltonian_in": float(H_in.mean().item()),
-                    "hamiltonian_out": float(H_out.mean().item()),
+                energy_rel_drift = ((H_out - H_in).abs() / (H_in.abs() + 1e-6)).max()
+                speed_ratio = ((c_v * pi_T).abs() / torch.sqrt(T_v * T_v + (c_v * pi_T).pow(2))).max()
+                diagnostics = _LazyDiagDict({
+                    "hamiltonian_in": H_in.mean(),
+                    "hamiltonian_out": H_out.mean(),
                     "energy_rel_drift": energy_rel_drift,
                     "max_brane_speed_ratio": speed_ratio,
-                    "mean_brane_area_factor": float(torch.sqrt(1.0 + s_r * s_r).mean().item()),
-                    "mean_tension": float(T_spatial.mean().item()),
-                    "mean_light_speed": float(c_light.mean().item()),
-                }
+                    "mean_brane_area_factor": torch.sqrt(1.0 + s_r * s_r).mean(),
+                    "mean_tension": T_spatial.mean(),
+                    "mean_light_speed": c_light.mean(),
+                })
             return out, diagnostics
 
 

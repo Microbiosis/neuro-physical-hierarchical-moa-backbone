@@ -100,10 +100,11 @@ def rotation_reference(ev):
 def shut_gate(ev):
     module = wave.UnifiedPhysicalWaveDynamicsModule(wave.PhysicalWaveDynamicsConfig(d_model=8))
     module = module.double().to(ev.device)
+    # 默认关断系数是诊断缓冲区。仅在探针中开启求导，仍测量默认主输出与诊断量的依赖性。
+    parameter = module.kappa_shut_raw.requires_grad_(True)
     x = torch.randn(2, 16, 8, dtype=torch.double).to(ev.device)
     y, meta = module(x)
     gate = meta["g_shut_tensor"]
-    parameter = module.kappa_shut_raw
     (dy,) = torch.autograd.grad(y.sum(), parameter, allow_unused=True)
     (dg,) = torch.autograd.grad(gate.sum(), parameter)
     with torch.no_grad():

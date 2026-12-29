@@ -224,18 +224,18 @@ if HAS_TRITON:
         tl.store(GradVVis_ptr + off, dv_vis.to(GradVVis_ptr.dtype.element_ty), mask=mask)
         tl.store(GradTTxt_ptr + off, dt_txt.to(GradTTxt_ptr.dtype.element_ty), mask=mask)
         tl.store(GradCAlign_ptr + off, d_bnum.to(GradCAlign_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(
-            GradAlphaVis_ptr + cols,
+        tl.store(
+            GradAlphaVis_ptr + off,
             (d_glogit * v_vis).to(GradAlphaVis_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.atomic_add(
-            GradAlphaTxt_ptr + cols,
+        tl.store(
+            GradAlphaTxt_ptr + off,
             (d_glogit * t_txt).to(GradAlphaTxt_ptr.dtype.element_ty),
             mask=mask,
         )
-        tl.atomic_add(
-            GradBetaBilin_ptr + cols,
+        tl.store(
+            GradBetaBilin_ptr + off,
             (dout * b_unit).to(GradBetaBilin_ptr.dtype.element_ty),
             mask=mask,
         )
@@ -286,6 +286,7 @@ if HAS_TRITON:
         L_K,
         WINDOW_SIZE,
         NUM_SINKS,
+        BatchOffsets,
         D_HEAD: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
@@ -305,6 +306,8 @@ if HAS_TRITON:
         """
         pid_m = tl.program_id(0)
         bh_idx = tl.program_id(1)
+        if BatchOffsets is not None:
+            POS_OFFSET = tl.load(BatchOffsets + bh_idx // N_HEADS)
         h_idx = bh_idx % N_HEADS
         pattern = h_idx % 4
 
@@ -445,6 +448,7 @@ if HAS_TRITON:
         L_K,
         WINDOW_SIZE,
         NUM_SINKS,
+        BatchOffsets,
         D_HEAD: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
@@ -460,6 +464,8 @@ if HAS_TRITON:
         """
         pid_m = tl.program_id(0)
         bh_idx = tl.program_id(1)
+        if BatchOffsets is not None:
+            POS_OFFSET = tl.load(BatchOffsets + bh_idx // N_HEADS)
         h_idx = bh_idx % N_HEADS
         pattern = h_idx % 4
 
@@ -587,6 +593,7 @@ if HAS_TRITON:
         L_K,
         WINDOW_SIZE,
         NUM_SINKS,
+        BatchOffsets,
         D_HEAD: tl.constexpr,
         DILATION: tl.constexpr,
         BLOCK_DH: tl.constexpr,
@@ -604,6 +611,8 @@ if HAS_TRITON:
         """
         pid_n = tl.program_id(0)
         bh_idx = tl.program_id(1)
+        if BatchOffsets is not None:
+            POS_OFFSET = tl.load(BatchOffsets + bh_idx // N_HEADS)
         h_idx = bh_idx % N_HEADS
         pattern = h_idx % 4
 
@@ -1098,6 +1107,30 @@ class NumpyMoAOperatorKernels:
 
 if HAS_TORCH:
 
+    def _padding_mask(x: torch.Tensor, padding_mask: Optional[torch.Tensor]):
+        """True 或 1 表示有效位置。先清除填充值，避免 NaN 经投影污染梯度。"""
+        if padding_mask is None:
+            return None
+        if tuple(padding_mask.shape) != tuple(x.shape[:2]):
+            raise ValueError(f"padding_mask 应为 [B, L]，收到 {tuple(padding_mask.shape)}")
+        if padding_mask.dtype != torch.bool:
+            binary = ((padding_mask == 0) | (padding_mask == 1)).all()
+            if padding_mask.is_cuda:
+                torch._assert_async(binary, "padding_mask 只能包含 0 或 1")
+            elif not binary:
+                raise ValueError("padding_mask 只能包含 0 或 1")
+        return padding_mask.to(device=x.device, dtype=torch.bool)
+
+
+    def _compact_order(mask: torch.Tensor):
+        # 每个样本保持原始时间次序，移除左填充和内部空洞对卷积、滑窗及膨胀步距的影响。
+        return (~mask).int().argsort(dim=1, stable=True)
+
+
+    def _reorder(x: torch.Tensor, order: torch.Tensor):
+        return x.gather(-2, order.view(order.shape[0], *([1] * (x.ndim - 3)), -1, 1).expand_as(x))
+
+
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6):
             super().__init__()
@@ -1206,9 +1239,9 @@ if HAS_TORCH:
                 d_vvis = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
                 d_ttxt = torch.empty_like(t_txt, memory_format=torch.contiguous_format)
                 d_calign = torch.empty_like(c_align, memory_format=torch.contiguous_format)
-                d_alphavis = torch.zeros_like(alpha_vis, dtype=acc_dtype, memory_format=torch.contiguous_format)
-                d_alphatxt = torch.zeros_like(alpha_txt, dtype=acc_dtype, memory_format=torch.contiguous_format)
-                d_betabilin = torch.zeros_like(beta_bilin, dtype=acc_dtype, memory_format=torch.contiguous_format)
+                d_alphavis = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
+                d_alphatxt = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
+                d_betabilin = torch.empty(num_rows, D, dtype=acc_dtype, device=v_vis.device)
 
                 _moa_vl_bilinear_bwd_kernel[grid](
                     grad_out.contiguous(),
@@ -1235,9 +1268,9 @@ if HAS_TORCH:
                     d_vvis.to(v_vis.dtype),
                     d_ttxt.to(t_txt.dtype),
                     d_calign.to(c_align.dtype),
-                    d_alphavis.to(alpha_vis.dtype),
-                    d_alphatxt.to(alpha_txt.dtype),
-                    d_betabilin.to(beta_bilin.dtype),
+                    d_alphavis.sum(0).to(alpha_vis.dtype),
+                    d_alphatxt.sum(0).to(alpha_txt.dtype),
+                    d_betabilin.sum(0).to(beta_bilin.dtype),
                     None,
                 )
 
@@ -1377,8 +1410,15 @@ if HAS_TORCH:
             v_raw: torch.Tensor,
             t_raw: torch.Tensor,
             state: Optional[Dict[str, torch.Tensor]] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
             B, L, D = v_raw.shape
+            valid = _padding_mask(v_raw, padding_mask)
+            if valid is not None:
+                order = _compact_order(valid)
+                v_raw = _reorder(v_raw.masked_fill(~valid[..., None], 0), order)
+                t_raw = _reorder(t_raw.masked_fill(~valid[..., None], 0), order)
+                valid = valid.gather(1, order)
             if state is None:
                 state = self.init_state(B, device=v_raw.device, dtype=v_raw.dtype)
             conv_buf = state["conv_buf"]
@@ -1386,7 +1426,12 @@ if HAS_TORCH:
             v_ch = v_raw.transpose(1, 2)  # [B, D, L]
             if k_m1 > 0:
                 v_pad = torch.cat([conv_buf, v_ch], dim=-1)
-                new_conv_buf = v_pad[:, :, -k_m1:].contiguous()
+                if valid is None:
+                    new_conv_buf = v_pad[:, :, -k_m1:].contiguous()
+                else:
+                    # 缓存只推进有效步数，全填充块保留原状态。
+                    end = valid.sum(-1, keepdim=True) + torch.arange(k_m1, device=v_raw.device)
+                    new_conv_buf = v_pad.gather(2, end[:, None, :].expand(-1, D, -1))
             else:
                 v_pad = v_ch
                 new_conv_buf = conv_buf
@@ -1416,6 +1461,8 @@ if HAS_TORCH:
             z_seq_list: List[torch.Tensor] = []
             for t in range(L):
                 s_t = scores_pool[:, :, t]  # [B, R]
+                if valid is not None:
+                    s_t = s_t.masked_fill(~valid[:, t, None], -torch.inf)
                 v_t = v_vis_a[:, t, :].unsqueeze(1)  # [B, 1, D]
                 m_new = torch.maximum(m_curr, s_t)
                 alpha_prev = torch.exp(m_curr - m_new)
@@ -1439,6 +1486,8 @@ if HAS_TORCH:
             )
             out_lin = self.out_proj(fused)
             out = self.dropout_layer(out_lin)
+            if valid is not None:
+                out = _reorder(out.masked_fill(~valid[..., None], 0), order.argsort(1))
             new_state = {
                 "conv_buf": new_conv_buf,
                 "anchor_max": m_curr,
@@ -1446,6 +1495,28 @@ if HAS_TORCH:
                 "anchor_num": n_curr,
             }
             return out, new_state
+
+        def _variable_grid_conv(self, v_raw, v_1d, valid):
+            """按每行有效长度推导二维网格，批内各行的高度和宽度可不同。"""
+            n = valid.sum(1, keepdim=True)
+            height = n.double().sqrt().long().clamp_min(1)
+            width = (n // height).clamp_min(1)
+            pos = torch.arange(v_raw.shape[1], device=v_raw.device)[None, :]
+            row, col = pos // width, pos % width
+            conv = self.spatial_dw_conv2d
+            pad = self.spatial_conv_kernel // 2
+            result = conv.bias.to(v_raw.dtype)
+            # 按核偏移遍历，避免生成 [B,L,K,K,D] 展开矩阵。
+            for i in range(self.spatial_conv_kernel):
+                y = row + i - pad
+                for j in range(self.spatial_conv_kernel):
+                    x = col + j - pad
+                    good = (y >= 0) & (y < height) & (x >= 0) & (x < width)
+                    src = (y * width + x).masked_fill(~good, 0)
+                    value = _reorder(v_raw, src).masked_fill(~good[..., None], 0)
+                    result = result + value * conv.weight[:, 0, i, j].to(v_raw.dtype)
+            active = (height >= 2) & (width >= 2) & (row < height)
+            return torch.where(active[..., None], result, v_1d)
 
         def forward_from_projected(
             self,
@@ -1455,6 +1526,7 @@ if HAS_TORCH:
             state: Optional[Dict[str, torch.Tensor]] = None,
             return_state: bool = False,
             causal: Optional[bool] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ):
             if v_raw.ndim != 3 or t_raw.ndim != 3:
                 raise ValueError("v_raw and t_raw must be 3D tensors")
@@ -1465,12 +1537,20 @@ if HAS_TORCH:
                 )
             use_causal = self.causal if causal is None else bool(causal)
             if use_causal or state is not None:
-                out, new_state = self._forward_causal_projected(v_raw, t_raw, state=state)
+                out, new_state = self._forward_causal_projected(
+                    v_raw, t_raw, state=state, padding_mask=padding_mask
+                )
                 if return_state:
                     return out, new_state
                 return out
 
             B, L, D = v_raw.shape
+            valid = _padding_mask(v_raw, padding_mask)
+            if valid is not None:
+                order = _compact_order(valid)
+                v_raw = _reorder(v_raw.masked_fill(~valid[..., None], 0), order)
+                t_raw = _reorder(t_raw.masked_fill(~valid[..., None], 0), order)
+                valid = valid.gather(1, order)
             v_1d = self.spatial_dw_conv(v_raw.transpose(1, 2))[..., :L].transpose(1, 2)
 
             # Infer 2D spatial patch grid (H_g, W_g) when grid_hw is not explicitly passed
@@ -1485,7 +1565,9 @@ if HAS_TORCH:
                 W_g = max(L // H_g, 1)
             L_2d = H_g * W_g
 
-            if L_2d >= 4 and H_g >= 2 and W_g >= 2:
+            if valid is not None and grid_hw is None:
+                v_vis = F.silu(0.5 * (self._variable_grid_conv(v_raw, v_1d, valid) + v_1d))
+            elif L_2d >= 4 and H_g >= 2 and W_g >= 2:
                 v_patch_2d = v_raw[:, :L_2d, :].transpose(1, 2).contiguous().view(B, D, H_g, W_g)
                 v_conv_2d = self.spatial_dw_conv2d(v_patch_2d)[..., :H_g, :W_g].contiguous().view(B, D, L_2d).transpose(1, 2)
                 if L_2d < L:
@@ -1504,10 +1586,13 @@ if HAS_TORCH:
             t_txt_a = t_txt.to(acc_dt)
             anchors_a = self.cross_modal_anchors.to(acc_dt)
             joint_kv_a = 0.5 * (v_vis_a + t_txt_a)
-            attn_pool = F.softmax(
-                torch.einsum("rd,bld->brl", anchors_a, joint_kv_a) * scale,
-                dim=-1,
-            )
+            scores = torch.einsum("rd,bld->brl", anchors_a, joint_kv_a) * scale
+            if valid is not None:
+                scores = scores.masked_fill(~valid[:, None], -torch.inf)
+                scores = scores.masked_fill(~valid.any(1)[:, None, None], 0)
+            attn_pool = F.softmax(scores, dim=-1)
+            if valid is not None:
+                attn_pool = attn_pool.masked_fill(~valid[:, None], 0)
             z_anchors = torch.einsum("brl,bld->brd", attn_pool, v_vis_a)
             attn_bc = F.softmax(
                 torch.einsum("bld,brd->blr", t_txt_a, z_anchors) * scale,
@@ -1520,6 +1605,8 @@ if HAS_TORCH:
                 self.alpha_vis, self.alpha_txt, self.beta_bilin, self.lam_norm
             )
             out = self.dropout_layer(self.out_proj(fused))
+            if valid is not None:
+                out = _reorder(out.masked_fill(~valid[..., None], 0), order.argsort(1))
             return (out, None) if return_state else out
 
         def forward(
@@ -1529,12 +1616,16 @@ if HAS_TORCH:
             state: Optional[Dict[str, torch.Tensor]] = None,
             return_state: bool = False,
             causal: Optional[bool] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ):
             if self.in_proj is None:
                 raise RuntimeError(
                     "CrossModalVisionLanguageFusionSubOp was constructed with has_in_proj=False; "
                     "call forward_from_projected(v_raw, t_raw) instead."
                 )
+            padding_mask = _padding_mask(x, padding_mask)
+            if padding_mask is not None:
+                x = x.masked_fill(~padding_mask[..., None], 0)
             vt_proj = self.in_proj(x)
             v_raw, t_raw = vt_proj.chunk(2, dim=-1)
             return self.forward_from_projected(
@@ -1544,12 +1635,14 @@ if HAS_TORCH:
                 state=state,
                 return_state=return_state,
                 causal=causal,
+                padding_mask=padding_mask,
             )
 
         def forward_step(
             self,
             x_t: torch.Tensor,
             state: Optional[Dict[str, torch.Tensor]] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
             """
             Single-token causal incremental step for `CrossModalVisionLanguageFusionSubOp`.
@@ -1560,7 +1653,7 @@ if HAS_TORCH:
             if state is None:
                 state = self.init_state(x_seq.shape[0], device=x_seq.device, dtype=x_seq.dtype)
             out_seq, new_state = self.forward(
-                x_seq, state=state, return_state=True, causal=True
+                x_seq, state=state, return_state=True, causal=True, padding_mask=padding_mask
             )
             out_t = out_seq.squeeze(1) if squeeze_seq else out_seq
             return out_t, new_state
@@ -1657,7 +1750,7 @@ if HAS_TORCH:
                 torch.ones(1, self.num_proposers, 1, config.d_model)
             )
 
-        def _single_pass(self, x: torch.Tensor) -> torch.Tensor:
+        def _single_pass(self, x: torch.Tensor, valid: Optional[torch.Tensor] = None) -> torch.Tensor:
             B, L, D = x.shape
             fused_in = self.fused_in_proj(x)
             branch_slices = torch.split(fused_in, self.in_slice_dims, dim=-1)
@@ -1671,13 +1764,14 @@ if HAS_TORCH:
                     q = self.attn_q_norms[key](q).transpose(1, 2)
                     k = self.attn_k_norms[key](k).transpose(1, 2)
                     v = v.transpose(1, 2)
-                    out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+                    visible = None if valid is None else valid[:, None, None, :]
+                    out = F.scaled_dot_product_attention(q, k, v, attn_mask=visible, is_causal=False)
                     out = out.transpose(1, 2).contiguous().view(B, L, D)
                     raw_outputs.append(self.attn_out_projs[key](out))
                 elif kind == 1:
                     v_raw, t_raw = s_in.chunk(2, dim=-1)
                     raw_outputs.append(
-                        self.vl_fusion_branches[key].forward_from_projected(v_raw, t_raw)
+                        self.vl_fusion_branches[key].forward_from_projected(v_raw, t_raw, padding_mask=valid)
                     )
                 elif kind == 2:
                     u_c, gate_c = s_in.chunk(2, dim=-1)
@@ -1692,10 +1786,13 @@ if HAS_TORCH:
                     )
 
             stacked = torch.stack(raw_outputs, dim=1)
+            if valid is not None:
+                stacked = stacked.masked_fill(~valid[:, None, :, None], 0)
             return self.dropout_layer(self.vectorized_branch_norm(stacked) * self.branch_scale)
 
         def forward(
             self, x: torch.Tensor, *, halting_target: Optional[torch.Tensor] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ):
             """训练时连续加权，推理时按阈值停止。默认只返回提议张量。
 
@@ -1706,34 +1803,47 @@ if HAS_TORCH:
                     raise ValueError("停止门辅助损失要求启用自适应停止且训练时至少有一轮细化")
                 if halting_target.shape != (*x.shape[:2], 1):
                     raise ValueError("halting_target 应为 [B,L,1] 的线性得分")
-            proposals = self._single_pass(x)
+            valid = _padding_mask(x, padding_mask)
+            if valid is not None:
+                order = _compact_order(valid)
+                x = _reorder(x.masked_fill(~valid[..., None], 0), order)
+                if halting_target is not None:
+                    halting_target = _reorder(halting_target.masked_fill(~valid[..., None], 0), order)
+                valid = valid.gather(1, order)
+            proposals = self._single_pass(x, valid)
             losses = []
             active = None
             for ref_proj in self.refinement_projs:
                 mean_prop = proposals.mean(dim=1)
                 if not self.config.enable_adaptive_halting:
                     refined_x = x + 0.25 * F.silu(ref_proj(mean_prop))
-                    proposals = 0.5 * proposals + 0.5 * self._single_pass(refined_x)
+                    proposals = 0.5 * proposals + 0.5 * self._single_pass(refined_x, valid)
                     continue
 
                 score = self.halting_gate(mean_prop)
                 if self.training:
                     if halting_target is not None:
-                        losses.append((score - halting_target).square().mean())
+                        error = (score - halting_target).square()
+                        if valid is not None:
+                            losses.append(error.masked_fill(~valid[..., None], 0).sum() / valid.sum().clamp_min(1))
+                        else:
+                            losses.append(error.mean())
                     # 累积继续细化的概率，使主任务损失也能训练停止门。
                     keep = torch.sigmoid(-score)
                     active = keep if active is None else active * keep
                 else:
                     keep = torch.sigmoid(score) < self.config.halting_threshold
                     active = keep if active is None else active & keep
-                    if not active.any():
+                    if not active.is_cuda and not active.any():
                         break
                 refined_x = x + active * F.silu(ref_proj(mean_prop))
-                updated = 0.5 * proposals + 0.5 * self._single_pass(refined_x)
+                updated = 0.5 * proposals + 0.5 * self._single_pass(refined_x, valid)
                 if self.training:
                     proposals = torch.lerp(proposals, updated, active.unsqueeze(1).to(proposals.dtype))
                 else:
                     proposals = torch.where(active.unsqueeze(1), updated, proposals)
+            if valid is not None:
+                proposals = _reorder(proposals, order.argsort(1))
             if halting_target is not None:
                 return proposals, torch.stack(losses).mean()
             return proposals
@@ -1841,9 +1951,11 @@ if HAS_TORCH:
         num_sinks: int,
         dilation: int,
         device: torch.device,
+        batch_offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Build [H, L_q, L_k] boolean MoA attention mask directly on target device."""
-        q_pos = torch.arange(pos_offset, pos_offset + l_q, device=device)[:, None]  # [L_q, 1]
+        """返回 [H,L_q,L_k] 掩码。各样本缓存长度不同时增加批次维。"""
+        q_pos = torch.arange(l_q, device=device)[:, None]
+        q_pos = q_pos + (pos_offset if batch_offsets is None else batch_offsets[:, None, None])
         k_pos = torch.arange(l_k, device=device)[None, :]  # [1, L_k]
         diff = q_pos - k_pos
         causal = diff >= 0
@@ -1854,7 +1966,7 @@ if HAS_TORCH:
         m3 = causal
         patterns = torch.stack([m0, m1, m2, m3], dim=0)  # [4, L_q, L_k]
         h_idx = torch.arange(n_heads, device=device) % 4
-        return patterns[h_idx]
+        return patterns[h_idx] if batch_offsets is None else patterns[h_idx].transpose(0, 1)
 
     class _FusedMixtureOfAttentionFunction(torch.autograd.Function):
         """
@@ -1876,6 +1988,7 @@ if HAS_TORCH:
             window_size: int,
             num_sinks: int,
             dilation: int,
+            batch_offsets: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
             B, H, L_q, D_h = q.shape
             L_k = k.shape[2]
@@ -1919,6 +2032,7 @@ if HAS_TORCH:
                     L_k,
                     ctx.window_size,
                     ctx.num_sinks,
+                    batch_offsets,
                     D_HEAD=D_h,
                     DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
@@ -1930,7 +2044,7 @@ if HAS_TORCH:
                     num_stages=stages,
                     num_warps=warps,
                 )
-                ctx.save_for_backward(q_c, k_c, v_c, out, lse)
+                ctx.save_for_backward(q_c, k_c, v_c, out, lse, batch_offsets)
                 ctx.used_triton = True
                 return out
 
@@ -1940,15 +2054,16 @@ if HAS_TORCH:
             k_a = k.to(acc_dtype)
             v_a = v.to(acc_dtype)
             mask_slice = _build_moa_mask_torch(
-                L_q, L_k, H, ctx.pos_offset, ctx.window_size, ctx.num_sinks, ctx.dilation, device=q.device
+                L_q, L_k, H, ctx.pos_offset, ctx.window_size, ctx.num_sinks, ctx.dilation,
+                device=q.device, batch_offsets=batch_offsets,
             )
             scores = torch.matmul(q_a, k_a.transpose(-1, -2)) * scale
             scores_m = torch.where(
-                mask_slice.unsqueeze(0), scores, torch.full_like(scores, -1.0e30)
+                mask_slice, scores, torch.full_like(scores, -1.0e30)
             )
             m_q = scores_m.max(dim=-1, keepdim=True).values
             w_qk = torch.where(
-                mask_slice.unsqueeze(0), torch.exp(scores_m - m_q), torch.zeros_like(scores_m)
+                mask_slice, torch.exp(scores_m - m_q), torch.zeros_like(scores_m)
             )
             l_q = w_qk.sum(dim=-1, keepdim=True)
             safe_l = torch.where(l_q > 0.0, l_q, torch.ones_like(l_q))
@@ -1961,7 +2076,7 @@ if HAS_TORCH:
         @staticmethod
         def backward(ctx, grad_out: torch.Tensor):
             if getattr(ctx, "used_triton", False) and grad_out.is_cuda:
-                q_c, k_c, v_c, out_c, lse = ctx.saved_tensors
+                q_c, k_c, v_c, out_c, lse, batch_offsets = ctx.saved_tensors
                 B, H, L_q, D_h = q_c.shape
                 L_k = k_c.shape[2]
                 is_fp64 = bool(q_c.dtype == torch.float64)
@@ -1990,6 +2105,7 @@ if HAS_TORCH:
                     L_k,
                     ctx.window_size,
                     ctx.num_sinks,
+                    batch_offsets,
                     D_HEAD=D_h,
                     DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
@@ -2010,6 +2126,7 @@ if HAS_TORCH:
                     L_k,
                     ctx.window_size,
                     ctx.num_sinks,
+                    batch_offsets,
                     D_HEAD=D_h,
                     DILATION=ctx.dilation,
                     BLOCK_DH=block_dh,
@@ -2021,7 +2138,7 @@ if HAS_TORCH:
                     num_stages=stages,
                     num_warps=warps,
                 )
-                return dq, dk, dv, None, None, None, None
+                return (dq, dk, dv, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
             q_a, k_a, v_a, probs, out_a = ctx.saved_tensors
             dout_a = grad_out.to(q_a.dtype)
@@ -2031,7 +2148,7 @@ if HAS_TORCH:
             dq = torch.matmul(ds, k_a).to(grad_out.dtype)
             dk = torch.matmul(ds.transpose(-1, -2), q_a).to(grad_out.dtype)
             dv = torch.matmul(probs.transpose(-1, -2), dout_a).to(grad_out.dtype)
-            return dq, dk, dv, None, None, None, None
+            return (dq, dk, dv, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
     class MixtureOfAttentionOp(nn.Module):
@@ -2098,8 +2215,13 @@ if HAS_TORCH:
             x: torch.Tensor,
             kv_cache: Optional[Dict[str, Any]] = None,
             return_state: bool = False,
+            padding_mask: Optional[torch.Tensor] = None,
         ):
+            """padding_mask 描述本次输入 [B,L]。历史有效位随缓存保留。"""
             B, L, D = x.shape
+            valid = _padding_mask(x, padding_mask)
+            if valid is not None:
+                x = x.masked_fill(~valid[..., None], 0)
             qkv = self.qkv_proj(x).view(B, L, 3, self.n_heads, self.d_head)
             q, k_new, v_new = [t.transpose(1, 2).contiguous() for t in qkv.unbind(dim=2)]
 
@@ -2169,9 +2291,33 @@ if HAS_TORCH:
             )
             k_attn = k.to(device=q.device, dtype=q.dtype)
             v_attn = v.to(device=q.device, dtype=q.dtype)
+            # 有效键在前，因果约束使有效查询不可能读到尾部填充。
+            # 缓存仍保持外部顺序，位置偏移按每行有效前缀长度计算。
+            history = None if kv_cache is None else kv_cache.get("padding_mask")
+            batch_offsets = None
+            packed_mask = None
+            if valid is not None or history is not None:
+                if valid is None:
+                    valid = torch.ones(B, L, device=q.device, dtype=torch.bool)
+                if history is None:
+                    history = torch.ones(B, offset, device=q.device, dtype=torch.bool)
+                elif history.shape != (B, offset):
+                    raise ValueError("KV cache padding_mask 长度或批次不匹配")
+                else:
+                    history = history.to(device=q.device, dtype=torch.bool)
+                packed_mask = torch.cat((history, valid), dim=1)
+                batch_offsets = history.sum(1, dtype=torch.int32)
+                q_order = _compact_order(valid)
+                kv_order = _compact_order(packed_mask)
+                q = _reorder(q, q_order)
+                k_attn = _reorder(k_attn, kv_order)
+                v_attn = _reorder(v_attn, kv_order)
             out = _FusedMixtureOfAttentionFunction.apply(
-                q, k_attn, v_attn, offset, self.window_size, self.num_sinks, self.dilation
+                q, k_attn, v_attn, offset, self.window_size, self.num_sinks, self.dilation,
+                batch_offsets,
             )
+            if valid is not None:
+                out = _reorder(out, q_order.argsort(1)).masked_fill(~valid[:, None, :, None], 0)
 
             gate_logits = self.head_gate(x)
             gate = torch.sigmoid(gate_logits).transpose(1, 2).unsqueeze(-1)
@@ -2187,6 +2333,8 @@ if HAS_TORCH:
                     "device": cache_dev,
                     "dtype": cache_dt,
                 }
+                if packed_mask is not None:
+                    new_cache["padding_mask"] = packed_mask.to(k.device)
                 if max_cache_len is not None:
                     new_cache["max_cache_len"] = int(max_cache_len)
                 if return_state:
@@ -2197,6 +2345,7 @@ if HAS_TORCH:
             self,
             x_t: torch.Tensor,
             kv_cache: Optional[Dict[str, Any]] = None,
+            padding_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Dict[str, Any], float]:
             """
             Single-token incremental autoregressive decoding step with heterogeneous MoA KV-cache.
@@ -2206,7 +2355,9 @@ if HAS_TORCH:
             x_seq = x_t.unsqueeze(1) if squeeze_seq else x_t
             if kv_cache is None:
                 kv_cache = self.init_kv_cache(x_seq.shape[0], device=x_seq.device, dtype=x_seq.dtype)
-            out_seq, new_cache, density = self.forward(x_seq, kv_cache=kv_cache, return_state=True)
+            out_seq, new_cache, density = self.forward(
+                x_seq, kv_cache=kv_cache, return_state=True, padding_mask=padding_mask
+            )
             out_t = out_seq.squeeze(1) if squeeze_seq else out_seq
             return out_t, new_cache, density
 

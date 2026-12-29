@@ -125,6 +125,14 @@ def _topology(segments, return_delay_s):
     return neurons, tuple(edges)
 
 
+def _validate_range(condition, message):
+    """主机立即报错，CUDA 在当前流中检查输入，避免每个状态字段回读。"""
+    if condition.is_cuda:
+        torch._assert_async(condition, message)
+    elif not condition:
+        raise ValueError(message)
+
+
 class NBSCOperator(_NBSC_MODULE_BASE):
     """One explicit brain-spinal-muscle transition with trainable parameters.
 
@@ -319,10 +327,10 @@ class NBSCOperator(_NBSC_MODULE_BASE):
             raise TypeError(
                 f"state.return_strong dtype must be torch.bool, got {state.return_strong.dtype}"
             )
-        if bool(((state.refractory < 0) | (state.refractory > self.refractory_steps)).any()):
-            raise ValueError(
-                f"state.refractory entries must be finite integers in [0, {self.refractory_steps}]"
-            )
+        _validate_range(
+            ((state.refractory >= 0) & (state.refractory <= self.refractory_steps)).all(),
+            f"state.refractory entries must be finite integers in [0, {self.refractory_steps}]",
+        )
         dtype = state.voltage.dtype
         for label, tensor in (("drive", drive), ("load", load)):
             if tensor.dtype != dtype:
@@ -356,17 +364,15 @@ class NBSCOperator(_NBSC_MODULE_BASE):
             ("send_gate", send_gate),
             ("receive_gate", receive_gate),
         ):
-            if tensor is not None and not torch.isfinite(tensor).all():
-                raise ValueError(f"{label} must contain only finite values")
+            if tensor is not None:
+                _validate_range(torch.isfinite(tensor).all(), f"{label} must contain only finite values")
         for label, tensor in (
             ("spike_uniform", spike_uniform),
             ("release_uniform", release_uniform),
         ):
             if tensor is not None:
-                if not torch.isfinite(tensor).all():
-                    raise ValueError(f"{label} must contain only finite values")
-                if bool(((tensor < 0.0) | (tensor > 1.0)).any()):
-                    raise ValueError(f"{label} entries must lie in [0, 1]")
+                _validate_range(torch.isfinite(tensor).all(), f"{label} must contain only finite values")
+                _validate_range(((tensor >= 0) & (tensor <= 1)).all(), f"{label} entries must lie in [0, 1]")
 
         # Arrival uses the stored transmission gain. Synaptic efficacy is local.
         payload = history[:, self.arrival_index]

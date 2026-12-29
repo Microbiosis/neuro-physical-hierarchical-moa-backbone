@@ -117,6 +117,7 @@ EPS_ZPE: float = 1e-4
 
 
 __all__ = [
+    "SequenceParallelAdjointConfig",
     "LocalPhysicalBoundaryState",
     "LocalAdjointCoState",
     "DistributedSequenceParallelEngine",
@@ -124,6 +125,46 @@ __all__ = [
     "DistributedRingP2PChunkAutogradFn",
     "DistributedSequenceParallelModule",
 ]
+
+@dataclass(frozen=True)
+class SequenceParallelAdjointConfig:
+    """各进程必须使用相同的边界配置。零更新率或零耦合显式停用快权重。"""
+
+    d_model: int = 8
+    num_ranks: int = 4
+    num_groups: int = 2
+    seed: int = 2026
+    max_history_bytes: Optional[int] = 1 << 30
+    boundary_mode: str = "auto"
+    boundary_rank: int = 0
+    fast_weight_update_rate: Optional[float] = None
+    fast_weight_coupling: Optional[float] = None
+
+    def __post_init__(self):
+        _validate_sequence_geometry(self.d_model, self.num_groups)
+        if self.num_ranks < 1:
+            raise ValueError(f"num_ranks must be positive, got {self.num_ranks}")
+        if self.max_history_bytes is not None and self.max_history_bytes <= 0:
+            raise ValueError(f"max_history_bytes must be positive or None, got {self.max_history_bytes}")
+        if self.boundary_mode not in ("auto", "full", "verlet_only", "low_rank"):
+            raise ValueError(f"Invalid boundary_mode {self.boundary_mode!r}")
+        r = self.boundary_rank
+        if type(r) is not int or r < 0 or 2*r >= self.d_model // self.num_groups:
+            raise ValueError("boundary_rank must satisfy 0 <= 2r < d_model / num_groups")
+        if self.boundary_mode == "low_rank" and r == 0:
+            raise ValueError("low_rank requires positive boundary_rank")
+        if self.fast_weight_update_rate is not None and not 0 <= self.fast_weight_update_rate < 1:
+            raise ValueError("fast_weight_update_rate must be in [0, 1)")
+        c = self.fast_weight_coupling
+        if c is not None and (not math.isfinite(c) or (c != 0 and c <= EPS_ZPE)):
+            raise ValueError("fast_weight_coupling must be zero or finite and greater than EPS_ZPE")
+
+    @property
+    def effective_mode(self):
+        if self.fast_weight_update_rate == 0 or self.fast_weight_coupling == 0:
+            return "verlet_only"
+        return "full" if self.boundary_mode == "auto" else self.boundary_mode
+
 
 def softplus_pos_np(x: np.ndarray, eps: float = EPS_ZPE) -> np.ndarray:
     """Numerically stable softplus(x) + eps > 0."""
@@ -155,7 +196,7 @@ def d_sigmoid_np(x: np.ndarray) -> np.ndarray:
 # ==============================================================================
 # 1. Persistent-SRAM Ring Chunk @triton.jit GPU Kernels (Verlet + Delta-Oja)
 #    Multi-precision (fp64/fp32/bf16/fp16), dynamic chunk lengths (do_not_specialize),
-#    boundary state injection/extraction, zero tl.atomic_add (100% deterministic).
+#    boundary state injection/extraction, no atomic reductions (100% deterministic).
 # ==============================================================================
 @triton.jit
 def _dsp_exp(x, FP64: tl.constexpr):
@@ -589,7 +630,7 @@ def ring_delta_oja_chunk_bwd_kernel(
     """
     Zero-Atomic Persistent-SRAM Ring Delta-Oja Fast-Weight Chunk Backward Kernel.
     Pins dW_next and W_t in registers across t = L_CHUNK - 1 .. 0, writing
-    deterministic [B, G] parameter partials (zero tl.atomic_add).
+    deterministic [B, G] parameter partials (no atomic reductions).
     Grid: (B * G,)
     """
     pid_bg = tl.program_id(0)
@@ -792,45 +833,50 @@ def integrate_local_chunk_forward_numpy(
     terminal_q = q_prev
     terminal_p = p_prev
 
-    # 2. Fast-Weight Delta-Oja Synaptic State Integration
-    x_chunk = np.concatenate([u_chunk, v_chunk], axis=-1)
-    xg = x_chunk.reshape(B, L_chunk, G, Dg)
-    k_seq = xg
-    v_seq = np.roll(xg, shift=1, axis=-1)
-    q_seq = np.roll(xg, shift=-1, axis=-1)
+    # 停用快权重时使用空矩阵作为边界标记，不构建二次宽度的历史。
+    if init_state.W_bound.shape[-1] == 0:
+        terminal_W = init_state.W_bound.copy()
+        W_hist = s_oja_hist = wk_hist = k_seq = v_seq = q_seq = None
+    else:
+        # 2. Fast-Weight Delta-Oja Synaptic State Integration
+        x_chunk = np.concatenate([u_chunk, v_chunk], axis=-1)
+        xg = x_chunk.reshape(B, L_chunk, G, Dg)
+        k_seq = xg
+        v_seq = np.roll(xg, shift=1, axis=-1)
+        q_seq = np.roll(xg, shift=-1, axis=-1)
 
-    W_hist = np.zeros((B, L_chunk + 1, G, Dg, Dg), dtype=np.float64)
-    W_hist[:, 0] = init_state.W_bound.copy()
-    s_oja_hist = np.zeros((B, L_chunk, G), dtype=np.float64)
-    wk_hist = np.zeros((B, L_chunk, G, Dg), dtype=np.float64)
-    y_oja = np.zeros((B, L_chunk, G, Dg), dtype=np.float64)
+        W_hist = np.zeros((B, L_chunk + 1, G, Dg, Dg), dtype=np.float64)
+        W_hist[:, 0] = init_state.W_bound.copy()
+        s_oja_hist = np.zeros((B, L_chunk, G), dtype=np.float64)
+        wk_hist = np.zeros((B, L_chunk, G, Dg), dtype=np.float64)
+        y_oja = np.zeros((B, L_chunk, G, Dg), dtype=np.float64)
 
-    for t in range(L_chunk):
-        W_curr = W_hist[:, t]
-        k_t = k_seq[:, t]
-        v_t = v_seq[:, t]
-        q_t = q_seq[:, t]
+        for t in range(L_chunk):
+            W_curr = W_hist[:, t]
+            k_t = k_seq[:, t]
+            v_t = v_seq[:, t]
+            q_t = q_seq[:, t]
 
-        k_norm_sq = np.sum(k_t * k_t, axis=-1)
-        s_oja = 1.0 / (1.0 + k_norm_sq)
-        s_oja_hist[:, t] = s_oja
+            k_norm_sq = np.sum(k_t * k_t, axis=-1)
+            s_oja = 1.0 / (1.0 + k_norm_sq)
+            s_oja_hist[:, t] = s_oja
 
-        wk_t = np.einsum("bgij,bgj->bgi", W_curr, k_t)
-        wk_hist[:, t] = wk_t
-        delta_v = v_t - wk_t
+            wk_t = np.einsum("bgij,bgj->bgi", W_curr, k_t)
+            wk_hist[:, t] = wk_t
+            delta_v = v_t - wk_t
 
-        outer = np.einsum("bgi,bgj->bgij", delta_v, k_t)
-        W_next = decay_eff[None, :, None, None] * W_curr + (eta_eff[None, :] * s_oja)[:, :, None, None] * outer
-        W_hist[:, t + 1] = W_next
+            outer = np.einsum("bgi,bgj->bgij", delta_v, k_t)
+            W_next = decay_eff[None, :, None, None] * W_curr + (eta_eff[None, :] * s_oja)[:, :, None, None] * outer
+            W_hist[:, t + 1] = W_next
 
-        wq_t = np.einsum("bgij,bgj->bgi", W_next, q_t)
-        y_oja[:, t] = beta_eff[None, :, None] * wq_t
+            wq_t = np.einsum("bgij,bgj->bgi", W_next, q_t)
+            y_oja[:, t] = beta_eff[None, :, None] * wq_t
 
-    terminal_W = W_hist[:, L_chunk]
+        terminal_W = W_hist[:, L_chunk]
     terminal_state = LocalPhysicalBoundaryState(q_bound=terminal_q, p_bound=terminal_p, W_bound=terminal_W)
 
     y_verlet = np.concatenate([yq, yp], axis=-1)
-    y_total = y_verlet + y_oja.reshape(B, L_chunk, D)
+    y_total = y_verlet if W_hist is None else y_verlet + y_oja.reshape(B, L_chunk, D)
 
     cache = {
         "u_chunk": u_chunk,
@@ -994,61 +1040,63 @@ def integrate_local_chunk_backward_numpy(
     outgoing_lam_q = lam_q_next
     outgoing_lam_p = lam_p_next
 
-    # 2. Fast-Weight Delta-Oja Adjoint Propagation
-    dy_g = dy64.reshape(B, L_chunk, G, Dg)
-    dk_seq = np.zeros_like(k_seq)
-    dv_seq = np.zeros_like(v_seq)
-    dq_seq = np.zeros_like(q_seq)
-
     d_eta_eff = np.zeros(G, dtype=np.float64)
     d_decay_eff = np.zeros(G, dtype=np.float64)
     d_beta_eff = np.zeros(G, dtype=np.float64)
+    if W_hist is None:
+        outgoing_lam_W = incoming_adj.lam_W_bound.copy()
+    else:
+        # 2. Fast-Weight Delta-Oja Adjoint Propagation
+        dy_g = dy64.reshape(B, L_chunk, G, Dg)
+        dk_seq = np.zeros_like(k_seq)
+        dv_seq = np.zeros_like(v_seq)
+        dq_seq = np.zeros_like(q_seq)
 
-    dW_next = incoming_adj.lam_W_bound.copy()
+        dW_next = incoming_adj.lam_W_bound.copy()
 
-    for t in range(L_chunk - 1, -1, -1):
-        W_prev = W_hist[:, t]
-        W_t = W_hist[:, t + 1]
-        k_t = k_seq[:, t]
-        v_t = v_seq[:, t]
-        q_t = q_seq[:, t]
-        s_oja = s_oja_hist[:, t]
-        wk_t = wk_hist[:, t]
-        delta_v = v_t - wk_t
-        dy_t = dy_g[:, t]
+        for t in range(L_chunk - 1, -1, -1):
+            W_prev = W_hist[:, t]
+            W_t = W_hist[:, t + 1]
+            k_t = k_seq[:, t]
+            v_t = v_seq[:, t]
+            q_t = q_seq[:, t]
+            s_oja = s_oja_hist[:, t]
+            wk_t = wk_hist[:, t]
+            delta_v = v_t - wk_t
+            dy_t = dy_g[:, t]
 
-        wq_t = np.einsum("bgij,bgj->bgi", W_t, q_t)
-        d_beta_eff += np.sum(dy_t * wq_t, axis=(0, 2))
+            wq_t = np.einsum("bgij,bgj->bgi", W_t, q_t)
+            d_beta_eff += np.sum(dy_t * wq_t, axis=(0, 2))
 
-        g_wq = dy_t * beta_eff[None, :, None]
-        dq_seq[:, t] = np.einsum("bgij,bgi->bgj", W_t, g_wq)
-        dW_t = dW_next + np.einsum("bgi,bgj->bgij", g_wq, q_t)
+            g_wq = dy_t * beta_eff[None, :, None]
+            dq_seq[:, t] = np.einsum("bgij,bgi->bgj", W_t, g_wq)
+            dW_t = dW_next + np.einsum("bgi,bgj->bgij", g_wq, q_t)
 
-        outer = np.einsum("bgi,bgj->bgij", delta_v, k_t)
-        d_decay_eff += np.sum(dW_t * W_prev, axis=(0, 2, 3))
-        d_eta_eff += np.sum(dW_t * (s_oja[:, :, None, None] * outer), axis=(0, 2, 3))
+            outer = np.einsum("bgi,bgj->bgij", delta_v, k_t)
+            d_decay_eff += np.sum(dW_t * W_prev, axis=(0, 2, 3))
+            d_eta_eff += np.sum(dW_t * (s_oja[:, :, None, None] * outer), axis=(0, 2, 3))
 
-        coef = eta_eff[None, :] * s_oja
-        g_soja = np.sum(dW_t * outer, axis=(2, 3)) * eta_eff[None, :]
-        g_k_norm_sq = -g_soja * (s_oja * s_oja)
+            coef = eta_eff[None, :] * s_oja
+            g_soja = np.sum(dW_t * outer, axis=(2, 3)) * eta_eff[None, :]
+            g_k_norm_sq = -g_soja * (s_oja * s_oja)
 
-        g_outer = dW_t * coef[:, :, None, None]
-        g_delta_v = np.einsum("bgij,bgj->bgi", g_outer, k_t)
-        dk_from_outer = np.einsum("bgij,bgi->bgj", g_outer, delta_v)
+            g_outer = dW_t * coef[:, :, None, None]
+            g_delta_v = np.einsum("bgij,bgj->bgi", g_outer, k_t)
+            dk_from_outer = np.einsum("bgij,bgi->bgj", g_outer, delta_v)
 
-        dv_seq[:, t] = g_delta_v
-        g_wk = -g_delta_v
-        dk_from_wk = np.einsum("bgij,bgi->bgj", W_prev, g_wk)
+            dv_seq[:, t] = g_delta_v
+            g_wk = -g_delta_v
+            dk_from_wk = np.einsum("bgij,bgi->bgj", W_prev, g_wk)
 
-        dk_seq[:, t] = dk_from_outer + dk_from_wk + 2.0 * k_t * g_k_norm_sq[:, :, None]
-        dW_next = decay_eff[None, :, None, None] * dW_t + np.einsum("bgi,bgj->bgij", g_wk, k_t)
+            dk_seq[:, t] = dk_from_outer + dk_from_wk + 2.0 * k_t * g_k_norm_sq[:, :, None]
+            dW_next = decay_eff[None, :, None, None] * dW_t + np.einsum("bgi,bgj->bgij", g_wk, k_t)
 
-    outgoing_lam_W = dW_next
-    dxg = dk_seq + np.roll(dv_seq, shift=-1, axis=-1) + np.roll(dq_seq, shift=1, axis=-1)
-    dx_oja = dxg.reshape(B, L_chunk, D)
+        outgoing_lam_W = dW_next
+        dxg = dk_seq + np.roll(dv_seq, shift=-1, axis=-1) + np.roll(dq_seq, shift=1, axis=-1)
+        dx_oja = dxg.reshape(B, L_chunk, D)
 
-    du += dx_oja[:, :, :Dh]
-    dv += dx_oja[:, :, Dh:]
+        du += dx_oja[:, :, :Dh]
+        dv += dx_oja[:, :, Dh:]
 
     outgoing_adj = LocalAdjointCoState(
         lam_q_bound=outgoing_lam_q,
@@ -1274,7 +1322,9 @@ if HAS_TORCH:
 
             xg = x_c.view(B, L_c, G, Dg)
             use_triton_oja = Dg <= 32
-            if use_triton_oja:
+            if wi_c.shape[-1] == 0:
+                w_term = w_hist = wi_c
+            elif use_triton_oja:
                 y_oja = torch.empty_like(xg)
                 w_hist = torch.empty((B, L_c, G, Dg, Dg), device=x_c.device, dtype=acc_dtype)
                 w_term = torch.empty((B, G, Dg, Dg), device=x_c.device, dtype=acc_dtype)
@@ -1296,7 +1346,7 @@ if HAS_TORCH:
                     xg, wi_c, et_c, de_c, be_c, acc_dtype
                 )
 
-            y_total = y_verlet + y_oja.view(B, L_c, D)
+            y_total = y_verlet if wi_c.shape[-1] == 0 else y_verlet + y_oja.view(B, L_c, D)
             saved = (
                 x_c, qi_c, pi_c, q_traj, p_half, p_traj, w_hist, w_term,
                 om_c, ga_c, dt_c, la_c, ka_c, et_c, de_c, be_c,
@@ -1392,7 +1442,10 @@ if HAS_TORCH:
 
             xg = x_c.view(B, L_c, G, Dg)
             dy_g = dy_c.view(B, L_c, G, Dg)
-            if use_triton_oja:
+            if w_term.shape[-1] == 0:
+                lw_out = lw_in
+                d_et, d_de, d_be = (torch.zeros_like(t) for t in (et_c, de_c, be_c))
+            elif use_triton_oja:
                 dk_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
                 dv_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
                 dq_g = torch.empty((B, L_c, G, Dg), device=x_c.device, dtype=acc_dtype)
@@ -1424,7 +1477,8 @@ if HAS_TORCH:
                     xg, w_hist, w_term, dy_g, lw_in, et_c, de_c, be_c, acc_dtype
                 )
 
-            dx_tot = (dx_v + dx_oja_g.view(B, L_c, D)).to(dy_chunk.dtype)
+            dx_tot = dx_v if w_term.shape[-1] == 0 else dx_v + dx_oja_g.view(B, L_c, D)
+            dx_tot = dx_tot.to(dy_chunk.dtype)
             return (
                 dx_tot,
                 lq_out,
@@ -1530,6 +1584,68 @@ if HAS_TORCH:
             )
             return (*res, None)
 
+    def _low_rank_factors(w, rank):
+        # 传输 U_r 和 V_r S_r；完整分解仅留在发送端供反向使用。
+        u, s, vh = torch.linalg.svd(w, full_matrices=False)
+        left = u[..., :rank].contiguous()
+        right = (vh[..., :rank, :].mT * s[..., None, :rank]).contiguous()
+        return (left, right), (u, s, vh)
+
+    def _factor_adjoints(gradient, left, right):
+        # 反向只需 G V_r 和 G^T U_r，无需发送整个 G。
+        norms = torch.linalg.vector_norm(right, dim=-2, keepdim=True)
+        v = right / norms.clamp_min(torch.finfo(right.dtype).tiny)
+        return gradient @ v, gradient.mT @ left
+
+    def _projection_adjoint(svd, grad_v, grad_t_u):
+        """截断奇异值分解的伴随。仅跨截断点求差商，避免保留区内部的重根。"""
+        u, s, vh = svd
+        r = grad_v.shape[-1]
+        u_in, u_out = u[..., :r], u[..., r:]
+        s_in, s_out = s[..., None, :r], s[..., r:, None]
+        v_in, v_out = vh[..., :r, :], vh[..., r:, :]
+        gap = (s_in - s_out) * (s_in + s_out)
+        # 截断点处奇异值相同，最优子空间不唯一，退化方向取固定投影。
+        tol = torch.finfo(s.dtype).eps * s.shape[-1] * s[..., :1, None].square()
+        mix = (u_out.mT @ grad_v) * s_in + (v_out @ grad_t_u) * s_out
+        mix = torch.where(gap > tol, mix / gap.clamp_min(torch.finfo(s.dtype).tiny), 0.0)
+        return (u_in @ grad_t_u.mT + u_out @ (mix * s_in) @ v_in
+                + u_in @ (mix * s_out).mT @ v_out)
+
+    class _LowRankBoundary(torch.autograd.Function):
+        """单机分块与跨进程传输共享同一个压缩映射及其精确伴随。"""
+
+        @staticmethod
+        def forward(ctx, w, rank):
+            (left, right), svd = _low_rank_factors(w, rank)
+            ctx.save_for_backward(left, right, *svd)
+            return left @ right.mT
+
+        @staticmethod
+        def backward(ctx, grad):
+            left, right, *svd = ctx.saved_tensors
+            return _projection_adjoint(svd, *_factor_adjoints(grad, left, right)), None
+
+    def _receive_boundary(q, p, w, mode, rank, src, group, tag):
+        buffers = [q, p]
+        if mode == "full":
+            buffers.append(w)
+        elif mode == "low_rank":
+            buffers.extend(w.new_empty((*w.shape[:-1], rank)) for _ in range(2))
+        requests = [dist.irecv(t, src=src, group=group, tag=tag+i)
+                    for i, t in enumerate(buffers)]
+        for request in requests:
+            request.wait()
+        return buffers[2:]
+
+    def _send_boundary(q, p, extra, dst, group, tag):
+        buffers = [t.contiguous() for t in (q, p, *extra)]
+        requests = [dist.isend(t, dst=dst, group=group, tag=tag+i)
+                    for i, t in enumerate(buffers)]
+        # 即使跳过参数归约，也必须保持发送缓冲区的生命周期。
+        for request in requests:
+            request.wait()
+
     class DistributedRingP2PChunkAutogradFn(torch.autograd.Function):
         """
         Real Multi-GPU `torch.distributed` Ring Sequence Parallel Autograd Function.
@@ -1554,6 +1670,8 @@ if HAS_TORCH:
             num_groups: int,
             process_group: Any,
             sync_param_grads: bool,
+            boundary_mode: str = "full",
+            boundary_rank: int = 0,
         ) -> torch.Tensor:
             B, _, D = x_local.shape
             Dh = D // 2
@@ -1572,17 +1690,22 @@ if HAS_TORCH:
 
             q_init = torch.zeros((B, Dh), device=x_local.device, dtype=acc_dt)
             p_init = torch.zeros((B, Dh), device=x_local.device, dtype=acc_dt)
-            w_init = torch.zeros((B, G, Dg, Dg), device=x_local.device, dtype=acc_dt)
+            ctx.boundary_mode = boundary_mode
+            ctx.boundary_rank = boundary_rank
+            ctx.incoming_factors = ()
+            ctx.outgoing_svd = ()
+            if boundary_mode == "verlet_only":
+                w_init = x_local.new_empty((B, G, 0, 0), dtype=acc_dt)
+            else:
+                w_init = x_local.new_zeros((B, G, Dg, Dg), dtype=acc_dt)
 
             if use_dist and rank > 0:
                 src = dist.get_global_rank(process_group, rank - 1)
-                reqs = [
-                    dist.irecv(q_init, src=src, group=process_group, tag=1001),
-                    dist.irecv(p_init, src=src, group=process_group, tag=1002),
-                    dist.irecv(w_init, src=src, group=process_group, tag=1003),
-                ]
-                for r in reqs:
-                    r.wait()
+                payload = _receive_boundary(q_init, p_init, w_init, boundary_mode,
+                                            boundary_rank, src, process_group, 1001)
+                if boundary_mode == "low_rank":
+                    ctx.incoming_factors = tuple(payload)
+                    w_init = payload[0] @ payload[1].mT
 
             y_local, q_term, p_term, w_term, saved, used_triton, use_triton_oja = _run_chunk_fwd_impl(
                 x_local, q_init, p_init, w_init,
@@ -1592,13 +1715,10 @@ if HAS_TORCH:
 
             if use_dist and rank < world_size - 1:
                 dst = dist.get_global_rank(process_group, rank + 1)
-                reqs = [
-                    dist.isend(q_term.contiguous(), dst=dst, group=process_group, tag=1001),
-                    dist.isend(p_term.contiguous(), dst=dst, group=process_group, tag=1002),
-                    dist.isend(w_term.contiguous(), dst=dst, group=process_group, tag=1003),
-                ]
-                for r in reqs:
-                    r.wait()
+                payload = (w_term,) if boundary_mode == "full" else ()
+                if boundary_mode == "low_rank":
+                    payload, ctx.outgoing_svd = _low_rank_factors(w_term, boundary_rank)
+                _send_boundary(q_term, p_term, payload, dst, process_group, 1001)
 
             ctx.used_triton = used_triton
             ctx.use_triton_oja = use_triton_oja
@@ -1635,17 +1755,16 @@ if HAS_TORCH:
 
             lam_q_in = torch.zeros((B, Dh), device=dy_local.device, dtype=acc_dt)
             lam_p_in = torch.zeros((B, Dh), device=dy_local.device, dtype=acc_dt)
-            lam_w_in = torch.zeros((B, G, Dg, Dg), device=dy_local.device, dtype=acc_dt)
+            mode = ctx.boundary_mode
+            width = 0 if mode == "verlet_only" else Dg
+            lam_w_in = dy_local.new_zeros((B, G, width, width), dtype=acc_dt)
 
             if ctx.use_dist and ctx.rank < ctx.world_size - 1:
                 src = dist.get_global_rank(ctx.process_group, ctx.rank + 1)
-                reqs = [
-                    dist.irecv(lam_q_in, src=src, group=ctx.process_group, tag=2001),
-                    dist.irecv(lam_p_in, src=src, group=ctx.process_group, tag=2002),
-                    dist.irecv(lam_w_in, src=src, group=ctx.process_group, tag=2003),
-                ]
-                for r in reqs:
-                    r.wait()
+                payload = _receive_boundary(lam_q_in, lam_p_in, lam_w_in, mode,
+                                            ctx.boundary_rank, src, ctx.process_group, 2001)
+                if mode == "low_rank":
+                    lam_w_in = _projection_adjoint(ctx.outgoing_svd, *payload)
 
             if d_q_term is not None:
                 lam_q_in = lam_q_in + d_q_term.to(acc_dt)
@@ -1667,19 +1786,16 @@ if HAS_TORCH:
             if ctx.use_dist:
                 if ctx.rank > 0:
                     dst = dist.get_global_rank(ctx.process_group, ctx.rank - 1)
-                    send_reqs = [
-                        dist.isend(lq_out.contiguous(), dst=dst, group=ctx.process_group, tag=2001),
-                        dist.isend(lp_out.contiguous(), dst=dst, group=ctx.process_group, tag=2002),
-                        dist.isend(lw_out.contiguous(), dst=dst, group=ctx.process_group, tag=2003),
-                    ]
-                    if ctx.sync_param_grads:
-                        for req in send_reqs:
-                            req.wait()
+                    payload = (lw_out,) if mode == "full" else ()
+                    if mode == "low_rank":
+                        payload = _factor_adjoints(lw_out, *ctx.incoming_factors)
+                    _send_boundary(lq_out, lp_out, payload, dst, ctx.process_group, 2001)
                 if ctx.sync_param_grads:
                     for pg in (d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be):
                         dist.all_reduce(pg, op=dist.ReduceOp.SUM, group=ctx.process_group)
 
-            return dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be, None, None, None
+            grads = (dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be)
+            return grads + (None,) * (len(ctx.needs_input_grad) - len(grads))
 
     class DistributedSequenceParallelModule(nn.Module):
         """
@@ -1699,13 +1815,18 @@ if HAS_TORCH:
             seed: int = 2026,
             process_group: Any = None,
             max_history_bytes: Optional[int] = 1 << 30,
+            boundary_mode: str = "auto",
+            boundary_rank: int = 0,
+            fast_weight_update_rate: Optional[float] = None,
+            fast_weight_coupling: Optional[float] = None,
         ):
             super().__init__()
-            _validate_sequence_geometry(d_model, num_groups)
-            if num_ranks < 1:
-                raise ValueError(f"num_ranks must be positive, got {num_ranks}")
-            if max_history_bytes is not None and max_history_bytes <= 0:
-                raise ValueError(f"max_history_bytes must be positive or None, got {max_history_bytes}")
+            config = SequenceParallelAdjointConfig(
+                d_model, num_ranks, num_groups, seed, max_history_bytes, boundary_mode,
+                boundary_rank, fast_weight_update_rate, fast_weight_coupling,
+            )
+            self.boundary_mode = config.effective_mode
+            self.boundary_rank = boundary_rank
             self.d_model = d_model
             self.dh = d_model // 2
             self.num_ranks = int(num_ranks)
@@ -1720,9 +1841,26 @@ if HAS_TORCH:
             self.dt_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.15, 0.25, size=(self.dh,)).astype(np.float32)))
             self.lam_raw = nn.Parameter(torch.from_numpy(rng.normal(0.15, 0.25, size=(self.dh,)).astype(np.float32)))
             self.kappa_raw = nn.Parameter(torch.from_numpy(rng.normal(-0.10, 0.25, size=(self.dh,)).astype(np.float32)))
-            self.oja_eta_raw = nn.Parameter(torch.from_numpy(rng.normal(0.40, 0.25, size=(num_groups,)).astype(np.float32)))
-            self.oja_decay_raw = nn.Parameter(torch.from_numpy(rng.normal(0.20, 0.25, size=(num_groups,)).astype(np.float32)))
-            self.oja_beta_raw = nn.Parameter(torch.from_numpy(rng.normal(0.60, 0.25, size=(num_groups,)).astype(np.float32)))
+            # 未指定时学习更新率和耦合；固定值与停用分支均不加入优化器。
+            for name, loc, fixed in (("oja_eta_raw", 0.40, fast_weight_update_rate),
+                                     ("oja_decay_raw", 0.20, None),
+                                     ("oja_beta_raw", 0.60, fast_weight_coupling)):
+                value = torch.from_numpy(rng.normal(loc, 0.25, size=(num_groups,)).astype(np.float32))
+                if self.boundary_mode == "verlet_only":
+                    self.register_buffer(name, value)
+                elif fixed is None:
+                    self.register_parameter(name, nn.Parameter(value))
+                else:
+                    if name == "oja_eta_raw":
+                        raw = math.log(fixed / (1 - fixed))
+                    else:
+                        v = fixed - EPS_ZPE
+                        raw = v + math.log(-math.expm1(-v))
+                    self.register_buffer(name, value.fill_(raw))
+
+        @classmethod
+        def from_config(cls, config: SequenceParallelAdjointConfig, process_group=None):
+            return cls(**vars(config), process_group=process_group)
 
         def forward(
             self,
@@ -1739,16 +1877,19 @@ if HAS_TORCH:
                     f"Sequence length L={L} must be divisible by num_ranks={self.num_ranks}"
                 )
             local_seq_len = L if use_dist else L // self.num_ranks
-            _check_history_capacity(
-                _history_bytes_for_chunk(x, self.num_groups, local_seq_len),
-                self.max_history_bytes,
-            )
+            if D != self.d_model:
+                raise ValueError(f"Expected d_model={self.d_model}, got {D}")
+            if self.boundary_mode != "verlet_only":
+                _check_history_capacity(
+                    _history_bytes_for_chunk(x, self.num_groups, local_seq_len),
+                    self.max_history_bytes,
+                )
             if use_dist:
                 y_local, q_term, p_term, w_term = DistributedRingP2PChunkAutogradFn.apply(
                     x,
                     self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw,
                     self.oja_eta_raw, self.oja_decay_raw, self.oja_beta_raw,
-                    self.num_groups, pg, sync_param_grads,
+                    self.num_groups, pg, sync_param_grads, self.boundary_mode, self.boundary_rank,
                 )
                 if return_boundaries:
                     return y_local, [(q_term, p_term, w_term)]
@@ -1759,7 +1900,8 @@ if HAS_TORCH:
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
             q_cur = torch.zeros((B, self.dh), device=x.device, dtype=acc_dt)
             p_cur = torch.zeros((B, self.dh), device=x.device, dtype=acc_dt)
-            w_cur = torch.zeros((B, self.num_groups, self.dg, self.dg), device=x.device, dtype=acc_dt)
+            width = 0 if self.boundary_mode == "verlet_only" else self.dg
+            w_cur = torch.zeros((B, self.num_groups, width, width), device=x.device, dtype=acc_dt)
 
             y_chunks = []
             boundaries = []
@@ -1774,6 +1916,8 @@ if HAS_TORCH:
                 y_chunks.append(y_chk)
                 if return_boundaries:
                     boundaries.append((q_cur, p_cur, w_cur))
+                if r + 1 < n_chunks and self.boundary_mode == "low_rank":
+                    w_cur = _LowRankBoundary.apply(w_cur, self.boundary_rank)
 
             y_global = y_chunks[0] if n_chunks == 1 else torch.cat(y_chunks, dim=1)
             if return_boundaries:
@@ -1808,10 +1952,12 @@ if HAS_TORCH:
                     p.grad.copy_(buf)
 else:
     class RingSequenceParallelChunkAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate RingSequenceParallelChunkAutogradFn.")
 
     class DistributedRingP2PChunkAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate DistributedRingP2PChunkAutogradFn.")
 
     class DistributedSequenceParallelModule:
         def __init__(self, *args, **kwargs):

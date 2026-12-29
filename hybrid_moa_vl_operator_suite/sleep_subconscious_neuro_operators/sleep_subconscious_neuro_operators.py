@@ -87,6 +87,7 @@ class SleepSubconsciousConfig:
     gamma_rem: float = 0.50               # Subconscious REM drive coupling coefficient
     eps_glymph: float = 0.10              # Nedergaard glymphatic metabolic noise cutoff scale
     rms_norm_eps: float = 1e-6
+    causal: bool = False
 
 
 @dataclass
@@ -312,11 +313,11 @@ if HAS_TRITON:
             tl.store(GradXWake_ptr + off, dx.to(GradXWake_ptr.dtype.element_ty), mask=mask)
             tl.store(GradMHipp_ptr + off, dm.to(GradMHipp_ptr.dtype.element_ty), mask=mask)
             tl.store(GradZSub_ptr + off, dz.to(GradZSub_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradTheta_ptr + cols, d_theta.to(GradTheta_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradKappa_ptr + cols, d_kappa.to(GradKappa_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradLambdaSHY_ptr + cols, d_lamshy.to(GradLambdaSHY_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlphaSWR_ptr + cols, d_aswr.to(GradAlphaSWR_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradBetaPGO_ptr + cols, d_bpgo.to(GradBetaPGO_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradTheta_ptr + row_id * D_MODEL + cols, d_theta.to(GradTheta_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappa_ptr + row_id * D_MODEL + cols, d_kappa.to(GradKappa_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradLambdaSHY_ptr + row_id * D_MODEL + cols, d_lamshy.to(GradLambdaSHY_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlphaSWR_ptr + row_id * D_MODEL + cols, d_aswr.to(GradAlphaSWR_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradBetaPGO_ptr + row_id * D_MODEL + cols, d_bpgo.to(GradBetaPGO_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def triton_wake_delta_oja_update_kernel(
@@ -352,7 +353,7 @@ if HAS_TRITON:
 
         dm_sq = tl.where(mask, dm * dm, zero_vec)
         block_energy = tl.sum(dm_sq, axis=0)
-        tl.atomic_add(PotEnergy_ptr, block_energy.to(PotEnergy_ptr.dtype.element_ty))
+        tl.store(PotEnergy_ptr + pid, block_energy.to(PotEnergy_ptr.dtype.element_ty))
 
     @triton.jit
     def triton_shy_glymphatic_downscale_kernel(
@@ -396,8 +397,8 @@ if HAS_TRITON:
 
         e_pre = tl.sum(tl.where(mask, m_sq, zero_vec), axis=0)
         e_post = tl.sum(tl.where(mask, m_new * m_new, zero_vec), axis=0)
-        tl.atomic_add(PreEnergy_ptr, e_pre.to(PreEnergy_ptr.dtype.element_ty))
-        tl.atomic_add(PostEnergy_ptr, e_post.to(PostEnergy_ptr.dtype.element_ty))
+        tl.store(PreEnergy_ptr + pid, e_pre.to(PreEnergy_ptr.dtype.element_ty))
+        tl.store(PostEnergy_ptr + pid, e_post.to(PostEnergy_ptr.dtype.element_ty))
 
 else:
     def fused_sleep_subconscious_shy_swr_pgo_fwd_kernel(*args, **kwargs):
@@ -770,6 +771,60 @@ class SleepSubconsciousAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
+
+    def _prefix_pool(query, key, value, anchors, scale):
+        """逐步更新每个锚点的归一化摘要，保留线性步数和稳定的指数范围。"""
+        dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+        logits = torch.einsum("rhd,blhd->blhr", anchors, key).to(dtype) * scale
+        running_max = logits[:, 0].detach()
+        total = torch.zeros_like(running_max)
+        mixed = torch.zeros((*running_max.shape, value.size(-1)), dtype=dtype, device=query.device)
+        outputs = []
+        for t, score in enumerate(logits.unbind(dim=1)):
+            peak = torch.maximum(running_max, score.detach())
+            keep = (running_max - peak).exp()
+            weight = (score - peak).exp()
+            total = keep * total + weight
+            mixed = keep[..., None] * mixed + weight[..., None] * value[:, t, :, None, :]
+            summary = mixed / total[..., None]
+            attention = (query[:, t, :, None, :] * summary).sum(-1) * scale
+            outputs.append((attention.softmax(-1)[..., None] * summary).sum(-2))
+            running_max = peak
+        return torch.stack(outputs, dim=1).to(query.dtype)
+
 
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6):
@@ -890,11 +945,12 @@ if HAS_TORCH:
                 d_xwake = torch.empty_like(x_wake, memory_format=torch.contiguous_format)
                 d_mhipp = torch.empty_like(m_hipp, memory_format=torch.contiguous_format)
                 d_zsub = torch.empty_like(z_sub, memory_format=torch.contiguous_format)
-                d_theta = torch.zeros_like(theta_sleep, dtype=acc_dtype)
-                d_kappa = torch.zeros_like(kappa_vlpo, dtype=acc_dtype)
-                d_lamshy = torch.zeros_like(lambda_shy, dtype=acc_dtype)
-                d_alphaswr = torch.zeros_like(alpha_swr, dtype=acc_dtype)
-                d_betapgo = torch.zeros_like(beta_pgo, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_theta = theta_sleep.new_empty((num_rows, *theta_sleep.shape), dtype=acc_dtype)
+                d_kappa = kappa_vlpo.new_empty((num_rows, *kappa_vlpo.shape), dtype=acc_dtype)
+                d_lamshy = lambda_shy.new_empty((num_rows, *lambda_shy.shape), dtype=acc_dtype)
+                d_alphaswr = alpha_swr.new_empty((num_rows, *alpha_swr.shape), dtype=acc_dtype)
+                d_betapgo = beta_pgo.new_empty((num_rows, *beta_pgo.shape), dtype=acc_dtype)
 
                 fused_sleep_subconscious_shy_swr_pgo_bwd_kernel[grid](
                     grad_out.contiguous(), x_wake, m_hipp, z_sub,
@@ -904,6 +960,11 @@ if HAS_TORCH:
                     D, D_MODEL=D, gamma_rem=ctx.gamma_rem, eps_glymph=ctx.eps_glymph,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_theta = d_theta.sum(dim=0)
+                d_kappa = d_kappa.sum(dim=0)
+                d_lamshy = d_lamshy.sum(dim=0)
+                d_alphaswr = d_alphaswr.sum(dim=0)
+                d_betapgo = d_betapgo.sum(dim=0)
                 return (
                     d_xwake, d_mhipp, d_zsub,
                     d_theta.to(theta_sleep.dtype),
@@ -1029,16 +1090,19 @@ if HAS_TORCH:
             mh_h = m_hipp.view(B, L, H, Dh)
             anc_h = self.dream_anchors.view(self.num_dream_anchors, H, Dh)
             joint_mem = 0.5 * (xw_h + mh_h)
-            attn_pool = F.softmax(
-                torch.einsum("rhd,blhd->bhrl", anc_h, joint_mem) * scale,
-                dim=-1,
-            )
-            z_dream = torch.einsum("bhrl,blhd->bhrd", attn_pool, mh_h)
-            attn_bc = F.softmax(
-                torch.einsum("blhd,bhrd->bhlr", xw_h, z_dream) * scale,
-                dim=-1,
-            )
-            z_sub = torch.einsum("bhlr,bhrd->blhd", attn_bc, z_dream).reshape(B, L, D)
+            if self.config.causal:
+                z_sub = _prefix_pool(xw_h, joint_mem, mh_h, anc_h, scale).reshape(B, L, D)
+            else:
+                attn_pool = F.softmax(
+                    torch.einsum("rhd,blhd->bhrl", anc_h, joint_mem) * scale,
+                    dim=-1,
+                )
+                z_dream = torch.einsum("bhrl,blhd->bhrd", attn_pool, mh_h)
+                attn_bc = F.softmax(
+                    torch.einsum("blhd,bhrd->bhlr", xw_h, z_dream) * scale,
+                    dim=-1,
+                )
+                z_sub = torch.einsum("bhlr,bhrd->blhd", attn_bc, z_dream).reshape(B, L, D)
 
             fused = FusedSleepSubconsciousSHYSWRPGOFunction.apply(
                 x_wake, m_hipp, z_sub,
@@ -1058,11 +1122,11 @@ if HAS_TORCH:
                 w_glymph = 1.0 - (g_sleep * self.config.eps_glymph) / (
                     x_wake.pow(2) + self.config.eps_glymph
                 )
-                diagnostics = {
-                    "mean_vlpo_sleep_gate": float(g_sleep.mean().item()),
-                    "mean_glymphatic_transmission": float(w_glymph.mean().item()),
-                    "subconscious_dream_energy": float(z_sub.pow(2).mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_vlpo_sleep_gate": g_sleep.mean(),
+                    "mean_glymphatic_transmission": w_glymph.mean(),
+                    "subconscious_dream_energy": z_sub.pow(2).mean(),
+                })
             return out, diagnostics
 
 
@@ -1498,15 +1562,15 @@ if HAS_TORCH:
                     device=self.M_fast.device,
                     dtype=acc_dtype,
                 )
-                pot_e = torch.zeros(1, device=self.M_fast.device, dtype=acc_dtype)
                 block_n = min(triton.next_power_of_2(n_elems), 1024)
                 grid = (triton.cdiv(n_elems, block_n),)
+                pot_e = self.M_fast.new_empty(grid, dtype=acc_dtype)
                 triton_wake_delta_oja_update_kernel[grid](
                     m_flat, h_flat, o_flat, scalars, pot_e,
                     n_elems, BLOCK_N=block_n, ACC=tl_acc,
                 )
                 self.M_fast.copy_(m_buf)
-                return float(pot_e.item()), True
+                return float(pot_e.sum().item()), True
 
             dm = eta_fast * hebb_grad - lambda_oja * oja_term
             self.M_fast.add_(dm)
@@ -1536,17 +1600,17 @@ if HAS_TORCH:
                     device=self.M_fast.device,
                     dtype=acc_dtype,
                 )
-                pre_e = torch.zeros(1, device=self.M_fast.device, dtype=acc_dtype)
-                post_e = torch.zeros(1, device=self.M_fast.device, dtype=acc_dtype)
                 block_n = min(triton.next_power_of_2(n_elems), 1024)
                 grid = (triton.cdiv(n_elems, block_n),)
+                post_e = self.M_fast.new_empty(grid, dtype=acc_dtype)
+                pre_e = self.M_fast.new_empty(grid, dtype=acc_dtype)
                 triton_shy_glymphatic_downscale_kernel[grid](
                     m_flat, scalars, pre_e, post_e,
                     n_elems, BLOCK_N=block_n, ACC=tl_acc,
                 )
                 self.M_fast.copy_(m_buf)
                 self.b_fast.mul_(residual_keep)
-                return float(pre_e.item()), float(post_e.item()), True
+                return float(pre_e.sum().item()), float(post_e.sum().item()), True
 
             acc_dtype = torch.float64 if self.M_fast.dtype == torch.float64 else torch.float32
             m_acc = self.M_fast.to(dtype=acc_dtype)

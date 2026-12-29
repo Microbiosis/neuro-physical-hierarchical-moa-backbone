@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -140,7 +141,7 @@ def d_sigmoid_np(x: np.ndarray) -> np.ndarray:
 # ==============================================================================
 # 1. High-Order @triton.jit GPU Megakernels (4 Forward + 4 Zero-Atomic Backward)
 #    Multi-precision (fp64 / fp32 / bf16 / fp16), dynamic shapes (do_not_specialize),
-#    and zero tl.atomic_add (100% bitwise deterministic).
+#    and no atomic reductions (100% bitwise deterministic).
 # ==============================================================================
 @triton.jit
 def _ho_exp(x, FP64: tl.constexpr):
@@ -1739,6 +1740,19 @@ def rk2_midpoint_zpe_wave_sram_tiled_numpy(
 # ==============================================================================
 # 5. Operator IV: DBIRelativisticVerletGaugeOp (DBI 相对论膜应力与洛伦兹磁通算子)
 # ==============================================================================
+def _validate_dbi(x, eps_zpe, **params):
+    if x.ndim != 3 or x.shape[-1] <= 0 or x.shape[-1] % 2:
+        raise ValueError("DBI input requires shape (B, L, D) with positive even width D")
+    if not math.isfinite(eps_zpe) or eps_zpe < 0:
+        raise ValueError("eps_zpe must be finite and non-negative")
+    width = x.shape[-1] // 2
+    for name, value in params.items():
+        if np.shape(value) != (width,):
+            raise ValueError(f"Parameter '{name}' must have shape ({width},), got {tuple(np.shape(value))}")
+        if HAS_TORCH and isinstance(x, torch.Tensor) and value.device != x.device:
+            raise ValueError(f"Parameter '{name}' must be on {x.device}")
+
+
 def dbi_gauge_membrane_forward_numpy(
     x: np.ndarray,
     tau_raw: np.ndarray,
@@ -1749,8 +1763,9 @@ def dbi_gauge_membrane_forward_numpy(
     eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     x64 = np.asarray(x, dtype=np.float64)
-    B, L, D = x64.shape
-    Dg = D // 2
+    _validate_dbi(x64, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                  mu_mem=mu_mem, a_gauge=a_gauge)
+    Dg = x64.shape[-1] // 2
     x1 = x64[:, :, :Dg]
     x2 = x64[:, :, Dg:]
 
@@ -1777,6 +1792,7 @@ def dbi_gauge_membrane_forward_numpy(
 
     y = np.concatenate([d_dbi * m1, d_dbi * m2], axis=-1)
     cache = {
+        "eps_zpe": eps_zpe,
         "x1": x1,
         "x2": x2,
         "d1": d1,
@@ -1806,7 +1822,9 @@ def dbi_gauge_membrane_backward_numpy(
     dy64 = np.asarray(dy, dtype=np.float64)
     x1 = cache["x1"]
     x2 = cache["x2"]
-    Dg = x1.shape[-1]
+    B, L, Dg = x1.shape
+    if dy64.shape != (B, L, 2 * Dg):
+        raise ValueError(f"dy shape {dy64.shape} does not match {(B, L, 2 * Dg)}")
     dy1 = dy64[:, :, :Dg]
     dy2 = dy64[:, :, Dg:]
 
@@ -1866,7 +1884,10 @@ def dbi_gauge_membrane_sram_tiled_numpy(
     mu_mem: np.ndarray,
     a_gauge: np.ndarray,
     block_dg: int = 2,
+    eps_zpe: float = EPS_ZPE,
 ) -> np.ndarray:
+    _validate_dbi(x, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                  mu_mem=mu_mem, a_gauge=a_gauge)
     B, L, D = x.shape
     Dg = D // 2
     x1_2d = x[:, :, :Dg].reshape(-1, Dg)
@@ -1882,8 +1903,8 @@ def dbi_gauge_membrane_sram_tiled_numpy(
             d1_idx = min(d0 + block_dg, Dg)
             c1 = x1_2d[pid_bl, d0:d1_idx]
             c2 = x2_2d[pid_bl, d0:d1_idx]
-            tau_c = softplus_pos_np(tau_raw[d0:d1_idx])
-            beta_c = softplus_pos_np(beta_raw[d0:d1_idx])
+            tau_c = softplus_pos_np(tau_raw[d0:d1_idx], eps=eps_zpe)
+            beta_c = softplus_pos_np(beta_raw[d0:d1_idx], eps=eps_zpe)
             chi_c = sigmoid_np(chi_raw[d0:d1_idx])
             mu_c = mu_mem[d0:d1_idx]
             ag_c = a_gauge[d0:d1_idx]
@@ -2298,9 +2319,9 @@ if HAS_TORCH:
             a_gauge: torch.Tensor,
             eps_zpe: float = EPS_ZPE,
         ) -> torch.Tensor:
+            _validate_dbi(x, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                          mu_mem=mu_mem, a_gauge=a_gauge)
             D = x.shape[-1]
-            if D % 2 != 0:
-                raise ValueError(f"Channel dimension D={D} must be even.")
             Dg = D // 2
             n_tokens = x.numel() // D if D > 0 else 0
             ctx.eps_zpe = float(eps_zpe)
@@ -2473,8 +2494,9 @@ if HAS_TORCH:
 
 
     class DBIRelativisticVerletGaugeModule(nn.Module):
-        def __init__(self, d_model: int, seed: int = 404):
+        def __init__(self, d_model: int, seed: int = 404, eps_zpe: float = EPS_ZPE):
             super().__init__()
+            self.eps_zpe = eps_zpe
             self.d_model = d_model
             self.dg = d_model // 2
             rng = np.random.default_rng(seed)
@@ -2486,7 +2508,7 @@ if HAS_TORCH:
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return DBIRelativisticVerletGaugeAutogradFn.apply(
-                x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, EPS_ZPE
+                x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, self.eps_zpe
             )
 
 
@@ -2518,16 +2540,20 @@ if HAS_TORCH:
             return y_tot, {"verlet": y_v, "cn": y_c, "rk2": y_r, "dbi": y_d}
 else:
     class StormerVerletSymplecticAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate StormerVerletSymplecticAutogradFn.")
 
     class CrankNicolsonIMEX2DAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate CrankNicolsonIMEX2DAutogradFn.")
 
     class RungeKuttaMidpointZPEWaveAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate RungeKuttaMidpointZPEWaveAutogradFn.")
 
     class DBIRelativisticVerletGaugeAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate DBIRelativisticVerletGaugeAutogradFn.")
 
     class StormerVerletSymplecticModule:
         def __init__(self, *args, **kwargs):
@@ -2553,12 +2579,34 @@ else:
 # ==============================================================================
 # 6. Modular High-Order Operator Classes & Unified Megakernel Layer
 # ==============================================================================
+class _NumpyContexts:
+    """普通前向按后进先出配对，显式上下文由调用方持有，可跨调用重用。"""
+
+    def __init__(self):
+        self._contexts = deque(maxlen=8)
+        self._last_cache = None
+
+    def _remember(self, ctx):
+        self._contexts.append(ctx)
+        self._last_cache = ctx  # 兼容检查点轨迹诊断
+
+    def _context(self, dy, ctx):
+        if ctx is None and not self._contexts:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._contexts[-1] if ctx is None else ctx
+        if np.shape(dy) != cache["output_shape"]:
+            raise ValueError(f"dy shape {np.shape(dy)} does not match output shape {cache['output_shape']}")
+        if ctx is None:
+            self._contexts.pop()
+        return cache
+
+
 def _snapshot_numpy_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
     """Snapshot NumPy arrays in a forward cache so caller buffer reuse cannot alter backward()."""
     return {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in cache.items()}
 
 
-class StormerVerletSymplecticMegakernelOp:
+class StormerVerletSymplecticMegakernelOp(_NumpyContexts):
     """2nd-Order Symplectic Störmer-Verlet (Kick-Drift-Kick) Operator."""
 
     def __init__(self, d_model: int, seed: int = 101):
@@ -2570,7 +2618,7 @@ class StormerVerletSymplecticMegakernelOp:
         self.dt_raw = rng.normal(-0.2, 0.25, size=(self.dh,)).astype(np.float64)
         self.lam_raw = rng.normal(0.15, 0.25, size=(self.dh,)).astype(np.float64)
         self.kappa_raw = rng.normal(-0.1, 0.25, size=(self.dh,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2601,7 +2649,7 @@ class StormerVerletSymplecticMegakernelOp:
             x, self.omega_raw, self.gamma_raw, self.dt_raw, self.lam_raw, self.kappa_raw
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2615,7 +2663,8 @@ class StormerVerletSymplecticMegakernelOp:
                 torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype),
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2623,9 +2672,7 @@ class StormerVerletSymplecticMegakernelOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_gam, d_dt, d_lam, d_kap = stormer_verlet_symplectic_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -2636,7 +2683,7 @@ class StormerVerletSymplecticMegakernelOp:
         }
 
 
-class CrankNicolsonIMEX2DMegakernelOp:
+class CrankNicolsonIMEX2DMegakernelOp(_NumpyContexts):
     """2nd-Order Unconditionally A-Stable Crank-Nicolson IMEX 2D PDE Operator."""
 
     def __init__(self, d_model: int, seed: int = 202):
@@ -2650,7 +2697,7 @@ class CrankNicolsonIMEX2DMegakernelOp:
         self.eps_raw = rng.normal(0.55, 0.2, size=(self.dr,)).astype(np.float64)
         self.b_raw = rng.normal(0.40, 0.2, size=(self.dr,)).astype(np.float64)
         self.kappa_raw = rng.normal(0.15, 0.25, size=(self.dr,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2692,7 +2739,7 @@ class CrankNicolsonIMEX2DMegakernelOp:
             self.kappa_raw,
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2708,7 +2755,8 @@ class CrankNicolsonIMEX2DMegakernelOp:
                 torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype),
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2716,9 +2764,7 @@ class CrankNicolsonIMEX2DMegakernelOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_du, d_dv, d_dt, d_mu, d_eps, d_b, d_kap = crank_nicolson_imex_2d_backward_numpy(dy, cache)
         return dx, {
             "du_raw": d_du,
@@ -2731,7 +2777,7 @@ class CrankNicolsonIMEX2DMegakernelOp:
         }
 
 
-class RungeKuttaMidpointZPEWaveOp:
+class RungeKuttaMidpointZPEWaveOp(_NumpyContexts):
     """2nd-Order Explicit Midpoint RK2 Quantum ZPE Tunneling Wave-Packet Operator."""
 
     def __init__(self, d_model: int, seed: int = 303):
@@ -2741,7 +2787,7 @@ class RungeKuttaMidpointZPEWaveOp:
         self.m_gap_raw = rng.normal(-0.1, 0.3, size=(d_model,)).astype(np.float64)
         self.alpha_raw = rng.normal(0.2, 0.3, size=(d_model,)).astype(np.float64)
         self.h_rk_raw = rng.normal(0.3, 0.25, size=(d_model,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2770,7 +2816,7 @@ class RungeKuttaMidpointZPEWaveOp:
             x, self.omega_raw, self.m_gap_raw, self.alpha_raw, self.h_rk_raw
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2783,7 +2829,8 @@ class RungeKuttaMidpointZPEWaveOp:
                 torch.as_tensor(self.h_rk_raw, device=x.device, dtype=x.dtype),
                 EPS_ZPE,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2791,9 +2838,7 @@ class RungeKuttaMidpointZPEWaveOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_mg, d_al, d_hrk = rk2_midpoint_zpe_wave_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -2803,7 +2848,7 @@ class RungeKuttaMidpointZPEWaveOp:
         }
 
 
-class DBIRelativisticVerletGaugeOp:
+class DBIRelativisticVerletGaugeOp(_NumpyContexts):
     """Dirac-Born-Infeld Relativistic Membrane Tension & Gauge Lorentz Flux Operator.
 
     Note: 独立单文件镜像实现（与 ``physical_wave_dynamics_operators.DBIGaugeMembraneDampingOp``
@@ -2811,7 +2856,8 @@ class DBIRelativisticVerletGaugeOp:
     遵循零兄弟依赖隔离约束；并发调用请使用 ``forward_with_context``）。
     """
 
-    def __init__(self, d_model: int, seed: int = 404):
+    def __init__(self, d_model: int, seed: int = 404, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         if d_model % 2 != 0:
             raise ValueError("d_model must be even.")
         self.d_model = d_model
@@ -2822,7 +2868,7 @@ class DBIRelativisticVerletGaugeOp:
         self.chi_raw = rng.normal(0.1, 0.25, size=(self.dg,)).astype(np.float64)
         self.mu_mem = rng.normal(0.2, 0.25, size=(self.dg,)).astype(np.float64)
         self.a_gauge = rng.normal(-0.25, 0.25, size=(self.dg,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2837,7 +2883,7 @@ class DBIRelativisticVerletGaugeOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = DBIRelativisticVerletGaugeModule(self.d_model).to(dtype=dt)
+        mod = DBIRelativisticVerletGaugeModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.tau_raw.copy_(torch.from_numpy(self.tau_raw).to(dtype=dt))
             mod.beta_raw.copy_(torch.from_numpy(self.beta_raw).to(dtype=dt))
@@ -2850,10 +2896,10 @@ class DBIRelativisticVerletGaugeOp:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = dbi_gauge_membrane_forward_numpy(
-            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
+            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, eps_zpe=self.eps_zpe
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2865,9 +2911,10 @@ class DBIRelativisticVerletGaugeOp:
                 torch.as_tensor(self.chi_raw, device=x.device, dtype=x.dtype),
                 torch.as_tensor(self.mu_mem, device=x.device, dtype=x.dtype),
                 torch.as_tensor(self.a_gauge, device=x.device, dtype=x.dtype),
-                EPS_ZPE,
+                self.eps_zpe,
             )
-        y, _ = self.forward_with_context(x)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2875,9 +2922,7 @@ class DBIRelativisticVerletGaugeOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, cache)
         return dx, {
             "tau_raw": d_tau,
@@ -2888,7 +2933,7 @@ class DBIRelativisticVerletGaugeOp:
         }
 
 
-class UnifiedHighOrderPhysicsMegakernelLayer:
+class UnifiedHighOrderPhysicsMegakernelLayer(_NumpyContexts):
     """Multi-Stage High-Order Physical Dynamics Layer with Learnable Stage Gates."""
 
     def __init__(self, d_model: int = 8):
@@ -2903,7 +2948,7 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
         self.gate_rk2 = np.array(0.50, dtype=np.float64)
         self.gate_dbi = np.array(0.45, dtype=np.float64)
         self._outs: Dict[str, np.ndarray] = {}
-        self._backward_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "UnifiedHighOrderPhysicsMegakernelModule":
         if not HAS_TORCH:
@@ -2924,6 +2969,14 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
     def forward(self, x: Any) -> Tuple[Any, Dict[str, Any]]:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return self.to_torch(device=x.device, dtype=x.dtype)(x)
+        y, diag, ctx = self.forward_with_context(x)
+        self._remember(ctx)
+        self._outs = {k: v.copy() for k, v in diag.items()}
+        return y, diag
+
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs")
         x64 = np.asarray(x, dtype=np.float64)
         y_verlet, ctx_v = self.op_verlet.forward_with_context(x64)
         y_cn, ctx_c = self.op_cn.forward_with_context(x64)
@@ -2941,7 +2994,8 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
         gd = sigmoid_np(gate_dbi_raw)
 
         y_total = x64 + gv * y_verlet + gc * y_cn + gr * y_rk2 + gd * y_dbi
-        self._backward_cache = {
+        ctx = {
+            "output_shape": y_total.shape,
             "verlet": y_verlet.copy(),
             "cn": y_cn.copy(),
             "rk2": y_rk2.copy(),
@@ -2965,13 +3019,12 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
             "rk2": y_rk2.copy(),
             "dbi": y_dbi.copy(),
         }
-        self._outs = {k: v.copy() for k, v in public_outs.items()}
-        return y_total, public_outs
+        return y_total, public_outs, ctx
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
-        cache = self._backward_cache
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward().")
+    def backward(
+        self, dy: np.ndarray, ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        cache = self._context(dy, ctx)
         dy64 = np.asarray(dy, dtype=np.float64)
         gv = cache["gv"]
         gc = cache["gc"]

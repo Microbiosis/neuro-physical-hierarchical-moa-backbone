@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuro-physical-hierarchical-moa-backbone"
+version = "0.1.0"
+description = "Neuro-physical hierarchical Mixture-of-Attention operator suite with PyTorch/Triton kernels and pure NumPy references."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.1",
+]
+triton = [
+    "torch>=2.1",
+    "triton>=2.1",
+]
+numba = [
+    "numba>=0.58",
+]
+viz = [
+    "matplotlib>=3.7",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hybrid_moa_vl_operator_suite*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

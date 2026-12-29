@@ -684,6 +684,55 @@ def compare_snn_lnn_geometry_np(
 
 if HAS_TORCH:
 
+    def _metric_check(condition, message):
+        if condition.is_cuda:
+            torch._assert_async(condition, message)
+        elif not condition:
+            raise ValueError(message)
+
+
+    def common_subspace_spectral_ratio_torch(g1, g2, rank_tol=1e-12):
+        """在两个半正定度量的联合支撑上白化，忽略仅单侧支持的方向。"""
+        if not math.isfinite(rank_tol) or rank_tol <= 0:
+            raise ValueError("rank_tol 必须为正且有限")
+        if g1.shape != g2.shape or g1.ndim != 2 or g1.shape[0] != g1.shape[1] or not g1.numel():
+            raise ValueError("两个度量须为同阶非空方阵")
+        ranks = []
+        a, b = (0.5 * (g.double() + g.double().mT) for g in (g1, g2))
+        for g in (a, b):
+            eig = torch.linalg.eigvalsh(g)
+            cutoff = eig[-1] * rank_tol
+            _metric_check((eig[0] >= -cutoff) & (eig[-1] > 0), "度量必须半正定且非零")
+            ranks.append((eig > cutoff).sum())
+        vals, basis = torch.linalg.eigh(a + b)
+        keep = vals > vals[-1] * rank_tol
+        weights = torch.where(keep, vals, 1.).rsqrt() * keep
+        white = basis * weights
+        projected = white.mT @ a @ white
+        mu = torch.linalg.eigvalsh((projected + projected.mT) * .5)
+        shared = (mu > rank_tol) & (mu < 1 - rank_tol)
+        _metric_check(shared.any(), "度量没有共同非退化子空间")
+        interior = torch.where(shared, mu, 0.5)
+        ratios = interior / (1 - interior)
+        low = ratios.masked_fill(~shared, torch.inf).amin()
+        high = ratios.masked_fill(~shared, 0.).amax()
+        return 1 - (low / high).clamp(0, 1).sqrt(), shared.sum(), (ranks[0] - ranks[1]).abs()
+
+
+    def metric_similarity_analysis_torch(g1, g2):
+        """对一批正定拉回度量计算广义谱比，保留对输入和参数的梯度。"""
+        a, b = g1.double(), g2.double()
+        lower, info = torch.linalg.cholesky_ex(b)
+        _metric_check((info == 0).all(), "第二个度量非正定，请设置 spd_ridge")
+        left = torch.linalg.solve_triangular(lower, a, upper=False)
+        whitened = torch.linalg.solve_triangular(lower, left.mT, upper=False).mT
+        eig = torch.linalg.eigvalsh((whitened + whitened.mT) * .5)
+        _metric_check((eig[..., 0] > 0).all(), "第一个度量非正定，请设置 spd_ridge")
+        distances = 1 - (eig[..., 0] / eig[..., -1]).clamp(0, 1).sqrt()
+        mean = distances.mean()
+        return {"msa_distance": mean, "msa_similarity": 1 - mean, "pointwise_distances": distances}
+
+
     class PullbackMSADiagnostic(nn.Module):
         """Autograd pullback-metric MSA diagnostic module for PyTorch operators."""
 
@@ -702,7 +751,7 @@ if HAS_TORCH:
             """Compute exact autograd pullback metric ``J(p)^T J(p)``."""
             if point.is_complex() or not point.is_floating_point() or not point.numel():
                 raise ValueError("拉回度量的定义域应为非空实浮点向量。")
-            p = point.detach().reshape(-1).requires_grad_(True)
+            p = point.reshape(-1)
 
             def coordinates(x: torch.Tensor) -> torch.Tensor:
                 y = fn(x)
@@ -711,8 +760,13 @@ if HAS_TORCH:
                     y = torch.view_as_real(y.resolve_conj())
                 return y.reshape(-1)
 
-            jac = torch.autograd.functional.jacobian(coordinates, p, vectorize=True)
-            gram = jac.T @ jac
+            jac = torch.autograd.functional.jacobian(
+                coordinates, p, vectorize=True, create_graph=torch.is_grad_enabled()
+            )
+            with torch.autocast(point.device.type, enabled=False):
+                if jac.dtype in (torch.float16, torch.bfloat16):
+                    jac = jac.float()
+                gram = jac.T @ jac
             gram = 0.5 * (gram + gram.T)
             if self.spd_ridge > 0.0:
                 eye = torch.eye(gram.shape[0], device=gram.device, dtype=gram.dtype)
@@ -728,27 +782,6 @@ if HAS_TORCH:
             """Compute mean Spectral Ratio MSA distance over ``points (K, m)``."""
             if points.ndim != 2 or points.shape[0] == 0:
                 raise ValueError("points must be a non-empty 2D array of shape (K, m).")
-            dists: list[float] = []
-            for idx in range(points.shape[0]):
-                g1 = (
-                    self.pullback_metric(fn1, points[idx])
-                    .detach()
-                    .to(dtype=torch.float64)
-                    .cpu()
-                    .numpy()
-                )
-                g2 = (
-                    self.pullback_metric(fn2, points[idx])
-                    .detach()
-                    .to(dtype=torch.float64)
-                    .cpu()
-                    .numpy()
-                )
-                d_sr, _, _ = spectral_ratio_distance_np(g1, g2, ridge=0.0)
-                dists.append(d_sr)
-            mean_d = float(np.mean(dists))
-            return {
-                "msa_distance": mean_d,
-                "msa_similarity": 1.0 - mean_d,
-                "pointwise_distances": np.asarray(dists, dtype=np.float64),
-            }
+            def batch(fn):
+                return torch.stack([self.pullback_metric(fn, point) for point in points])
+            return metric_similarity_analysis_torch(batch(fn1), batch(fn2))

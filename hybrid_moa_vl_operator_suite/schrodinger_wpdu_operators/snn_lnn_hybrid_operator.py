@@ -116,6 +116,13 @@ class SNNLNNHybridOutput:
     doubly_stochastic_error: float
     energy_ratio: float
 
+    def __getattribute__(self, name):
+        # 保留公开诊断值的标量接口，在实际读取时再取回设备值。
+        value = super().__getattribute__(name)
+        if HAS_TORCH and torch.is_tensor(value) and value.ndim == 0 and not value.requires_grad:
+            return value.item()
+        return value
+
 
 # ---------------------------------------------------------------------------
 # Pure NumPy exact reference implementation (1-to-1 with Lean 4 theorems)
@@ -663,19 +670,19 @@ if HAS_TORCH:
                 outputs.append(value * scale.to(value.dtype))
                 remaining = (available - cost).clamp_min(0)
             fused = torch.stack(outputs, dim=1)
-            e_out = float(fused.detach().to(energy_dtype).square().sum().item())
-            e_ref = float(x.detach().to(energy_dtype).square().sum().item())
+            e_out = fused.detach().to(energy_dtype).square().sum()
+            e_ref = x.detach().to(energy_dtype).square().sum()
             return SNNLNNHybridOutput(
                 output=fused,
                 lnn_states=h_seq,
                 snn_membranes=v_seq,
                 event_gates=g_seq,
-                tau_eff_mean=torch.stack(tau_vals).mean().item(),
-                active_event_rate=float(g_seq.mean().detach().item()),
-                max_attractor_abs=float(h_seq.abs().max().detach().item()),
-                max_membrane_abs=float(v_seq.abs().max().detach().item()),
+                tau_eff_mean=torch.stack(tau_vals).mean(),
+                active_event_rate=g_seq.mean().detach(),
+                max_attractor_abs=h_seq.abs().max().detach(),
+                max_membrane_abs=v_seq.abs().max().detach(),
                 doubly_stochastic_error=ds_error,
-                energy_ratio=e_out / e_ref if e_ref > 0.0 else 0.0,
+                energy_ratio=e_out / torch.where(e_ref > 0, e_ref, 1.),
             )
 
     class SNNLNNHybridStack(nn.Module):

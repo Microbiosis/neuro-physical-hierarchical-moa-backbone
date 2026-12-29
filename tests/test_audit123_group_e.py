@@ -476,3 +476,60 @@ def test_item_084_cross_modal_and_riemannian_unused_config_fields_wired() -> Non
     )
     assert "lnn_vs_hybrid_input_time_msa_dist" in report
     assert 0.0 <= report["lnn_vs_hybrid_input_time_msa_dist"] <= 1.0
+
+
+def test_followup_03_complex_format_half_bf16_and_autocast() -> None:
+    """complex_format='complex' promotes fp16/bf16 and complex32 safely."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for dt in (torch.float16, torch.bfloat16):
+        cfg = wpdu.SchrodingerWPDUConfig(d_model=8, complex_format="complex")
+        if dev == "cuda":
+            m_amp = wpdu.SchrodingerWPDUBlock(cfg).to(dev)
+            x_amp = torch.randn(2, 4, 8, device=dev, dtype=torch.float32, requires_grad=True)
+            with torch.autocast("cuda", dtype=dt):
+                out_amp = m_amp(x_amp)
+            out_amp.y.float().sum().backward()
+            assert out_amp.psi.dtype == torch.complex64
+            assert torch.isfinite(out_amp.y).all() and torch.isfinite(x_amp.grad).all()
+
+        m_dir = wpdu.SchrodingerWPDUBlock(cfg).to(device=dev, dtype=dt)
+        x_dir = torch.randn(2, 4, 8, device=dev, dtype=dt, requires_grad=True)
+        out_dir = m_dir(x_dir)
+        out_dir.y.float().sum().backward()
+        assert out_dir.y.dtype == dt and out_dir.psi.dtype == torch.complex64
+        assert torch.isfinite(out_dir.y).all() and torch.isfinite(x_dir.grad).all()
+
+    if dev == "cuda":
+        import warnings
+
+        c = wpdu.CayleyUnitaryLinear(4, complex_format="complex").to(dev)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            half = torch.randn(2, 4, device=dev, dtype=torch.float16)
+            psi_c32 = torch.complex(half, half)
+            out_c32 = c(psi_c32)
+            assert out_c32.dtype == torch.complex32
+            rot = wpdu._phase_rotate_wave(
+                psi_c32.unsqueeze(1),
+                torch.zeros(2, 1, 4, device=dev, dtype=torch.float16),
+                "complex",
+            )
+            fk = wpdu._fft_ortho_wave(rot, "complex", "1d")
+            fi = wpdu._ifft_ortho_wave(fk, "complex", "1d")
+            assert rot.dtype == torch.complex32 and fk.dtype == torch.complex32 and fi.dtype == torch.complex32
+
+
+def test_followup_11_wpdu_subpackage_exports_all_blocks() -> None:
+    """WPDU subpackage __all__ exports all 4 torch block classes."""
+    from hybrid_moa_vl_operator_suite import schrodinger_wpdu_operators as pkg
+
+    expected = (
+        "CompositionalSynergyBlock",
+        "HybridInterleavedBlock",
+        "PullbackMSADiagnostic",
+        "SNNLNNHybridBlock",
+    )
+    for name in expected:
+        assert name in pkg.__all__
+        cls = getattr(pkg, name)
+        assert isinstance(cls, type)

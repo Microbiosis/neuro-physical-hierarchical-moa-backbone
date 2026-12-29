@@ -15,7 +15,7 @@ Core Engineering Pillars:
   - Positive / Bounded Parameter Reparameterization:
       kappa_eff = softplus(kappa_raw) + 1e-4 > 0,  alpha_eff = sigmoid(alpha_raw) in (0, 1)
   - 8 Native @triton.jit GPU Kernels (4 Forward + 4 Analytical/Adjoint Backward) with
-      On-Chip SRAM Register Persistence and tl.atomic_add Full-Parameter Gradients
+      On-Chip SRAM Register Persistence and Deterministic Full-Parameter Gradients
   - Custom PyTorch torch.autograd.Function & nn.Module Wrappers + Deterministic
       Double-Precision NumPy Analytical & SRAM-Tiled Engines
   - Triple Bit-Level Equivalence (< 1e-14) & Central Finite-Difference Gradcheck (< 1e-8)
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -144,7 +145,7 @@ def d_sigmoid_np(x: np.ndarray) -> np.ndarray:
 # ==============================================================================
 # 1. Complete @triton.jit GPU Kernels (4 Forward + 4 Zero-Atomic Adjoint Backward)
 #    Multi-precision (fp64 / fp32 / bf16 / fp16), dynamic shapes (do_not_specialize),
-#    and zero tl.atomic_add (100% bitwise deterministic).
+#    and no atomic reductions (100% bitwise deterministic).
 # ==============================================================================
 @triton.jit
 def _tl_exp(x, FP64: tl.constexpr):
@@ -248,7 +249,7 @@ def schwinger_zpe_wave_bwd_kernel(
     """
     Stage 0: Zero-Atomic Deterministic Analytical Backward Kernel.
     Uses grid-stride 2D tiles [BLOCK_M, BLOCK_D] with in-register parameter
-    reduction and coalesced partial stores [NUM_CTAS, D] (zero tl.atomic_add).
+    reduction and coalesced partial stores [NUM_CTAS, D] (no atomic reductions).
     Grid: (NUM_CTAS, triton.cdiv(D, BLOCK_D))
     """
     pid_c = tl.program_id(0)
@@ -634,7 +635,7 @@ def reaction_diffusion_2d_adjoint_bwd_kernel(
     """
     Stage II: Zero-Atomic Self-Adjoint 4-Neighbor Spatial Stencil Backward Kernel.
     Accumulates all 6 parameter gradients in SRAM registers across assigned lattice
-    sites and stores deterministic partials [NUM_CTAS, Dr] (zero tl.atomic_add).
+    sites and stores deterministic partials [NUM_CTAS, Dr] (no atomic reductions).
     Grid: (NUM_CTAS, triton.cdiv(Dr, BLOCK_DR))
     """
     pid_c = tl.program_id(0)
@@ -846,7 +847,7 @@ def dbi_gauge_membrane_damping_bwd_kernel(
     """
     Stage VI: Zero-Atomic Deterministic Analytical Backward Kernel for DBI Membrane & Gauge Flux.
     Uses grid-stride 2D tiles [BLOCK_M, BLOCK_DG] with in-register reduction and
-    coalesced partial stores [NUM_CTAS, Dg] (zero tl.atomic_add).
+    coalesced partial stores [NUM_CTAS, Dg] (no atomic reductions).
     Grid: (NUM_CTAS, triton.cdiv(Dg, BLOCK_DG))
     """
     pid_c = tl.program_id(0)
@@ -1516,6 +1517,19 @@ def reaction_diffusion_2d_sram_tiled_numpy(
 # ==============================================================================
 # 5. Operator IV: DBIGaugeMembraneDampingOp (DBI 相对论膜张力与规范场磁通算子)
 # ==============================================================================
+def _validate_dbi(x, eps_zpe, **params):
+    if x.ndim != 3 or x.shape[-1] <= 0 or x.shape[-1] % 2:
+        raise ValueError("DBI input requires shape (B, L, D) with positive even width D")
+    if not math.isfinite(eps_zpe) or eps_zpe < 0:
+        raise ValueError("eps_zpe must be finite and non-negative")
+    width = x.shape[-1] // 2
+    for name, value in params.items():
+        if np.shape(value) != (width,):
+            raise ValueError(f"Parameter '{name}' must have shape ({width},), got {tuple(np.shape(value))}")
+        if HAS_TORCH and isinstance(x, torch.Tensor) and value.device != x.device:
+            raise ValueError(f"Parameter '{name}' must be on {x.device}")
+
+
 def dbi_gauge_membrane_forward_numpy(
     x: np.ndarray,
     tau_raw: np.ndarray,
@@ -1530,11 +1544,9 @@ def dbi_gauge_membrane_forward_numpy(
     Gauge Field Strength Flux Bounded Damping Envelope.
     """
     x64 = np.asarray(x, dtype=np.float64)
-    B, L, D = x64.shape
-    if D % 2 != 0:
-        raise ValueError(f"Channel dimension D={D} must be even for gauge doublet splitting.")
-    Dg = D // 2
-
+    _validate_dbi(x64, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                  mu_mem=mu_mem, a_gauge=a_gauge)
+    Dg = x64.shape[-1] // 2
     x1 = x64[:, :, :Dg]
     x2 = x64[:, :, Dg:]
 
@@ -1564,6 +1576,7 @@ def dbi_gauge_membrane_forward_numpy(
     y = np.concatenate([y1, y2], axis=-1)
 
     cache = {
+        "eps_zpe": eps_zpe,
         "x1": x1,
         "x2": x2,
         "d1": d1,
@@ -1595,6 +1608,8 @@ def dbi_gauge_membrane_backward_numpy(
     x1 = cache["x1"]
     x2 = cache["x2"]
     B, L, Dg = x1.shape
+    if dy64.shape != (B, L, 2 * Dg):
+        raise ValueError(f"dy shape {dy64.shape} does not match {(B, L, 2 * Dg)}")
 
     dy1 = dy64[:, :, :Dg]
     dy2 = dy64[:, :, Dg:]
@@ -1661,8 +1676,11 @@ def dbi_gauge_membrane_sram_tiled_numpy(
     mu_mem: np.ndarray,
     a_gauge: np.ndarray,
     block_dg: int = 8,
+    eps_zpe: float = EPS_ZPE,
 ) -> np.ndarray:
     """SRAM Block-Tiled Execution mirroring `dbi_gauge_membrane_damping_fwd_kernel`."""
+    _validate_dbi(x, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                  mu_mem=mu_mem, a_gauge=a_gauge)
     B, L, D = x.shape
     Dg = D // 2
     x1_2d = x[:, :, :Dg].reshape(-1, Dg)
@@ -1679,8 +1697,8 @@ def dbi_gauge_membrane_sram_tiled_numpy(
             c1 = x1_2d[pid_bl, d0:d1_idx]
             c2 = x2_2d[pid_bl, d0:d1_idx]
 
-            tau_c = softplus_pos_np(tau_raw[d0:d1_idx])
-            beta_c = softplus_pos_np(beta_raw[d0:d1_idx])
+            tau_c = softplus_pos_np(tau_raw[d0:d1_idx], eps=eps_zpe)
+            beta_c = softplus_pos_np(beta_raw[d0:d1_idx], eps=eps_zpe)
             chi_c = sigmoid_np(chi_raw[d0:d1_idx])
             mu_c = mu_mem[d0:d1_idx]
             ag_c = a_gauge[d0:d1_idx]
@@ -2079,10 +2097,9 @@ if HAS_TORCH:
             a_gauge: torch.Tensor,
             eps_zpe: float = EPS_ZPE,
         ) -> torch.Tensor:
-            orig_shape = x.shape
-            D = orig_shape[-1]
-            if D % 2 != 0:
-                raise ValueError(f"Channel dimension D={D} must be even for gauge doublet splitting.")
+            _validate_dbi(x, eps_zpe, tau_raw=tau_raw, beta_raw=beta_raw, chi_raw=chi_raw,
+                          mu_mem=mu_mem, a_gauge=a_gauge)
+            D = x.shape[-1]
             Dg = D // 2
             n_tokens = x.numel() // D if D > 0 else 0
             ctx.eps_zpe = float(eps_zpe)
@@ -2303,7 +2320,11 @@ if HAS_TORCH:
             self.hamiltonian_symplectic_gate = nn.Parameter(torch.tensor(0.35, dtype=torch.float32))
             self.reaction_diffusion_gate = nn.Parameter(torch.tensor(0.25, dtype=torch.float32))
             self.dbi_membrane_gate = nn.Parameter(torch.tensor(0.55, dtype=torch.float32))
-            self.kappa_shut_raw = nn.Parameter(torch.tensor(-0.2, dtype=torch.float32))
+            kappa = torch.tensor(-0.2, dtype=torch.float32)
+            if config.enable_shutdown_gate:
+                self.kappa_shut_raw = nn.Parameter(kappa)
+            else:
+                self.register_buffer("kappa_shut_raw", kappa)
 
         def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
             y_total = x
@@ -2325,27 +2346,29 @@ if HAS_TORCH:
                 y_total = y_total + torch.sigmoid(self.dbi_membrane_gate).to(x.dtype) * out_dbi
                 stages["dbi"] = out_dbi
 
-            # Diagnostic-only global shutdown gate: intentionally excluded from y_total,
-            # so kappa_shut_raw receives zero gradient from the main forward output.
-            # Attach an explicit auxiliary loss to stages["g_shut_tensor"] if training it,
-            # or exclude kappa_shut_raw from the main optimizer parameter groups.
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
             kappa_d = torch.nn.functional.softplus(self.kappa_shut_raw.to(acc_dt)) + self.config.eps_zpe
-            e_ex = (x.to(acc_dt) ** 2).mean(dim=tuple(range(x.ndim)), keepdim=True)
+            e_ex = (x.to(acc_dt) ** 2).sum(dim=tuple(range(x.ndim)), keepdim=True) / max(x.numel(), 1)
             stages["g_shut_tensor"] = torch.sigmoid(-kappa_d * e_ex).to(x.dtype)
+            if self.config.enable_shutdown_gate:
+                y_total = x + stages["g_shut_tensor"] * (y_total - x)
             return y_total, stages
 else:
     class SchwingerZPEWaveAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate SchwingerZPEWaveAutogradFn.")
 
     class SymplecticDampedHarmonicAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate SymplecticDampedHarmonicAutogradFn.")
 
     class ReactionDiffusion2DAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate ReactionDiffusion2DAutogradFn.")
 
     class DBIGaugeMembraneAutogradFn:
-        pass
+        def __init__(self, *args, **kwargs):
+            raise ImportError("PyTorch is required to instantiate DBIGaugeMembraneAutogradFn.")
 
     class SchwingerZPEWavePacketModule:
         def __init__(self, *args, **kwargs):
@@ -2380,6 +2403,29 @@ class PhysicalWaveDynamicsConfig:
     enable_symplectic_harmonic: bool = True
     enable_reaction_diffusion: bool = True
     enable_dbi_membrane: bool = True
+    enable_shutdown_gate: bool = False
+
+
+class _NumpyContexts:
+    """普通前向按后进先出配对，显式上下文由调用方持有，可跨调用重用。"""
+
+    def __init__(self):
+        self._contexts = deque(maxlen=8)
+        self._last_cache = None
+
+    def _remember(self, ctx):
+        self._contexts.append(ctx)
+        self._last_cache = ctx  # 兼容检查点轨迹诊断
+
+    def _context(self, dy, ctx):
+        if ctx is None and not self._contexts:
+            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._contexts[-1] if ctx is None else ctx
+        if np.shape(dy) != cache["output_shape"]:
+            raise ValueError(f"dy shape {np.shape(dy)} does not match output shape {cache['output_shape']}")
+        if ctx is None:
+            self._contexts.pop()
+        return cache
 
 
 def _snapshot_numpy_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
@@ -2387,16 +2433,17 @@ def _snapshot_numpy_cache(cache: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in cache.items()}
 
 
-class SchwingerZPEWavePacketOp:
+class SchwingerZPEWavePacketOp(_NumpyContexts):
     """Stage 0 Operator: Vacuum Zero-Point Energy & Schwinger Quantum Tunneling Wave-Packet."""
 
-    def __init__(self, d_model: int, seed: int = 101):
+    def __init__(self, d_model: int, seed: int = 101, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         self.d_model = d_model
         rng = np.random.default_rng(seed)
         self.omega_raw = rng.normal(0.25, 0.3, size=(d_model,)).astype(np.float64)
         self.m_gap_raw = rng.normal(-0.1, 0.3, size=(d_model,)).astype(np.float64)
         self.alpha_disp_raw = rng.normal(0.2, 0.3, size=(d_model,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2413,7 +2460,7 @@ class SchwingerZPEWavePacketOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = SchwingerZPEWavePacketModule(self.d_model).to(dtype=dt)
+        mod = SchwingerZPEWavePacketModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
             mod.m_gap_raw.copy_(torch.from_numpy(self.m_gap_raw).to(dtype=dt))
@@ -2424,10 +2471,10 @@ class SchwingerZPEWavePacketOp:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = schwinger_zpe_wave_forward_numpy(
-            x, self.omega_raw, self.m_gap_raw, self.alpha_disp_raw
+            x, self.omega_raw, self.m_gap_raw, self.alpha_disp_raw, eps_zpe=self.eps_zpe
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2435,8 +2482,9 @@ class SchwingerZPEWavePacketOp:
             om = torch.as_tensor(self.omega_raw, device=x.device, dtype=x.dtype)
             mg = torch.as_tensor(self.m_gap_raw, device=x.device, dtype=x.dtype)
             al = torch.as_tensor(self.alpha_disp_raw, device=x.device, dtype=x.dtype)
-            return SchwingerZPEWaveAutogradFn.apply(x, om, mg, al, EPS_ZPE)
-        y, _ = self.forward_with_context(x)
+            return SchwingerZPEWaveAutogradFn.apply(x, om, mg, al, self.eps_zpe)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2444,9 +2492,7 @@ class SchwingerZPEWavePacketOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_mg, d_al = schwinger_zpe_wave_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -2455,10 +2501,11 @@ class SchwingerZPEWavePacketOp:
         }
 
 
-class SymplecticDampedHarmonicHamiltonianOp:
+class SymplecticDampedHarmonicHamiltonianOp(_NumpyContexts):
     """Stage I Operator: Symplectic Damped Harmonic Oscillator with Discrete Adjoint Backward."""
 
-    def __init__(self, d_model: int, seed: int = 202):
+    def __init__(self, d_model: int, seed: int = 202, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         if d_model % 2 != 0:
             raise ValueError("d_model must be even.")
         self.d_model = d_model
@@ -2468,7 +2515,7 @@ class SymplecticDampedHarmonicHamiltonianOp:
         self.gamma_raw = rng.normal(-0.3, 0.25, size=(self.dh,)).astype(np.float64)
         self.dt_raw = rng.normal(-0.4, 0.25, size=(self.dh,)).astype(np.float64)
         self.kappa_raw = rng.normal(-0.1, 0.25, size=(self.dh,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2486,7 +2533,7 @@ class SymplecticDampedHarmonicHamiltonianOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = SymplecticDampedHarmonicModule(self.d_model).to(dtype=dt)
+        mod = SymplecticDampedHarmonicModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.omega_raw.copy_(torch.from_numpy(self.omega_raw).to(dtype=dt))
             mod.gamma_raw.copy_(torch.from_numpy(self.gamma_raw).to(dtype=dt))
@@ -2498,10 +2545,10 @@ class SymplecticDampedHarmonicHamiltonianOp:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = symplectic_damped_harmonic_forward_numpy(
-            x, self.omega_raw, self.gamma_raw, self.dt_raw, self.kappa_raw
+            x, self.omega_raw, self.gamma_raw, self.dt_raw, self.kappa_raw, eps_zpe=self.eps_zpe
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2510,8 +2557,9 @@ class SymplecticDampedHarmonicHamiltonianOp:
             ga = torch.as_tensor(self.gamma_raw, device=x.device, dtype=x.dtype)
             dt = torch.as_tensor(self.dt_raw, device=x.device, dtype=x.dtype)
             ka = torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype)
-            return SymplecticDampedHarmonicAutogradFn.apply(x, om, ga, dt, ka, EPS_ZPE)
-        y, _ = self.forward_with_context(x)
+            return SymplecticDampedHarmonicAutogradFn.apply(x, om, ga, dt, ka, self.eps_zpe)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2519,9 +2567,7 @@ class SymplecticDampedHarmonicHamiltonianOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_om, d_gam, d_dt, d_kap = symplectic_damped_harmonic_backward_numpy(dy, cache)
         return dx, {
             "omega_raw": d_om,
@@ -2531,10 +2577,11 @@ class SymplecticDampedHarmonicHamiltonianOp:
         }
 
 
-class ReactionDiffusionField2DOp:
+class ReactionDiffusionField2DOp(_NumpyContexts):
     """Stage II Operator: 2D Turing Reaction-Diffusion PDE Field Operator."""
 
-    def __init__(self, d_model: int, seed: int = 303):
+    def __init__(self, d_model: int, seed: int = 303, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         if d_model % 2 != 0:
             raise ValueError("d_model must be even.")
         self.d_model = d_model
@@ -2546,7 +2593,7 @@ class ReactionDiffusionField2DOp:
         self.eps_raw = rng.normal(0.55, 0.2, size=(self.dr,)).astype(np.float64)
         self.b_raw = rng.normal(0.4, 0.2, size=(self.dr,)).astype(np.float64)
         self.kappa_raw = rng.normal(0.1, 0.25, size=(self.dr,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2566,7 +2613,7 @@ class ReactionDiffusionField2DOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = ReactionDiffusionField2DModule(self.d_model).to(dtype=dt)
+        mod = ReactionDiffusionField2DModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.du_raw.copy_(torch.from_numpy(self.du_raw).to(dtype=dt))
             mod.dv_raw.copy_(torch.from_numpy(self.dv_raw).to(dtype=dt))
@@ -2587,9 +2634,10 @@ class ReactionDiffusionField2DOp:
             self.eps_raw,
             self.b_raw,
             self.kappa_raw,
+            eps_zpe=self.eps_zpe,
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2600,8 +2648,9 @@ class ReactionDiffusionField2DOp:
             ep = torch.as_tensor(self.eps_raw, device=x.device, dtype=x.dtype)
             b = torch.as_tensor(self.b_raw, device=x.device, dtype=x.dtype)
             ka = torch.as_tensor(self.kappa_raw, device=x.device, dtype=x.dtype)
-            return ReactionDiffusion2DAutogradFn.apply(x, du, dv, dt, ep, b, ka, EPS_ZPE)
-        y, _ = self.forward_with_context(x)
+            return ReactionDiffusion2DAutogradFn.apply(x, du, dv, dt, ep, b, ka, self.eps_zpe)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2609,9 +2658,7 @@ class ReactionDiffusionField2DOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_du, d_dv, d_dt, d_eps, d_b, d_kap = reaction_diffusion_2d_backward_numpy(dy, cache)
         return dx, {
             "du_raw": d_du,
@@ -2623,10 +2670,11 @@ class ReactionDiffusionField2DOp:
         }
 
 
-class DBIGaugeMembraneDampingOp:
+class DBIGaugeMembraneDampingOp(_NumpyContexts):
     """Stage VI Operator: Dirac-Born-Infeld Relativistic Membrane Tension & Gauge Flux Operator."""
 
-    def __init__(self, d_model: int, seed: int = 404):
+    def __init__(self, d_model: int, seed: int = 404, eps_zpe: float = EPS_ZPE):
+        self.eps_zpe = eps_zpe
         if d_model % 2 != 0:
             raise ValueError("d_model must be even.")
         self.d_model = d_model
@@ -2637,7 +2685,7 @@ class DBIGaugeMembraneDampingOp:
         self.chi_raw = rng.normal(0.1, 0.25, size=(self.dg,)).astype(np.float64)
         self.mu_mem = rng.normal(0.2, 0.25, size=(self.dg,)).astype(np.float64)
         self.a_gauge = rng.normal(-0.25, 0.25, size=(self.dg,)).astype(np.float64)
-        self._last_cache: Optional[Dict[str, np.ndarray]] = None
+        super().__init__()
 
     def parameters(self) -> Dict[str, np.ndarray]:
         return {
@@ -2656,7 +2704,7 @@ class DBIGaugeMembraneDampingOp:
         if not HAS_TORCH:
             raise ImportError("PyTorch is required for to_torch().")
         dt = dtype if dtype is not None else torch.float64
-        mod = DBIGaugeMembraneDampingModule(self.d_model).to(dtype=dt)
+        mod = DBIGaugeMembraneDampingModule(self.d_model, eps_zpe=self.eps_zpe).to(dtype=dt)
         with torch.no_grad():
             mod.tau_raw.copy_(torch.from_numpy(self.tau_raw).to(dtype=dt))
             mod.beta_raw.copy_(torch.from_numpy(self.beta_raw).to(dtype=dt))
@@ -2669,10 +2717,10 @@ class DBIGaugeMembraneDampingOp:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             raise TypeError("forward_with_context() only supports NumPy inputs; PyTorch tensors carry autograd state.")
         y, cache = dbi_gauge_membrane_forward_numpy(
-            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge
+            x, self.tau_raw, self.beta_raw, self.chi_raw, self.mu_mem, self.a_gauge, eps_zpe=self.eps_zpe
         )
         ctx = _snapshot_numpy_cache(cache)
-        self._last_cache = ctx
+        ctx["output_shape"] = y.shape
         return y, ctx
 
     def forward(self, x: Any) -> Any:
@@ -2682,8 +2730,9 @@ class DBIGaugeMembraneDampingOp:
             chi = torch.as_tensor(self.chi_raw, device=x.device, dtype=x.dtype)
             mu = torch.as_tensor(self.mu_mem, device=x.device, dtype=x.dtype)
             ag = torch.as_tensor(self.a_gauge, device=x.device, dtype=x.dtype)
-            return DBIGaugeMembraneAutogradFn.apply(x, tau, bet, chi, mu, ag, EPS_ZPE)
-        y, _ = self.forward_with_context(x)
+            return DBIGaugeMembraneAutogradFn.apply(x, tau, bet, chi, mu, ag, self.eps_zpe)
+        y, ctx = self.forward_with_context(x)
+        self._remember(ctx)
         return y
 
     def backward(
@@ -2691,9 +2740,7 @@ class DBIGaugeMembraneDampingOp:
         dy: np.ndarray,
         ctx: Optional[Dict[str, np.ndarray]] = None,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        cache = self._last_cache if ctx is None else ctx
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward(), or pass ctx from forward_with_context().")
+        cache = self._context(dy, ctx)
         dx, d_tau, d_beta, d_chi, d_mu, d_ag = dbi_gauge_membrane_backward_numpy(dy, cache)
         return dx, {
             "tau_raw": d_tau,
@@ -2704,7 +2751,7 @@ class DBIGaugeMembraneDampingOp:
         }
 
 
-class UnifiedPhysicalWaveDynamicsLayer:
+class UnifiedPhysicalWaveDynamicsLayer(_NumpyContexts):
     """
     Multi-Stage Unified Physical Field & Wave Dynamics Layer with Learnable Stage Gates:
       - Stage 0: SchwingerZPEWavePacketOp gated by sigmoid(zpe_tunnel_gate)
@@ -2716,10 +2763,10 @@ class UnifiedPhysicalWaveDynamicsLayer:
     def __init__(self, config: PhysicalWaveDynamicsConfig):
         self.config = config
         D = config.d_model
-        self.op_zpe = SchwingerZPEWavePacketOp(D, seed=101)
-        self.op_ham = SymplecticDampedHarmonicHamiltonianOp(D, seed=202)
-        self.op_rd = ReactionDiffusionField2DOp(D, seed=303)
-        self.op_dbi = DBIGaugeMembraneDampingOp(D, seed=404)
+        self.op_zpe = SchwingerZPEWavePacketOp(D, seed=101, eps_zpe=config.eps_zpe)
+        self.op_ham = SymplecticDampedHarmonicHamiltonianOp(D, seed=202, eps_zpe=config.eps_zpe)
+        self.op_rd = ReactionDiffusionField2DOp(D, seed=303, eps_zpe=config.eps_zpe)
+        self.op_dbi = DBIGaugeMembraneDampingOp(D, seed=404, eps_zpe=config.eps_zpe)
 
         self.zpe_tunnel_gate = np.array(0.45, dtype=np.float64)
         self.hamiltonian_symplectic_gate = np.array(0.35, dtype=np.float64)
@@ -2728,7 +2775,7 @@ class UnifiedPhysicalWaveDynamicsLayer:
         self.kappa_shut_raw = np.array(-0.2, dtype=np.float64)
 
         self._stage_outputs: Dict[str, np.ndarray] = {}
-        self._backward_cache: Optional[Dict[str, Any]] = None
+        super().__init__()
 
     def to_torch(
         self,
@@ -2754,6 +2801,14 @@ class UnifiedPhysicalWaveDynamicsLayer:
     def forward(self, x: Any) -> Tuple[Any, Dict[str, Any]]:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return self.to_torch(device=x.device, dtype=x.dtype)(x)
+        y, diag, ctx = self.forward_with_context(x)
+        self._remember(ctx)
+        self._stage_outputs = {k: v.copy() for k, v in diag.items()}
+        return y, diag
+
+    def forward_with_context(self, x: Any) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
+        if HAS_TORCH and isinstance(x, torch.Tensor):
+            raise TypeError("forward_with_context() only supports NumPy inputs")
         x64 = np.asarray(x, dtype=np.float64)
         enable_zpe = bool(self.config.enable_schwinger_zpe)
         enable_ham = bool(self.config.enable_symplectic_harmonic)
@@ -2787,12 +2842,13 @@ class UnifiedPhysicalWaveDynamicsLayer:
         g_rd = sigmoid_np(rd_gate_raw) if enable_rd else 0.0
         g_dbi = sigmoid_np(dbi_gate_raw) if enable_dbi else 0.0
 
-        kappa_d = softplus_pos_np(self.kappa_shut_raw)
-        e_ex = np.mean(x64 * x64, keepdims=True)
+        kappa_d = softplus_pos_np(self.kappa_shut_raw, eps=self.config.eps_zpe)
+        e_ex = np.sum(x64 * x64, keepdims=True) / max(x64.size, 1)
         g_shut_tensor = sigmoid_np(-kappa_d * e_ex)
 
         y_total = x64 + g_zpe * out_zpe + g_ham * out_ham + g_rd * out_rd + g_dbi * out_dbi
-        self._backward_cache = {
+        ctx = {
+            "output_shape": y_total.shape,
             "zpe": out_zpe.copy(),
             "ham": out_ham.copy(),
             "rd": out_rd.copy(),
@@ -2814,6 +2870,11 @@ class UnifiedPhysicalWaveDynamicsLayer:
             "ctx_rd": ctx_rd,
             "ctx_dbi": ctx_dbi,
         }
+        if self.config.enable_shutdown_gate:
+            excitation = y_total - x64
+            y_total = x64 + g_shut_tensor * excitation
+            ctx["shutdown"] = (x64.copy(), excitation, g_shut_tensor, kappa_d,
+                               e_ex, self.kappa_shut_raw.copy())
         public_outputs = {
             "zpe": out_zpe.copy(),
             "ham": out_ham.copy(),
@@ -2821,14 +2882,21 @@ class UnifiedPhysicalWaveDynamicsLayer:
             "dbi": out_dbi.copy(),
             "g_shut_tensor": g_shut_tensor.copy(),
         }
-        self._stage_outputs = {k: v.copy() for k, v in public_outputs.items()}
-        return y_total, public_outputs
+        return y_total, public_outputs, ctx
 
-    def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
-        cache = self._backward_cache
-        if cache is None:
-            raise RuntimeError("Must call forward() before backward().")
+    def backward(
+        self, dy: np.ndarray, ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        cache = self._context(dy, ctx)
         dy64 = np.asarray(dy, dtype=np.float64)
+        dx_residual = dy64
+        gate_grads = {}
+        if "shutdown" in cache:
+            x, excitation, gate, kappa, energy, raw = cache["shutdown"]
+            d_logit = np.sum(dy64 * excitation) * gate * (1.0 - gate)
+            gate_grads["kappa_shut_raw"] = (-d_logit * energy * d_softplus_np(raw)).reshape(())
+            dx_residual = dy64 - d_logit * kappa * 2.0 * x / max(x.size, 1)
+            dy64 = dy64 * gate
         enable_zpe = cache["enable_zpe"]
         enable_ham = cache["enable_ham"]
         enable_rd = cache["enable_rd"]
@@ -2858,7 +2926,7 @@ class UnifiedPhysicalWaveDynamicsLayer:
         else:
             dx_dbi, grads_dbi = np.zeros_like(dy64), _zero_grads(self.op_dbi)
 
-        dx_total = dy64 + dx_zpe + dx_ham + dx_rd + dx_dbi
+        dx_total = dx_residual + dx_zpe + dx_ham + dx_rd + dx_dbi
 
         d_gate_zpe = (
             np.sum(dy64 * cache["zpe"]) * d_sigmoid_np(cache["zpe_tunnel_gate"])
@@ -2882,6 +2950,7 @@ class UnifiedPhysicalWaveDynamicsLayer:
         )
 
         return dx_total, {
+            **gate_grads,
             "zpe": grads_zpe,
             "ham": grads_ham,
             "rd": grads_rd,

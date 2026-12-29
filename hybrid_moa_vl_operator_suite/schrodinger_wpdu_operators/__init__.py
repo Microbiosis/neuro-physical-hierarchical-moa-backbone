@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 
 _EXPORT_TO_MODULE = {
+    "CompositionalSynergyBlock": "compositional_synergy_operator",
     "CompositionalSynergyConfig": "compositional_synergy_operator",
     "CompositionalSynergyOutput": "compositional_synergy_operator",
     "anneal_mollifier_beta": "compositional_synergy_operator",
@@ -37,6 +38,7 @@ _EXPORT_TO_MODULE = {
     "semigroup_mix_np": "cross_modal_semigroup",
     "semigroup_stack_np": "cross_modal_semigroup",
     "semigroup_step_np": "cross_modal_semigroup",
+    "HybridInterleavedBlock": "hybrid_interleaved_operator",
     "HybridInterleavedConfig": "hybrid_interleaved_operator",
     "HybridInterleavedOutput": "hybrid_interleaved_operator",
     "block_diag_woodbury_cayley_np": "hybrid_interleaved_operator",
@@ -46,6 +48,7 @@ _EXPORT_TO_MODULE = {
     "woodbury_cayley_block_apply_np": "hybrid_interleaved_operator",
     "MSADiagnosticConfig": "riemannian_msa_diagnostics",
     "MSADiagnosticResult": "riemannian_msa_diagnostics",
+    "PullbackMSADiagnostic": "riemannian_msa_diagnostics",
     "common_subspace_spectral_ratio_np": "riemannian_msa_diagnostics",
     "compare_snn_lnn_geometry_np": "riemannian_msa_diagnostics",
     "graph_input_time_pullback_metric_np": "riemannian_msa_diagnostics",
@@ -81,6 +84,7 @@ _EXPORT_TO_MODULE = {
     "sinkhorn_doubly_stochastic": "schrodinger_wpdu_operators",
     "split_wave": "schrodinger_wpdu_operators",
     "wave_particle_duality_loss": "schrodinger_wpdu_operators",
+    "SNNLNNHybridBlock": "snn_lnn_hybrid_operator",
     "SNNLNNHybridConfig": "snn_lnn_hybrid_operator",
     "SNNLNNHybridOutput": "snn_lnn_hybrid_operator",
     "event_triggered_lnn_step_np": "snn_lnn_hybrid_operator",

@@ -867,6 +867,36 @@ if HAS_TORCH:
                 "omega": self.omega.detach().cpu().double().numpy().copy(),
             }
 
+    def _attention_mask_view(mask, b, hk, rep, l, lc, device):
+        """只分解头维并裁剪缓存区间，不复制广播的键、查询或分组头。"""
+        if mask.dtype != torch.bool and not mask.is_floating_point():
+            raise ValueError(f"Unsupported attention_mask dtype={mask.dtype}")
+        if mask.device != device:
+            raise ValueError("attention_mask 与输入必须在同一设备")
+        if mask.ndim not in (2, 3, 4, 5):
+            raise ValueError(f"Unsupported attention_mask shape={tuple(mask.shape)}")
+        if mask.shape[0] not in (1, b):
+            raise RuntimeError(f"attention_mask 的批次维 {mask.shape[0]} 无法广播到 {b}")
+        if mask.shape[-1] < lc:
+            raise ValueError(f"attention_mask key length {mask.shape[-1]} < cached length {lc}")
+        if mask.ndim == 2:
+            return mask[:, None, None, None, :lc]
+        qlen = mask.shape[-2]
+        if qlen != l and qlen < lc:
+            raise ValueError(f"attention_mask query length {qlen} incompatible with l={l}, lc={lc}")
+        start = 0 if qlen == l else lc - l
+        view = mask[..., start:start + l, :lc]
+        if mask.ndim == 3:
+            return view[:, None, None]
+        if mask.ndim == 4:
+            if mask.shape[1] == hk * rep:
+                return view.unflatten(1, (hk, rep))
+            view = view[:, :, None]
+        if view.shape[1] not in (1, hk) or view.shape[2] not in (1, rep):
+            raise ValueError(f"attention_mask 头维与分组数不符，收到 {tuple(mask.shape)}")
+        return view
+
+
     class CausalAttentionOp(nn.Module):
         """O2 —— 因果注意力算子（QKV 投射 + 可学频率 RoPE + 因果 softmax + 零拷贝 GQA + 静态 KV-Cache）。
 
@@ -924,36 +954,13 @@ if HAS_TORCH:
             eff_offset = cache_len if offset is None else int(offset)
             has_static_buf = kv_cache is not None and "k_buf" in kv_cache and "v_buf" in kv_cache
 
-            can_flash_base = (
+            use_flash = (
                 cfg.use_triton and HAS_TRITON and x.is_cuda
                 and cache_len == 0
                 and x.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-                and (hd & (hd - 1) == 0 and 16 <= hd <= 256)
+                and 2 <= hd <= 256 and hd % 2 == 0
                 and l >= cfg.flash_min_len
             )
-            eff_mask = attention_mask
-            if can_flash_base and eff_mask is not None and eff_mask.dtype == torch.bool:
-                # 全真布尔掩码等价于无掩码，避免退出 FlashAttention 触发 O(L^2) 回退显存开销。
-                shape_ok = (
-                    (eff_mask.ndim == 2 and tuple(eff_mask.shape) == (b, l))
-                    or (eff_mask.ndim == 3 and tuple(eff_mask.shape) == (b, l, l))
-                    or (
-                        eff_mask.ndim == 4
-                        and eff_mask.shape[0] == b
-                        and eff_mask.shape[1] in (1, hk, hk * rep)
-                        and tuple(eff_mask.shape[2:]) == (l, l)
-                    )
-                    or (
-                        eff_mask.ndim == 5
-                        and eff_mask.shape[0] in (1, b)
-                        and eff_mask.shape[1] in (1, hk)
-                        and eff_mask.shape[2] in (1, rep)
-                        and tuple(eff_mask.shape[-2:]) == (l, l)
-                    )
-                )
-                if shape_ok and bool(eff_mask.all().item()):
-                    eff_mask = None
-            use_flash = can_flash_base and eff_mask is None
             if use_flash:
                 acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
                 invf = _inv_freq_torch(cfg, acc_dtype, x.device)
@@ -964,6 +971,7 @@ if HAS_TORCH:
                     invf,
                     omega,
                     eff_offset,
+                    attention_mask,
                 )                                           # (B, H, L, hd)
                 y = o.transpose(1, 2).reshape(b, l, d) @ self.w_o
                 if has_static_buf:
@@ -1031,55 +1039,12 @@ if HAS_TORCH:
             mpos = torch.arange(lc, device=x.device)
             mask = mpos[None, :] > qpos[:, None]                  # (L, Lc)
             scores = scores.masked_fill(mask[None, None, None], float("-inf"))
-            if eff_mask is not None:
-                if eff_mask.ndim == 2:
-                    if eff_mask.shape[-1] < lc:
-                        raise ValueError(
-                            f"attention_mask key length {eff_mask.shape[-1]} < cached length {lc}"
-                        )
-                    am = eff_mask[:, None, None, None, :lc]
-                elif eff_mask.ndim in (3, 4, 5):
-                    q_len_m, k_len_m = int(eff_mask.shape[-2]), int(eff_mask.shape[-1])
-                    if k_len_m < lc:
-                        raise ValueError(
-                            f"attention_mask key length {k_len_m} < cached length {lc}"
-                        )
-                    q_start = lc - l
-                    if q_len_m == l:
-                        q_lo, q_hi = 0, l
-                    elif q_len_m >= lc:
-                        q_lo, q_hi = q_start, lc
-                    else:
-                        raise ValueError(
-                            f"attention_mask query length {q_len_m} incompatible with l={l}, lc={lc}"
-                        )
-                    if eff_mask.ndim == 3:
-                        am = eff_mask[:, None, None, q_lo:q_hi, :lc]
-                    elif eff_mask.ndim == 4:
-                        if eff_mask.shape[1] == 1:
-                            am = eff_mask[:, :, None, q_lo:q_hi, :lc]
-                        elif eff_mask.shape[1] == hk * rep:
-                            am = eff_mask[:, :, q_lo:q_hi, :lc].view(b, hk, rep, l, lc)
-                        elif eff_mask.shape[1] == hk:
-                            am = eff_mask[:, :, None, q_lo:q_hi, :lc]
-                        else:
-                            raise ValueError(
-                                f"4D attention_mask dim 1={eff_mask.shape[1]} incompatible with "
-                                f"n_heads={hk * rep}, n_kv_heads={hk}"
-                            )
-                    else:
-                        am = eff_mask[..., q_lo:q_hi, :lc]
-                else:
-                    raise ValueError(f"Unsupported attention_mask ndim={eff_mask.ndim}")
+            if attention_mask is not None:
+                am = _attention_mask_view(attention_mask, b, hk, rep, l, lc, x.device)
                 if am.dtype == torch.bool:
                     scores = scores.masked_fill(~am, float("-inf"))
-                elif am.is_floating_point():
-                    scores = scores + am.to(scores.dtype)
                 else:
-                    raise ValueError(
-                        f"Unsupported attention_mask dtype={am.dtype}; pass torch.bool visibility "
-                        "mask or floating-point additive bias."
-                    )
+                    scores = scores + am.to(scores.dtype)
             # Guard all-masked rows (e.g., left-padding) against softmax([-inf,...]) -> NaN
             all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)
             safe_scores = scores.masked_fill(all_masked, 0.0)
@@ -1578,7 +1543,7 @@ if HAS_TORCH and HAS_TRITON:
             gn = gy * g
             gx = (gn - csum * n) / s
             tl.store(GX + base + d, gx.to(GX.dtype.element_ty), mask=mask)
-            tl.atomic_add(GG + d, (gy * n).to(GG.dtype.element_ty), mask=mask)
+            tl.store(GG + base + d, (gy * n).to(GG.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _norm_rope_fwd_kernel(
@@ -1654,8 +1619,8 @@ if HAS_TORCH and HAS_TRITON:
             g_rot = tl.reshape(tl.join(g_rot_even, g_rot_odd), (BLOCK,))
 
             dphi = gy_odd * y_even - gy_even * y_odd
-            tl.atomic_add(
-                DPHI + pos * half_hd + pair,
+            tl.store(
+                DPHI + row * (D // 2) + d_pair,
                 dphi.to(DPHI.dtype.element_ty),
                 mask=pair_mask,
             )
@@ -1684,7 +1649,7 @@ if HAS_TORCH and HAS_TRITON:
             gn = g_rot * g
             gx = (gn - csum * n) / s
             tl.store(GX + base + d, gx.to(GX.dtype.element_ty), mask=mask)
-            tl.atomic_add(GG + d, (g_rot * n).to(GG.dtype.element_ty), mask=mask)
+            tl.store(GG + base + d, (g_rot * n).to(GG.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _swiglu_act_fwd_kernel(GATE, UP, OUT, N, BLOCK: tl.constexpr, FP64: tl.constexpr):
@@ -1805,7 +1770,7 @@ if HAS_TORCH and HAS_TRITON:
         block_p = min(max(int(cfg.block), 1), 64)
         _rope_table_kernel[(triton.cdiv(length, block_p),)](
             inv, omega.to(acc_dtype).contiguous(), cos, sin, int(offset), int(length),
-            PAIR_DIM=cfg.pair_dim, P=triton.next_power_of_2(cfg.pair_dim), BLOCK_P=block_p,
+            PAIR_DIM=cfg.pair_dim, P=max(16, triton.next_power_of_2(cfg.pair_dim)), BLOCK_P=block_p,
             FP64=(acc_dtype == torch.float64),
         )
         return cos, sin
@@ -1854,16 +1819,16 @@ if HAS_TORCH and HAS_TRITON:
             gx = torch.empty_like(x2)
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
-            ggamma = torch.zeros(d, dtype=acc_dtype, device=x2.device)
+            ggamma = torch.empty(b * l, d, dtype=acc_dtype, device=x2.device)
             eps = _eps_tensor(ctx.eps, acc_dtype, x2.device)
             _rmsnorm_bwd_kernel[(b * l,)](
                 x2, gamma_c.contiguous(), gy.reshape(b * l, d).contiguous(), gx, ggamma, eps, d,
                 BLOCK=ctx.block, ACC=tl_acc,
             )
-            return gx.view(b, l, d), ggamma.to(gamma_c.dtype), None
+            return gx.view(b, l, d), ggamma.sum(0).to(gamma_c.dtype), None
 
     class _TritonNormRope(torch.autograd.Function):
-        """O1 独立调用的融合核包装：RMSNorm + 学习频率 RoPE，前向/反向均为单核。"""
+        """O1 独立调用的融合核包装：RMSNorm + 学习频率 RoPE，参数梯度按行独立写入，再按固定维度归约。"""
 
         @staticmethod
         def forward(
@@ -1879,6 +1844,8 @@ if HAS_TORCH and HAS_TRITON:
                 raise ValueError(
                     f"gamma must be 1D with length {d}, got shape {tuple(gamma.shape)}"
                 )
+            if d != cfg.dim:
+                raise ValueError(f"输入末维应为 {cfg.dim}，收到 {d}")
             pair_dim = int(cfg.pair_dim)
             head_dim = int(cfg.head_dim)
             if omega.ndim != 1 or int(omega.numel()) != pair_dim:
@@ -1923,8 +1890,8 @@ if HAS_TORCH and HAS_TRITON:
             gx = torch.empty_like(x2)
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
-            ggamma = torch.zeros(d, dtype=acc_dtype, device=x2.device)
-            gphi = torch.zeros(l, ctx.pair_dim, dtype=acc_dtype, device=x2.device)
+            ggamma = torch.empty(b * l, d, dtype=acc_dtype, device=x2.device)
+            gphi = torch.empty(b, l, d // ctx.head_dim, ctx.pair_dim, dtype=acc_dtype, device=x2.device)
             eps = _eps_tensor(ctx.eps, acc_dtype, x2.device)
             _norm_rope_bwd_kernel[(b * l,)](
                 x2, gamma_c.contiguous(), cos, sin, y, gy.reshape(b * l, d).contiguous(), gx, ggamma, gphi,
@@ -1935,8 +1902,8 @@ if HAS_TORCH and HAS_TRITON:
             base = torch.tensor(ctx.rope_base, dtype=acc_dtype, device=x2.device)
             theta = torch.pow(base, -2.0 * idx / float(ctx.head_dim)) * torch.exp(ctx.omega_snap)
             pos = torch.arange(l, dtype=acc_dtype, device=x2.device) + float(ctx.offset)
-            gomega = (gphi * pos[:, None] * theta[None, :]).sum(dim=0)
-            return gx.view(b, l, d), ggamma.to(gamma_c.dtype), gomega.to(ctx.omega_dtype), None, None
+            gomega = (gphi.sum((0, 2)) * pos[:, None] * theta[None, :]).sum(dim=0)
+            return gx.view(b, l, d), ggamma.sum(0).to(gamma_c.dtype), gomega.to(ctx.omega_dtype), None, None
 
     class _TritonSwiGLUAct(torch.autograd.Function):
         """O3 的门控融合：silu(gate) ⊙ up 单核完成，反向单核回传。"""
@@ -1991,48 +1958,70 @@ if HAS_TORCH and HAS_TRITON:
     # 可学频率调制 `omega` 与位置偏移 `offset`。
     # ------------------------------------------------------------------
     @triton.jit
-    def _rope_tile_fwd(x, pos, row_mask, COS, SIN, BLOCK: tl.constexpr, D: tl.constexpr):
+    def _rope_tile_fwd(x, pos, row_mask, COS, SIN, BLOCK: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
         """(BLOCK, D) tile 的成对 RoPE：第 d 与 d^1 lane 成对，按各自行位置掩码安全旋转。"""
-        p = tl.arange(0, D // 2)
+        p = tl.arange(0, BD // 2)
+        valid = row_mask[:, None] & (p[None, :] < D // 2)
         off = pos[:, None] * (D // 2) + p[None, :]
-        c = tl.load(COS + off, mask=row_mask[:, None], other=1.0)
-        s = tl.load(SIN + off, mask=row_mask[:, None], other=0.0)
-        even, odd = tl.split(tl.reshape(x, (BLOCK, D // 2, 2)))
-        return tl.reshape(tl.join(even * c - odd * s, even * s + odd * c), (BLOCK, D))
+        c = tl.load(COS + off, mask=valid, other=1.0)
+        s = tl.load(SIN + off, mask=valid, other=0.0)
+        even, odd = tl.split(tl.reshape(x, (BLOCK, BD // 2, 2)))
+        return tl.reshape(tl.join(even * c - odd * s, even * s + odd * c), (BLOCK, BD))
 
     @triton.jit
-    def _rope_tile_bwd(g, pos, row_mask, COS, SIN, BLOCK: tl.constexpr, D: tl.constexpr):
+    def _rope_tile_bwd(g, pos, row_mask, COS, SIN, BLOCK: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
         """RoPE 的转置（反向用）：dL/dx = R^T dL/dy，按 (g, g^1) 掩码安全成对回转。"""
-        p = tl.arange(0, D // 2)
+        p = tl.arange(0, BD // 2)
+        valid = row_mask[:, None] & (p[None, :] < D // 2)
         off = pos[:, None] * (D // 2) + p[None, :]
-        c = tl.load(COS + off, mask=row_mask[:, None], other=1.0)
-        s = tl.load(SIN + off, mask=row_mask[:, None], other=0.0)
-        ge, go = tl.split(tl.reshape(g, (BLOCK, D // 2, 2)))
-        return tl.reshape(tl.join(ge * c + go * s, go * c - ge * s), (BLOCK, D))
+        c = tl.load(COS + off, mask=valid, other=1.0)
+        s = tl.load(SIN + off, mask=valid, other=0.0)
+        ge, go = tl.split(tl.reshape(g, (BLOCK, BD // 2, 2)))
+        return tl.reshape(tl.join(ge * c + go * s, go * c - ge * s), (BLOCK, BD))
 
     @triton.jit
     def _rope_apply_kernel(
         X, COS, SIN, Y, N, L,
-        D: tl.constexpr, INVERSE: tl.constexpr, BLOCK: tl.constexpr,
+        D: tl.constexpr, BD: tl.constexpr, INVERSE: tl.constexpr, BLOCK: tl.constexpr,
     ):
         """把 (N, D) 按行位置整体旋转（INVERSE=True 时为 R^T），供反向一次性处理 q/k。"""
         rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         ok = rows < N
         pos = rows % L
-        cols = tl.arange(0, D)
-        x = tl.load(X + rows[:, None] * D + cols[None, :], mask=ok[:, None], other=0.0)
+        cols = tl.arange(0, BD)
+        valid = ok[:, None] & (cols[None, :] < D)
+        x = tl.load(X + rows[:, None] * D + cols[None, :], mask=valid, other=0.0)
         if INVERSE:
-            y = _rope_tile_bwd(x, pos, ok, COS, SIN, BLOCK, D)
+            y = _rope_tile_bwd(x, pos, ok, COS, SIN, BLOCK, D, BD)
         else:
-            y = _rope_tile_fwd(x, pos, ok, COS, SIN, BLOCK, D)
+            y = _rope_tile_fwd(x, pos, ok, COS, SIN, BLOCK, D, BD)
         tl.store(Y + rows[:, None] * D + cols[None, :], y.to(Y.dtype.element_ty),
-                 mask=ok[:, None])
+                 mask=valid)
+
+    @triton.jit
+    def _masked_scores(scores, valid, Mask, b, kvh, r, m, n,
+                       sb, sh, sr, sq, sk, HAS_MASK: tl.constexpr, BOOL_MASK: tl.constexpr,
+                       TRANSPOSE: tl.constexpr):
+        # GQA 的两个头维有各自的广播步幅，无法总是合并成单个头维。
+        if HAS_MASK:
+            base = Mask + b.to(tl.int64) * sb + kvh.to(tl.int64) * sh + r.to(tl.int64) * sr
+            if TRANSPOSE:
+                offset = n[:, None].to(tl.int64) * sk + m[None, :].to(tl.int64) * sq
+            else:
+                offset = m[:, None].to(tl.int64) * sq + n[None, :].to(tl.int64) * sk
+            tile = tl.load(base + offset, mask=valid, other=0)
+            if BOOL_MASK:
+                valid = valid & tile
+            else:
+                scores = scores + tile.to(scores.dtype)
+        return tl.where(valid, scores, float("-inf"))
 
     @triton.jit
     def _flash_fwd_kernel(
         Q, K, V, Out, LSE, COS, SIN, L, SCALE,
         H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
-        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        D: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        Mask, sb, sh, sr, sq, sk, HAS_MASK: tl.constexpr, BOOL_MASK: tl.constexpr,
         ROPE: tl.constexpr, IEEE: tl.constexpr, ACC: tl.constexpr,
     ):
         scale = tl.load(SCALE).to(ACC)
@@ -2043,15 +2032,16 @@ if HAS_TORCH and HAS_TRITON:
         kvh = h // REP
         offs_m = pid_m * BM + tl.arange(0, BM)
         offs_n = tl.arange(0, BN)
-        offs_d = tl.arange(0, D)
+        offs_d = tl.arange(0, BD)
+        col_ok = offs_d < D
         row_ok = offs_m < L
         q = tl.load(Q + ((b * H + h) * L + offs_m[:, None]) * D + offs_d[None, :],
-                    mask=row_ok[:, None], other=0.0)
+                    mask=row_ok[:, None] & col_ok[None, :], other=0.0)
         if ROPE:
-            q = _rope_tile_fwd(q.to(ACC), offs_m, row_ok, COS, SIN, BM, D).to(q.dtype)
+            q = _rope_tile_fwd(q.to(ACC), offs_m, row_ok, COS, SIN, BM, D, BD).to(q.dtype)
         m_i = tl.full([BM], float("-inf"), dtype=ACC)
         l_i = tl.zeros([BM], dtype=ACC)
-        acc = tl.zeros([BM, D], dtype=ACC)
+        acc = tl.zeros([BM, BD], dtype=ACC)
         kbase = K + ((b * HK + kvh) * L) * D
         vbase = V + ((b * HK + kvh) * L) * D
         # 因果：第 m 行只需扫到 m 所在的块
@@ -2059,9 +2049,9 @@ if HAS_TORCH and HAS_TRITON:
             n_idx = start_n + offs_n
             nmask = n_idx < L
             k = tl.load(kbase + n_idx[:, None] * D + offs_d[None, :],
-                        mask=nmask[:, None], other=0.0)
+                        mask=nmask[:, None] & col_ok[None, :], other=0.0)
             if ROPE:
-                k = _rope_tile_fwd(k.to(ACC), n_idx, nmask, COS, SIN, BN, D).to(k.dtype)
+                k = _rope_tile_fwd(k.to(ACC), n_idx, nmask, COS, SIN, BN, D, BD).to(k.dtype)
             if IEEE:
                 qk = tl.dot(q, tl.trans(k), input_precision="ieee")
             else:
@@ -2069,30 +2059,58 @@ if HAS_TORCH and HAS_TRITON:
             qk = qk.to(ACC) * scale
             causal = (n_idx[None, :] <= offs_m[:, None]) & nmask[None, :]
             valid_qk = row_ok[:, None] & causal
-            qk = tl.where(valid_qk, qk, float("-inf"))
+            qk = _masked_scores(qk, valid_qk, Mask, b, kvh, h % REP, offs_m, n_idx,
+                                sb, sh, sr, sq, sk, HAS_MASK, BOOL_MASK, False)
             m_new = tl.maximum(m_i, tl.max(qk, 1))
-            alpha = tl.where(row_ok, tl.exp(m_i - m_new), 0.0)
-            p = tl.where(valid_qk, tl.exp(qk - m_new[:, None]), 0.0)
+            # 当前块和先前块都可能全被屏蔽。此时概率为零，保留负无穷的行最大值。
+            pivot = tl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = tl.exp(m_i - pivot)
+            p = tl.exp(qk - pivot[:, None])
             l_i = l_i * alpha + tl.sum(p, 1)
             acc = acc * alpha[:, None]
             v = tl.load(vbase + n_idx[:, None] * D + offs_d[None, :],
-                        mask=nmask[:, None], other=0.0)
+                        mask=nmask[:, None] & col_ok[None, :], other=0.0)
             if IEEE:
                 acc = tl.dot(p.to(v.dtype), v, acc, input_precision="ieee")
             else:
                 acc = tl.dot(p.to(v.dtype), v, acc)
             m_i = m_new
-        out = tl.where(row_ok[:, None], acc / l_i[:, None], 0.0)
-        logsum = tl.where(row_ok, m_i + tl.log(l_i), 0.0)
+        safe_l = tl.where(l_i > 0.0, l_i, 1.0)
+        out = acc / safe_l[:, None]
+        logsum = tl.where(l_i > 0.0, m_i + tl.log(safe_l), 0.0)
         tl.store(Out + ((b * H + h) * L + offs_m[:, None]) * D + offs_d[None, :],
-                 out.to(Out.dtype.element_ty), mask=row_ok[:, None])
+                 out.to(Out.dtype.element_ty), mask=row_ok[:, None] & col_ok[None, :])
         tl.store(LSE + (b * H + h) * L + offs_m, logsum.to(LSE.dtype.element_ty), mask=row_ok)
 
     @triton.jit
+    def _score_grad_tiles(
+        Q, K, dO, V, qi, ki, row_ok, col_ok,
+        D: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        ACC: tl.constexpr,
+    ):
+        """沿特征维分片，限制宽头双精度反向的共享内存占用。"""
+        qk = tl.zeros([BM, BN], dtype=ACC)
+        dp = tl.zeros([BM, BN], dtype=ACC)
+        for d0 in range(0, D, BD):
+            d = d0 + tl.arange(0, BD)
+            q_off = qi[:, None] * D + d[None, :]
+            k_off = ki[:, None] * D + d[None, :]
+            q_ok = row_ok[:, None] & (d[None, :] < D)
+            k_ok = col_ok[:, None] & (d[None, :] < D)
+            q = tl.load(Q + q_off, mask=q_ok, other=0.0)
+            do = tl.load(dO + q_off, mask=q_ok, other=0.0)
+            k = tl.load(K + k_off, mask=k_ok, other=0.0)
+            v = tl.load(V + k_off, mask=k_ok, other=0.0)
+            qk = tl.dot(q, tl.trans(k), qk, input_precision="ieee")
+            dp = tl.dot(do, tl.trans(v), dp, input_precision="ieee")
+        return qk, dp
+
+    @triton.jit
     def _flash_bwd_dkdv_kernel(
-        Q, K, V, dO, LSE, DELTA, dK, dV, L, SCALE,
+        Q, K, V, dO, LSE, DELTA, dK, dV, dKeyBias, L, SCALE,
         H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
-        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        D: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        Mask, sb, sh, sr, sq, sk, HAS_MASK: tl.constexpr, BOOL_MASK: tl.constexpr,
         IEEE: tl.constexpr, ACC: tl.constexpr,
     ):
         """
@@ -2111,15 +2129,18 @@ if HAS_TORCH and HAS_TRITON:
 
         offs_n = pid_n * BN + tl.arange(0, BN)
         offs_m = tl.arange(0, BM)
-        offs_d = tl.arange(0, D)
+        offs_d = tl.program_id(2) * BD + tl.arange(0, BD)
+        col_ok = offs_d < D
         nmask = offs_n < L
 
         kv_off = ((b * HK + kvh) * L + offs_n[:, None]) * D + offs_d[None, :]
-        k = tl.load(K + kv_off, mask=nmask[:, None], other=0.0)
-        v = tl.load(V + kv_off, mask=nmask[:, None], other=0.0)
+        k = tl.load(K + kv_off, mask=nmask[:, None] & col_ok[None, :], other=0.0)
+        v = tl.load(V + kv_off, mask=nmask[:, None] & col_ok[None, :], other=0.0)
 
-        dk = tl.zeros([BN, D], dtype=ACC)
-        dv = tl.zeros([BN, D], dtype=ACC)
+        dk = tl.zeros([BN, BD], dtype=ACC)
+        dv = tl.zeros([BN, BD], dtype=ACC)
+        if dKeyBias is not None:
+            db = tl.zeros([BN], dtype=ACC)
 
         q_base = Q + ((b * H + h) * L) * D
         do_base = dO + ((b * H + h) * L) * D
@@ -2136,43 +2157,55 @@ if HAS_TORCH and HAS_TRITON:
             m_idx = start_m + offs_m
             row_ok = m_idx < L
             q = tl.load(q_base + m_idx[:, None] * D + offs_d[None, :],
-                        mask=row_ok[:, None], other=0.0)
+                        mask=row_ok[:, None] & col_ok[None, :], other=0.0)
             do = tl.load(do_base + m_idx[:, None] * D + offs_d[None, :],
-                         mask=row_ok[:, None], other=0.0)
+                         mask=row_ok[:, None] & col_ok[None, :], other=0.0)
             lse = tl.load(lse_base + m_idx, mask=row_ok, other=0.0).to(ACC)
             delta = tl.load(del_base + m_idx, mask=row_ok, other=0.0).to(ACC)
 
-            if IEEE:
+            if D > BD:
+                kq, dp_t = _score_grad_tiles(
+                    K, Q, V, dO, (b * HK + kvh) * L + offs_n, pid_bh * L + m_idx,
+                    nmask, row_ok, D, BD, BN, BM, ACC,
+                )
+            elif IEEE:
                 kq = tl.dot(k, tl.trans(q), input_precision="ieee")
+                dp_t = tl.dot(v, tl.trans(do), input_precision="ieee")
             else:
                 kq = tl.dot(k, tl.trans(q))
+                dp_t = tl.dot(v, tl.trans(do))
             kq = kq.to(ACC) * scale
             causal = offs_n[:, None] <= m_idx[None, :]
-            kq = tl.where(nmask[:, None] & row_ok[None, :] & causal, kq, float("-inf"))
+            kq = _masked_scores(kq, nmask[:, None] & row_ok[None, :] & causal,
+                                Mask, b, kvh, h % REP, m_idx, offs_n,
+                                sb, sh, sr, sq, sk, HAS_MASK, BOOL_MASK, True)
             p_t = tl.exp(kq - lse[None, :])
 
             if IEEE:
                 dv = tl.dot(p_t.to(do.dtype), do, dv, input_precision="ieee")
-                dp_t = tl.dot(v, tl.trans(do), input_precision="ieee")
             else:
                 dv = tl.dot(p_t.to(do.dtype), do, dv)
-                dp_t = tl.dot(v, tl.trans(do))
             ds_t = p_t * (dp_t.to(ACC) - delta[None, :])
+            if dKeyBias is not None:
+                db += tl.sum(ds_t, axis=1)
             if IEEE:
                 dk = tl.dot(ds_t.to(q.dtype), q, dk, input_precision="ieee")
             else:
                 dk = tl.dot(ds_t.to(q.dtype), q, dk)
 
+        if dKeyBias is not None:
+            tl.store(dKeyBias + pid_bh * L + offs_n, db, mask=nmask & (tl.program_id(2) == 0))
         dk = dk * scale
         out_off = ((b * H + h) * L + offs_n[:, None]) * D + offs_d[None, :]
-        tl.store(dK + out_off, dk.to(dK.dtype.element_ty), mask=nmask[:, None])
-        tl.store(dV + out_off, dv.to(dV.dtype.element_ty), mask=nmask[:, None])
+        tl.store(dK + out_off, dk.to(dK.dtype.element_ty), mask=nmask[:, None] & col_ok[None, :])
+        tl.store(dV + out_off, dv.to(dV.dtype.element_ty), mask=nmask[:, None] & col_ok[None, :])
 
     @triton.jit
     def _flash_bwd_dq_kernel(
         Q, K, V, dO, LSE, DELTA, dQ, L, SCALE,
         H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
-        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        D: tl.constexpr, BD: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+        Mask, sb, sh, sr, sq, sk, HAS_MASK: tl.constexpr, BOOL_MASK: tl.constexpr,
         IEEE: tl.constexpr, ACC: tl.constexpr,
     ):
         """
@@ -2189,15 +2222,16 @@ if HAS_TORCH and HAS_TRITON:
 
         offs_m = pid_m * BM + tl.arange(0, BM)
         offs_n = tl.arange(0, BN)
-        offs_d = tl.arange(0, D)
+        offs_d = tl.program_id(2) * BD + tl.arange(0, BD)
+        col_ok = offs_d < D
         row_ok = offs_m < L
 
         q_off = ((b * H + h) * L + offs_m[:, None]) * D + offs_d[None, :]
-        q = tl.load(Q + q_off, mask=row_ok[:, None], other=0.0)
-        do = tl.load(dO + q_off, mask=row_ok[:, None], other=0.0)
+        q = tl.load(Q + q_off, mask=row_ok[:, None] & col_ok[None, :], other=0.0)
+        do = tl.load(dO + q_off, mask=row_ok[:, None] & col_ok[None, :], other=0.0)
         lse = tl.load(LSE + (b * H + h) * L + offs_m, mask=row_ok, other=0.0).to(ACC)
         delta = tl.load(DELTA + (b * H + h) * L + offs_m, mask=row_ok, other=0.0).to(ACC)
-        dq = tl.zeros([BM, D], dtype=ACC)
+        dq = tl.zeros([BM, BD], dtype=ACC)
 
         kbase = K + ((b * HK + kvh) * L) * D
         vbase = V + ((b * HK + kvh) * L) * D
@@ -2207,21 +2241,26 @@ if HAS_TORCH and HAS_TRITON:
             n_idx = start_n + offs_n
             nmask = n_idx < L
             k = tl.load(kbase + n_idx[:, None] * D + offs_d[None, :],
-                        mask=nmask[:, None], other=0.0)
+                        mask=nmask[:, None] & col_ok[None, :], other=0.0)
             v = tl.load(vbase + n_idx[:, None] * D + offs_d[None, :],
-                        mask=nmask[:, None], other=0.0)
-            if IEEE:
+                        mask=nmask[:, None] & col_ok[None, :], other=0.0)
+            if D > BD:
+                qk, dp = _score_grad_tiles(
+                    Q, K, dO, V, pid_bh * L + offs_m, (b * HK + kvh) * L + n_idx,
+                    row_ok, nmask, D, BD, BM, BN, ACC,
+                )
+            elif IEEE:
                 qk = tl.dot(q, tl.trans(k), input_precision="ieee")
-            else:
-                qk = tl.dot(q, tl.trans(k))
-            qk = qk.to(ACC) * scale
-            causal = n_idx[None, :] <= offs_m[:, None]
-            qk = tl.where(row_ok[:, None] & nmask[None, :] & causal, qk, float("-inf"))
-            p = tl.exp(qk - lse[:, None])
-            if IEEE:
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
             else:
+                qk = tl.dot(q, tl.trans(k))
                 dp = tl.dot(do, tl.trans(v))
+            qk = qk.to(ACC) * scale
+            causal = n_idx[None, :] <= offs_m[:, None]
+            qk = _masked_scores(qk, row_ok[:, None] & nmask[None, :] & causal,
+                                Mask, b, kvh, h % REP, offs_m, n_idx,
+                                sb, sh, sr, sq, sk, HAS_MASK, BOOL_MASK, False)
+            p = tl.exp(qk - lse[:, None])
             ds = p * (dp.to(ACC) - delta[:, None])
             if IEEE:
                 dq = tl.dot(ds.to(q.dtype), k, dq, input_precision="ieee")
@@ -2229,12 +2268,51 @@ if HAS_TORCH and HAS_TRITON:
                 dq = tl.dot(ds.to(q.dtype), k, dq)
 
         dq = dq * scale
-        tl.store(dQ + q_off, dq.to(dQ.dtype.element_ty), mask=row_ok[:, None])
+        tl.store(dQ + q_off, dq.to(dQ.dtype.element_ty), mask=row_ok[:, None] & col_ok[None, :])
+
+    @triton.jit
+    def _flash_bwd_bias_kernel(
+        Q, K, V, dO, LSE, DELTA, Bias, dBias, SCALE, L, repeats,
+        H: tl.constexpr, HK: tl.constexpr, REP: tl.constexpr,
+        D: tl.constexpr, BD: tl.constexpr, M: tl.constexpr,
+        MB: tl.constexpr, MH: tl.constexpr, MR: tl.constexpr,
+        sb, sh, sr, sq, sk, gb, gh, gr, gq, gk, ACC: tl.constexpr,
+    ):
+        """每块只写一个偏置分片，在寄存器中汇总共用它的批次和注意力头。"""
+        u = tl.program_id(2).to(tl.int64)
+        ub, uh, ur = u // (MH * MR), u // MR % MH, u % MR
+        m = tl.program_id(0) * M + tl.arange(0, M)
+        n = tl.program_id(1) * M + tl.arange(0, M)
+        valid = (m[:, None] < L) & (n[None, :] < L)
+        db = tl.zeros([M, M], dtype=ACC)
+        if tl.program_id(0) >= tl.program_id(1):
+            bias = tl.load(Bias + ub * sb + uh * sh + ur * sr
+                           + m[:, None].to(tl.int64) * sq + n[None, :].to(tl.int64) * sk,
+                           mask=valid, other=0.0).to(ACC)
+            scale = tl.load(SCALE).to(ACC)
+            for g in range(0, repeats):
+                b = ub + g // ((HK // MH) * (REP // MR)) * MB
+                kvh = uh + (g // (REP // MR)) % (HK // MH) * MH
+                r = ur + g % (REP // MR) * MR
+                qi = (b * H + kvh * REP + r) * L + m
+                ki = (b * HK + kvh) * L + n
+                lse = tl.load(LSE + qi, mask=m < L, other=0.0)
+                delta = tl.load(DELTA + qi, mask=m < L, other=0.0)
+                qk, dp = _score_grad_tiles(
+                    Q, K, dO, V, qi, ki, m < L, n < L, D, BD, M, M, ACC,
+                )
+                score = qk * scale + bias
+                score = tl.where(valid & (m[:, None] >= n[None, :]), score, float("-inf"))
+                db += tl.exp(score - lse[:, None]) * (dp - delta[:, None])
+        tl.store(dBias + ub * gb + uh * gh + ur * gr
+                 + m[:, None].to(tl.int64) * gq + n[None, :].to(tl.int64) * gk, db, mask=valid)
 
     def _flash_block_cfg(
         dtype: "torch.dtype", head_dim: int, backward: bool = False
     ) -> Tuple[int, int, int, int]:
         """按精度/头维/前反向选 (BM, BN, stages, warps)。"""
+        if head_dim >= 256:
+            return (16, 16, 1, 4)
         if dtype == torch.float64:
             return (16, 16, 1, 4) if head_dim >= 128 else (32, 32, 2, 4)
         if head_dim >= 128:
@@ -2264,8 +2342,8 @@ if HAS_TORCH and HAS_TRITON:
             raise ValueError(
                 f"inv_freq length ({p}) must equal head_dim // 2 ({int(expected_pair_dim)})"
             )
-        if p <= 0 or (p & (p - 1)):
-            raise ValueError(f"head_dim={2 * p} 不是正的 2 的幂，融合 RoPE 不支持")
+        if not 1 <= p <= 128:
+            raise ValueError(f"融合 RoPE 的 head_dim 必须在 [2, 256] 之间，收到 {2 * p}")
         cos = torch.empty(length, p, dtype=dtype, device=device)
         sin = torch.empty(length, p, dtype=dtype, device=device)
         if omega is None:
@@ -2283,7 +2361,7 @@ if HAS_TORCH and HAS_TRITON:
         _rope_table_kernel[(triton.cdiv(length, 16),)](
             inv.detach().to(dtype=dtype, device=device).contiguous(),
             om, cos, sin, int(offset), length,
-            PAIR_DIM=p, P=p, BLOCK_P=16, FP64=(dtype == torch.float64),
+            PAIR_DIM=p, P=max(16, triton.next_power_of_2(p)), BLOCK_P=16, FP64=(dtype == torch.float64),
         )
         return cos, sin
 
@@ -2299,7 +2377,7 @@ if HAS_TORCH and HAS_TRITON:
         out = torch.empty_like(t)
         block = 64
         _rope_apply_kernel[(triton.cdiv(b * h * l, block),)](
-            t, cos, sin, out, b * h * l, l, d, inverse, block,
+            t, cos, sin, out, b * h * l, l, d, max(16, triton.next_power_of_2(d)), inverse, block,
         )
         return out
 
@@ -2309,7 +2387,7 @@ if HAS_TORCH and HAS_TRITON:
         关键设计：
         1. 支持透传可学频率参数 `omega` 与位置偏移 `offset`，反向精确回传 `domega`；
         2. 反向采用 FlashAttention-2 零原子双核拆分（`_flash_bwd_dkdv_kernel` KV 外循环原生 GQA 寄存器归约
-           + `_flash_bwd_dq_kernel` Q 外循环），彻底消除 `dK/dV` 全局 `tl.atomic_add` 争用与非确定性，
+           + `_flash_bwd_dq_kernel` Q 外循环），彻底消除 `dK/dV` 全局原子写入争用与非确定性，
            同时省去 `dK/dV` 额外 `zeros` 清零与中间 `acc_dtype` 缓冲区拷贝。
         """
 
@@ -2322,6 +2400,7 @@ if HAS_TORCH and HAS_TRITON:
             invf: Optional["torch.Tensor"] = None,
             omega: Optional["torch.Tensor"] = None,
             offset: int = 0,
+            attention_mask: Optional["torch.Tensor"] = None,
         ) -> "torch.Tensor":
             b, h, l, d = q.shape
             hk = k.shape[1]
@@ -2342,8 +2421,12 @@ if HAS_TORCH and HAS_TRITON:
                 raise ValueError("q, k and v must have the same head dimension")
             if hk <= 0 or h % hk != 0:
                 raise ValueError(f"n_heads ({h}) must be divisible by n_kv_heads ({hk})")
-            if d < 16 or (d & (d - 1)) != 0:
-                raise ValueError(f"triton_flash_attention requires power-of-2 head_dim >= 16, got {d}")
+            if d < 2 or d > 256 or d % 2:
+                raise ValueError(f"triton_flash_attention requires even head_dim in [2, 256], got {d}")
+            if q.device != k.device or q.device != v.device or q.dtype != k.dtype or q.dtype != v.dtype:
+                raise ValueError("q, k and v must have the same dtype and device")
+            if q.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                raise ValueError("q, k and v must be floating-point tensors")
             rep = h // hk
             rope = invf is not None
             if rope:
@@ -2368,16 +2451,23 @@ if HAS_TORCH and HAS_TRITON:
                 if rope
                 else (q, q)
             )
-            bm, bn, stages, warps = _flash_block_cfg(q.dtype, d)
+            bd = max(16, triton.next_power_of_2(d))
+            mask_args = (0, 0, 0, 0, 0, False, False)
+            if attention_mask is not None:
+                view = _attention_mask_view(attention_mask, b, hk, rep, l, l, q.device)
+                mask_args = (*view.expand(b, hk, rep, l, l).stride(), True, view.dtype == torch.bool)
+            bm, bn, stages, warps = _flash_block_cfg(q.dtype, bd)
             scale = _eps_tensor(1.0 / math.sqrt(float(d)), acc_dtype, q.device)
             _flash_fwd_kernel[(triton.cdiv(l, bm), b * h)](
-                q, k, v, out, lse, cos, sin, l, scale, h, hk, rep, d, bm, bn,
-                rope,
+                q, k, v, out, lse, cos, sin, l, scale, h, hk, rep, d, bd, bm, bn,
+                attention_mask, *mask_args, rope,
                 q.dtype in (torch.float32, torch.float64),
                 tl.float64 if q.dtype == torch.float64 else tl.float32,
                 num_stages=stages, num_warps=warps,
             )
-            ctx.save_for_backward(q, k, v, out, lse)
+            ctx.save_for_backward(q, k, v, out, lse, attention_mask)
+            ctx.mask_args = mask_args
+            ctx.bd = bd
             ctx.rep = rep
             ctx.rope_cs = (cos, sin) if rope else None
             if rope:
@@ -2401,8 +2491,8 @@ if HAS_TORCH and HAS_TRITON:
         @staticmethod
         def backward(
             ctx: Any, do: "torch.Tensor"
-        ) -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", None, Optional["torch.Tensor"], None]:
-            q, k, v, out, lse = ctx.saved_tensors
+        ) -> Tuple[Optional["torch.Tensor"], ...]:
+            q, k, v, out, lse, mask = ctx.saved_tensors
             b, h, l, d = q.shape
             hk = k.shape[1]
             rep = ctx.rep
@@ -2421,7 +2511,7 @@ if HAS_TORCH and HAS_TRITON:
             dv_dtype = acc_dtype if rep > 1 else v.dtype
             dk_per_h = torch.empty(b, h, l, d, dtype=dk_dtype, device=k.device)
             dv_per_h = torch.empty(b, h, l, d, dtype=dv_dtype, device=v.device)
-            bm, bn, stages, warps = _flash_block_cfg(q.dtype, d, backward=True)
+            bm, bn, stages, warps = _flash_block_cfg(q.dtype, ctx.bd, backward=True)
             scale = _eps_tensor(1.0 / math.sqrt(float(d)), acc_dtype, q.device)
             do_c = do.contiguous()
             if q.dtype == torch.float64:
@@ -2436,16 +2526,34 @@ if HAS_TORCH and HAS_TRITON:
             #    transpose (BM, BN) -> (BN, BM) so the larger block runs along the pinned KV axis.
             # 2) Q-outer (dQ) across all B*H heads in parallel (0 atomic_add, deterministic).
             bm_kv, bn_kv = bn, bm
-            _flash_bwd_dkdv_kernel[(triton.cdiv(l, bn_kv), b * h)](
-                q_r, k_r, v, do_c, lse, delta, dk_per_h, dv_per_h, l, scale,
-                h, hk, rep, d, bm_kv, bn_kv,
-                ieee, tl_acc,
+            dmask = None
+            dkey = None
+            if mask is not None and mask.requires_grad:
+                dmask = torch.zeros_like(mask, memory_format=torch.contiguous_format)
+                if mask.ndim == 2:
+                    dkey = torch.empty_like(lse)
+                else:
+                    view = _attention_mask_view(dmask, b, hk, rep, l, l, q.device)
+                    mb, mh, mr = view.shape[:3]
+                    grid = (triton.cdiv(l, 16), triton.cdiv(l, 16), mb * mh * mr)
+                    _flash_bwd_bias_kernel[grid](
+                        q_r, k_r, v, do_c, lse, delta, mask, dmask, scale, l,
+                        b * h // (mb * mh * mr), h, hk, rep, d, min(ctx.bd, 64), 16,
+                        mb, mh, mr, *ctx.mask_args[:5], *view.stride(), tl_acc,
+                        num_stages=1, num_warps=4,
+                    )
+            bd = min(ctx.bd, 128)
+            n_parts = triton.cdiv(d, bd)
+            _flash_bwd_dkdv_kernel[(triton.cdiv(l, bn_kv), b * h, n_parts)](
+                q_r, k_r, v, do_c, lse, delta, dk_per_h, dv_per_h, dkey, l, scale,
+                h, hk, rep, d, bd, bm_kv, bn_kv,
+                mask, *ctx.mask_args, ieee, tl_acc,
                 num_stages=stages, num_warps=warps,
             )
-            _flash_bwd_dq_kernel[(triton.cdiv(l, bm), b * h)](
+            _flash_bwd_dq_kernel[(triton.cdiv(l, bm), b * h, n_parts)](
                 q_r, k_r, v, do_c, lse, delta, dq, l, scale,
-                h, hk, rep, d, bm, bn,
-                ieee, tl_acc,
+                h, hk, rep, d, bd, bm, bn,
+                mask, *ctx.mask_args, ieee, tl_acc,
                 num_stages=stages, num_warps=warps,
             )
             if rep > 1:
@@ -2470,15 +2578,18 @@ if HAS_TORCH and HAS_TRITON:
                     domega = ((dphi_q + dphi_k) * pos[:, None] * theta[None, :]).sum(dim=0).to(ctx.omega_dtype)
                 dq = _rope_rotate(dq, cos, sin, l, inverse=True)
                 dk = _rope_rotate(dk, cos, sin, l, inverse=True)
-            return dq, dk, dv, None, domega, None
+            if dkey is not None:
+                dmask[:, :l] = dkey.sum(1).sum_to_size(mask.shape[0], l)
+            return (dq, dk, dv, None, domega, None, dmask)[:len(ctx.needs_input_grad)]
 
 def triton_flash_attention(
-    q: "torch.Tensor", k: "torch.Tensor", v: "torch.Tensor"
+    q: "torch.Tensor", k: "torch.Tensor", v: "torch.Tensor",
+    attention_mask: Optional["torch.Tensor"] = None,
 ) -> "torch.Tensor":
     """q (B,H,L,D)、k/v (B,H_kv,L,D) → o (B,H,L,D)；因果 + GQA，不含 RoPE。"""
     if not (HAS_TORCH and HAS_TRITON):
         raise RuntimeError("需要 torch + triton")
-    return _FlashAttention.apply(q.contiguous(), k.contiguous(), v.contiguous())
+    return _FlashAttention.apply(q.contiguous(), k.contiguous(), v.contiguous(), None, None, 0, attention_mask)
 
 
 def triton_flash_attention_rope(
@@ -2489,6 +2600,7 @@ def triton_flash_attention_rope(
     cfg: Optional[LLMHierarchyConfig] = None,
     omega: Optional["torch.Tensor"] = None,
     offset: int = 0,
+    attention_mask: Optional["torch.Tensor"] = None,
 ) -> "torch.Tensor":
     """同 `triton_flash_attention`，但 q/k 传**未旋转**原样，RoPE 在核内完成（支持 `omega` 与 `offset`）。"""
     if not (HAS_TORCH and HAS_TRITON):
@@ -2499,7 +2611,7 @@ def triton_flash_attention_rope(
         acc = torch.float64 if q.dtype == torch.float64 else torch.float32
         inv_freq = _inv_freq_torch(cfg, acc, q.device)
     return _FlashAttention.apply(
-        q.contiguous(), k.contiguous(), v.contiguous(), inv_freq.contiguous(), omega, int(offset)
+        q.contiguous(), k.contiguous(), v.contiguous(), inv_freq.contiguous(), omega, int(offset), attention_mask
     )
 
 def triton_rmsnorm_forward(

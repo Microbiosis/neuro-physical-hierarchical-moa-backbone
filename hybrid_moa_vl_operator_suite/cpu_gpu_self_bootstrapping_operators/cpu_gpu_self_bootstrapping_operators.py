@@ -76,11 +76,14 @@ import hashlib
 import math
 import os
 import platform
+import sys
+import operator
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+import warnings
 from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -245,6 +248,73 @@ class BootstrapStageArtifact:
     ast_sha256: str = ""
     emit_next_stage_source: Optional[Callable[[], str]] = None
     hyperparams: Tuple[float, ...] = ()
+    forward_torch_cpu: Optional[Callable] = None
+    backward_torch_cpu: Optional[Callable] = None
+
+
+class _LazyDiagDict(dict):
+    """读取诊断项时才传回设备标量。"""
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if torch.is_tensor(value):
+            value = self[key] = value.item()
+        return value
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+    def copy(self):
+        return {k: self[k] for k in self}
+
+    def items(self):
+        return self.copy().items()
+
+    def values(self):
+        return self.copy().values()
+
+    def __repr__(self):
+        return repr(self.copy())
+
+
+class _ASTVectorKernelEvaluator:
+    """只解释生成器使用的算术运算和两个数学函数。"""
+    _ops = {ast.Add: operator.add, ast.Sub: operator.sub,
+            ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def __init__(self, tree):
+        fn, assignment, emitter = tree.body
+        self.args = [a.arg for a in fn.args.args]
+        self.steps = [(line.targets[0].id, line.value) for line in fn.body[:-1]]
+        self.result = fn.body[-1].value
+        self.template = tuple(v.value for v in assignment.value.elts)
+        self.emission = emitter.body[0].value
+
+    def _value(self, node, env):
+        if isinstance(node, ast.Name):
+            return env[node.id]
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in self._ops:
+            return self._ops[type(node.op)](self._value(node.left, env), self._value(node.right, env))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -self._value(node.operand, env)
+        if isinstance(node, ast.Attribute) and node.attr in ("exp", "sqrt"):
+            return getattr(np, node.attr)
+        if isinstance(node, ast.Subscript):
+            return self.template[node.slice.value]
+        if isinstance(node, ast.Call) and node.func.id in ("exp", "sqrt", "repr"):
+            return env[node.func.id](self._value(node.args[0], env))
+        raise ValueError("不支持的自举表达式")
+
+    def __call__(self, *inputs):
+        env = dict(zip(self.args, inputs, strict=True))
+        for key, expr in self.steps:
+            env[key] = self._value(expr, env)
+        return self._value(self.result, env)
+
+    def emit(self):
+        return self._value(self.emission, {"_SELF_TEMPLATE": self.template, "repr": repr})
+
 
 
 def _is_valid_bootstrap_diff(value: object, tol: float = 1e-12) -> bool:
@@ -376,6 +446,52 @@ def _backend_metrics(eager_ms: float, triton_ms: float | None, triton_available:
         "triton_ms": triton_ms if triton_available else None,
         "speedup": eager_ms / triton_ms if triton_available and triton_ms else None,
     }
+
+
+def _bind_cpu_buffers(lib):
+    """调用前校验所有指针的设备、布局和元素数量。"""
+    funcs = {}
+    for dtype, suffix in ((torch.float32, "_f32"), (torch.float64, "")):
+        for direction, count in (("forward", 15), ("backward", 29)):
+            fn = getattr(lib, "c_cpu_gpu_bootstrap_" + direction + suffix)
+            fn.argtypes = [ctypes.c_void_p] * count + [ctypes.c_int, ctypes.c_int]
+            fn.restype = None
+            funcs[dtype, direction] = fn
+
+    def call(args, grad=None):
+        first = args[0]
+        if first.ndim != 3 or first.dtype not in (torch.float32, torch.float64):
+            raise ValueError("自举输入必须为三维 float32 或 float64 张量")
+        batch, length, dim = first.shape
+        if dim < 1 or max(dim, batch * length, first.numel()) > 2**31 - 1:
+            raise ValueError("张量维度超出 C 内核索引范围")
+
+        def buffer(value, shape):
+            if value.device.type != "cpu" or value.shape != shape or value.layout != torch.strided:
+                raise ValueError("自举输入形状或设备不匹配")
+            return value.detach().resolve_neg().to(first.dtype).contiguous()
+
+        def pointers(values):
+            return [t.data_ptr() for t in (*values[:8], *values[8].unbind(), *values[9:])]
+
+        shapes = [first.shape] * 5 + [(dim,)] * 3 + [(3, dim)] + [(dim,)] * 3
+        buffers = [buffer(v, shape) for v, shape in zip(args, shapes, strict=True)]
+        inputs = pointers(buffers)
+        if grad is None:
+            out = torch.empty_like(buffers[0])
+            funcs[first.dtype, "forward"](*inputs, out.data_ptr(), batch * length, dim)
+            return out
+        go = buffer(grad, first.shape)
+        outputs = [torch.empty_like(v) for v in buffers]
+        funcs[first.dtype, "backward"](go.data_ptr(), *inputs, *pointers(outputs), batch * length, dim)
+        return tuple(v.to(arg.dtype) for v, arg in zip(outputs, args))
+
+    return lambda *args: call(args), lambda go, *args: call(args, go)
+
+
+def _legacy_arrays(args):
+    """兼容仅声明 NumPy 接口的第三方旧产物。"""
+    return tuple(t.detach().double().numpy() for t in args)
 
 
 class SelfBootstrappingCompilerEngine:
@@ -682,7 +798,12 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
     }}
 }}
 """
-        return _wrap_self_emitting_c99_source(c_src)
+        # 共享算法和双精度中间量，仅替换缓冲区元素类型。
+        f32 = c_src[c_src.index("BOOTSTRAP_API void c_cpu_gpu_bootstrap_forward("):]
+        f32 = f32.replace("double*", "float*")
+        f32 = f32.replace("bootstrap_forward(", "bootstrap_forward_f32(")
+        f32 = f32.replace("bootstrap_backward(", "bootstrap_backward_f32(")
+        return _wrap_self_emitting_c99_source(c_src + f32)
 
     @staticmethod
     def _synthesize_self_hosting_ast_source(
@@ -730,11 +851,10 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
         ast.fix_missing_locations(tree)
         ast_hash = _compute_ast_sha256(tree)
         src_hash = hashlib.sha256(py_source.encode("utf-8")).hexdigest()
-        code_obj = compile(tree, filename=f"<self_bootstrapped_stage_{stage_id}_ast_ir>", mode="exec")
-        ns: Dict[str, object] = {}
-        exec(code_obj, ns)
-        fn = ns["ast_synthesized_forward"]  # type: ignore
-        emit_fn = ns["ast_emit_self_source"]  # type: ignore
+        if py_source != cls._synthesize_self_hosting_ast_source(*hyperparams):
+            raise ValueError("自举源码与声明的计算图不一致")
+        fn = _ASTVectorKernelEvaluator(tree)
+        emit_fn = fn.emit
 
         def wrapped_ast_forward(
             x_x86: np.ndarray,
@@ -773,7 +893,7 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
             host_isa_detected=cls.detect_host_cpu_isa(),
             source_sha256=src_hash,
             binary_sha256="",
-            compiler_used="python_ast_bytecode_compiler",
+            compiler_used="python_ast_interpreter",
             native_so_path=None,
             forward_callable=wrapped_ast_forward,
             backward_callable=lambda go, x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, _hp=hyperparams: (
@@ -799,67 +919,12 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
         eps_roof: float = 0.15,
         lambda_boot: float = 0.40,
     ) -> Callable:
-        """
-        Synthesizes a Python AST module from `SSA_FORWARD_IR_SPEC`, parses it via `ast.parse`,
-        compiles it into live Python bytecode via `compile()`, and returns the executable function.
-        """
-        lines = [
-            "def ast_synthesized_forward(x8, xa, xv, p, c, th8, kap8, kapa, w8, wa, wv, ar, bs, eb, np):",
-            "    exp = np.exp",
-            "    sqrt = np.sqrt",
-            f"    gamma_flush = {gamma_flush:.16e}",
-            f"    gamma_barrier = {gamma_barrier:.16e}",
-            f"    gamma_rvwmo = {gamma_rvwmo:.16e}",
-            f"    eps_rvv = {eps_rvv:.16e}",
-            f"    gamma_warp = {gamma_warp:.16e}",
-            f"    eps_roof = {eps_roof:.16e}",
-            f"    lambda_boot = {lambda_boot:.16e}",
-        ]
-        for var_name, expr in SSA_FORWARD_IR_SPEC:
-            lines.append(f"    {var_name} = {expr}")
-        lines.append("    return out")
-        src = "\n".join(lines)
-
-        tree = ast.parse(src, filename="<self_bootstrapped_tri_isa_ast_ir>", mode="exec")
-        ast.fix_missing_locations(tree)
-        code_obj = compile(tree, filename="<self_bootstrapped_tri_isa_ast_ir>", mode="exec")
-        ns: Dict[str, object] = {}
-        exec(code_obj, ns)
-        fn = ns["ast_synthesized_forward"]  # type: ignore
-
-        def wrapped_ast_forward(
-            x_x86: np.ndarray,
-            x_arm: np.ndarray,
-            x_rv: np.ndarray,
-            p_gpu: np.ndarray,
-            c_ir: np.ndarray,
-            theta_x86: np.ndarray,
-            kappa_x86: np.ndarray,
-            kappa_arm: np.ndarray,
-            w_isa_logits: np.ndarray,
-            alpha_roof: np.ndarray,
-            beta_simt: np.ndarray,
-            eta_boot: np.ndarray,
-        ) -> np.ndarray:
-            return fn(
-                x_x86,
-                x_arm,
-                x_rv,
-                p_gpu,
-                c_ir,
-                theta_x86[None, None, :],
-                kappa_x86[None, None, :],
-                kappa_arm[None, None, :],
-                w_isa_logits[0][None, None, :],
-                w_isa_logits[1][None, None, :],
-                w_isa_logits[2][None, None, :],
-                alpha_roof[None, None, :],
-                beta_simt[None, None, :],
-                eta_boot[None, None, :],
-                np,
-            )
-
-        return wrapped_ast_forward
+        """构造受限的向量表达式解释器。"""
+        hp = (gamma_flush, gamma_barrier, gamma_rvwmo, eps_rvv, gamma_warp, eps_roof, lambda_boot)
+        engine = SelfBootstrappingCompilerEngine
+        return engine._compile_python_ast_stage_source(
+            engine._synthesize_self_hosting_ast_source(*hp), 0, hp
+        ).forward_callable
 
     @classmethod
     def compile_c99_shared_library(
@@ -869,10 +934,7 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
         build_dir: str,
         hyperparams: Optional[Tuple[float, float, float, float, float, float, float]] = None,
     ) -> BootstrapStageArtifact:
-        """
-        Compiles `c_source` into a native `.so` shared library using `/usr/bin/gcc -O3 -shared -fPIC`
-        and binds its forward and backward functions via `ctypes`.
-        """
+        """按宿主平台编译共享库，并绑定数组及张量接口。"""
         src_hash = hashlib.sha256(c_source.encode("utf-8")).hexdigest()
         host_isa_desc = cls.detect_host_cpu_isa()
         cc_bin = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
@@ -882,21 +944,39 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
             stage_subdir = os.path.join(build_dir, f"stage_{stage_id}")
             os.makedirs(stage_subdir, exist_ok=True)
             c_path = os.path.join(stage_subdir, "bootstrap_kernel.c")
-            so_path = os.path.join(stage_subdir, "bootstrap_kernel.so")
-            with open(c_path, "w", encoding="utf-8") as f:
+            flags = ["-O3", "-g0", "-frandom-seed=2026"]
+            libs = []
+            if os.name == "nt":
+                suffix = ".dll"
+                # clang-cl 的 -g0 仍会请求调试目录，PDB 包含每一阶段的绝对路径。
+                flags.remove("-g0")
+                reproducible = "-Wl,/Brepro" if "clang" in os.path.basename(cc_bin).lower() else "-Wl,--no-insert-timestamp"
+                if "clang" in os.path.basename(cc_bin).lower() and shutil.which("lld-link"):
+                    flags.extend(["-fuse-ld=lld", "-Wl,/debug:none"])
+                flags.extend(["-shared", reproducible])
+            elif sys.platform == "darwin":
+                suffix = ".dylib"
+                flags.extend(["-fPIC", "-dynamiclib", "-Wl,-no_uuid"])
+            else:
+                suffix = ".so"
+                flags.extend(["-fPIC", "-shared", "-Wl,--build-id=none"])
+                libs.append("-lm")
+            filename = "bootstrap_kernel" + suffix
+            so_path = os.path.abspath(os.path.join(stage_subdir, filename))
+            with open(c_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(c_source)
-
-            cmd = [
-                cc_bin, "-O3", "-fPIC", "-shared", "-g0",
-                "-frandom-seed=2026", "-Wl,--build-id=none",
-                "bootstrap_kernel.c", "-o", "bootstrap_kernel.so", "-lm"
-            ]
-            subprocess.run(cmd, cwd=stage_subdir, check=True, capture_output=True)
+            cmd = [cc_bin, *flags, "bootstrap_kernel.c", "-o", filename, *libs]
+            subprocess.run(cmd, cwd=stage_subdir, check=True, capture_output=True, timeout=60)
 
             with open(so_path, "rb") as bf:
                 bin_hash = hashlib.sha256(bf.read()).hexdigest()
 
             lib = ctypes.CDLL(so_path)
+            if os.name == "nt":
+                import _ctypes
+                import weakref
+                # 函数引用持有库。退出时先释放映射，避免临时目录残留锁定的 DLL。
+                weakref.finalize(lib, _ctypes.FreeLibrary, lib._handle)
             dbl_ptr = ctypes.POINTER(ctypes.c_double)
 
             c_fwd = lib.c_cpu_gpu_bootstrap_forward
@@ -1094,12 +1174,15 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
                 if hyperparams is not None
                 else (0.35, 0.30, 0.25, 0.20, 0.30, 0.15, 0.40)
             )
+            torch_fwd, torch_bwd = _bind_cpu_buffers(lib) if HAS_TORCH else (None, None)
             return BootstrapStageArtifact(
                 stage_id=stage_id,
+                forward_torch_cpu=torch_fwd,
+                backward_torch_cpu=torch_bwd,
                 host_isa_detected=host_isa_desc,
                 source_sha256=src_hash,
                 binary_sha256=bin_hash,
-                compiler_used=f"{cc_bin} -O3 -fPIC -shared",
+                compiler_used=" ".join([cc_bin, *flags]),
                 native_so_path=so_path,
                 forward_callable=native_forward,
                 backward_callable=native_backward,
@@ -1107,8 +1190,14 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
                 emit_next_stage_source=emit_next_stage_c_source,
                 hyperparams=hp_tuple,
             )
-          except (subprocess.SubprocessError, OSError, AttributeError):
-            pass
+          except (subprocess.SubprocessError, OSError, AttributeError) as exc:
+            detail = (getattr(exc, "stderr", b"") or b"").decode(errors="replace")[-1024:]
+            warnings.warn(
+                f"Native bootstrap stage {stage_id} compilation failed "
+                f"({type(exc).__name__}: {exc} {detail}); falling back to self-hosting Python AST stage.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         hp = (
             tuple(float(v) for v in hyperparams)
@@ -1606,15 +1695,15 @@ if HAS_TRITON:
             tl.store(GradPGPU_ptr + off, dp.to(GradPGPU_ptr.dtype.element_ty), mask=mask)
             tl.store(GradCIR_ptr + off, dc.to(GradCIR_ptr.dtype.element_ty), mask=mask)
 
-            tl.atomic_add(GradTheta8_ptr + cols, d_theta_x86.to(GradTheta8_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradKappa8_ptr + cols, d_kappa_x86.to(GradKappa8_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradKappaA_ptr + cols, d_kappa_arm.to(GradKappaA_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradW8_ptr + cols, d_w8.to(GradW8_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradWA_ptr + cols, d_wa.to(GradWA_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradWV_ptr + cols, d_wv.to(GradWV_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlphaRoof_ptr + cols, d_alpharoof.to(GradAlphaRoof_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradBetaSIMT_ptr + cols, d_betasimt.to(GradBetaSIMT_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradEtaBoot_ptr + cols, d_etaboot.to(GradEtaBoot_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradTheta8_ptr + off, d_theta_x86.to(GradTheta8_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappa8_ptr + off, d_kappa_x86.to(GradKappa8_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradKappaA_ptr + off, d_kappa_arm.to(GradKappaA_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradW8_ptr + off, d_w8.to(GradW8_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradWA_ptr + off, d_wa.to(GradWA_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradWV_ptr + off, d_wv.to(GradWV_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlphaRoof_ptr + off, d_alpharoof.to(GradAlphaRoof_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradBetaSIMT_ptr + off, d_betasimt.to(GradBetaSIMT_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradEtaBoot_ptr + off, d_etaboot.to(GradEtaBoot_ptr.dtype.element_ty), mask=mask)
 
 
     @triton.jit
@@ -2450,24 +2539,17 @@ if HAS_TORCH:
                 bootstrap_artifact is not None
                 and getattr(bootstrap_artifact, "native_so_path", None)
                 and artifact_hp_matches
-                and not x_x86.is_cuda
+                and x_x86.device.type == "cpu"
+                and x_x86.dtype in (torch.float32, torch.float64)
             ):
-                native_args = tuple(
-                    t.detach().cpu().double().numpy()
-                    for t in (
-                        x_x86, x_arm, x_rv, p_gpu, c_ir,
-                        theta_x86, kappa_x86, kappa_arm, w_isa_logits,
-                        alpha_roof, beta_simt, eta_boot,
-                    )
-                )
-                y_native = bootstrap_artifact.forward_callable(*native_args)
+                args = (x_x86, x_arm, x_rv, p_gpu, c_ir, theta_x86, kappa_x86,
+                        kappa_arm, w_isa_logits, alpha_roof, beta_simt, eta_boot)
                 ctx.used_native = True
-                ctx.save_for_backward(
-                    x_x86, x_arm, x_rv, p_gpu, c_ir,
-                    theta_x86, kappa_x86, kappa_arm, w_isa_logits,
-                    alpha_roof, beta_simt, eta_boot,
-                )
-                return torch.from_numpy(y_native).to(device=x_x86.device, dtype=x_x86.dtype)
+                ctx.save_for_backward(*args)
+                if getattr(bootstrap_artifact, "forward_torch_cpu", None) is not None:
+                    return bootstrap_artifact.forward_torch_cpu(*args)
+                y_native = bootstrap_artifact.forward_callable(*_legacy_arrays(args))
+                return torch.from_numpy(y_native).to(x_x86)
             ctx.gamma_flush = gamma_flush
             ctx.gamma_barrier = gamma_barrier
             ctx.gamma_rvwmo = gamma_rvwmo
@@ -2596,12 +2678,10 @@ if HAS_TORCH:
         def backward(ctx, grad_out: torch.Tensor):
             if getattr(ctx, "used_native", False):
                 saved = ctx.saved_tensors
-                native_args = tuple(
-                    t.detach().cpu().double().numpy() for t in saved
-                )
-                grads = ctx.bootstrap_artifact.backward_callable(
-                    grad_out.detach().cpu().double().numpy(), *native_args
-                )
+                if getattr(ctx.bootstrap_artifact, "backward_torch_cpu", None) is not None:
+                    gradients = ctx.bootstrap_artifact.backward_torch_cpu(grad_out, *saved)
+                    return (*gradients, *((None,) * 8))
+                grads = ctx.bootstrap_artifact.backward_callable(*_legacy_arrays((grad_out, *saved)))
 
                 def to_tensor(name: str, reference: torch.Tensor) -> torch.Tensor:
                     return torch.from_numpy(grads[name]).to(
@@ -2644,15 +2724,9 @@ if HAS_TORCH:
                 d_pgpu = torch.empty_like(p, memory_format=torch.contiguous_format)
                 d_cir = torch.empty_like(c, memory_format=torch.contiguous_format)
 
-                d_theta_x86 = torch.zeros_like(theta_x86, dtype=acc_dtype)
-                d_kappa_x86 = torch.zeros_like(kappa_x86, dtype=acc_dtype)
-                d_kappa_arm = torch.zeros_like(kappa_arm, dtype=acc_dtype)
-                d_w8 = torch.zeros_like(w8, dtype=acc_dtype)
-                d_wa = torch.zeros_like(wa, dtype=acc_dtype)
-                d_wv = torch.zeros_like(wv, dtype=acc_dtype)
-                d_alpharoof = torch.zeros_like(alpha_roof, dtype=acc_dtype)
-                d_betasimt = torch.zeros_like(beta_simt, dtype=acc_dtype)
-                d_etaboot = torch.zeros_like(eta_boot, dtype=acc_dtype)
+                partials = torch.empty((9, num_rows, D), dtype=acc_dtype, device=x8.device)
+                (d_theta_x86, d_kappa_x86, d_kappa_arm, d_w8, d_wa, d_wv,
+                 d_alpharoof, d_betasimt, d_etaboot) = partials.unbind()
 
                 fused_cpu_gpu_bootstrap_bwd_kernel[grid](
                     grad_out.contiguous(), x8, xa, xv, p, c,
@@ -2669,6 +2743,8 @@ if HAS_TORCH:
                     lambda_boot=ctx.lambda_boot,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                (d_theta_x86, d_kappa_x86, d_kappa_arm, d_w8, d_wa, d_wv,
+                 d_alpharoof, d_betasimt, d_etaboot) = partials.sum(dim=1).unbind()
                 d_w_isa_logits = torch.stack([d_w8, d_wa, d_wv], dim=0).to(w8.dtype)
                 return (
                     d_x8, d_xa, d_xv, d_pgpu, d_cir,
@@ -2917,16 +2993,16 @@ if HAS_TORCH:
                 epc = p_gpu.pow(2) + c_ir.pow(2)
                 i_arith = self.alpha_roof.view(1, 1, -1).pow(2) * epc
                 w_roof = 1.0 - 1.0 / (1.0 + i_arith + self.config.eps_roof)
-                diagnostics = {
-                    "cpu_x86_64_dispatch_weight": float(pi_isa[0].mean().item()),
-                    "cpu_arm64_dispatch_weight": float(pi_isa[1].mean().item()),
-                    "cpu_riscv_dispatch_weight": float(pi_isa[2].mean().item()),
-                    "mean_x86_speculative_gate": float(g_x86.mean().item()),
-                    "mean_arm64_sve_predicate": float(p_sve.mean().item()),
-                    "mean_riscv_vsetvli_lmul": float(l_vsetvli.mean().item()),
-                    "mean_gpu_roofline_utilization": float(w_roof.mean().item()),
+                diagnostics = _LazyDiagDict({
+                    "cpu_x86_64_dispatch_weight": pi_isa[0].mean().detach(),
+                    "cpu_arm64_dispatch_weight": pi_isa[1].mean().detach(),
+                    "cpu_riscv_dispatch_weight": pi_isa[2].mean().detach(),
+                    "mean_x86_speculative_gate": g_x86.mean().detach(),
+                    "mean_arm64_sve_predicate": p_sve.mean().detach(),
+                    "mean_riscv_vsetvli_lmul": l_vsetvli.mean().detach(),
+                    "mean_gpu_roofline_utilization": w_roof.mean().detach(),
                     "bootstrap_fixed_point_verified": float(_bootstrap_verified(self.bootstrap_report)),
-                }
+                })
             return out, diagnostics
 
         def __getstate__(self):
@@ -3076,7 +3152,7 @@ if HAS_TORCH:
                         res_q = qa - (one_m_a * q_prev + alpha * (uq.to(acc_dtype) + gqp * tp + gqq * tq))
                         tol = 1e-9 if is_fp64 else (1e-5 if up.dtype == torch.float32 else 1e-2)
                         max_res = torch.maximum(res_p.abs().amax(), res_q.abs().amax())
-                        converged = bool((max_res <= tol).item())
+                        converged = max_res <= tol
 
             ctx.rho_max = float(rho_max)
             ctx.max_iters = int(max_iters)
@@ -3293,11 +3369,11 @@ if HAS_TORCH:
                      + self.gqp_raw.float().pow(2) + self.gqq_raw.float().pow(2))
                 ) / r_norm
                 alpha = torch.sigmoid(self.alpha_raw.float())
-                diagnostics = {
-                    "max_banach_contraction_rho": float((alpha * frob).max().item()),
-                    "mean_step_alpha": float(alpha.mean().item()),
-                    "mean_eq_norm": float(torch.sqrt(p_eq.float().pow(2) + q_eq.float().pow(2)).mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "max_banach_contraction_rho": (alpha * frob).max().detach(),
+                    "mean_step_alpha": alpha.mean().detach(),
+                    "mean_eq_norm": torch.sqrt(p_eq.float().pow(2) + q_eq.float().pow(2)).mean().detach(),
+                })
             return out, diagnostics
 
 if not HAS_TORCH:

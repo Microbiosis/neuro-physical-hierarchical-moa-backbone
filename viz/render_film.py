@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -60,6 +61,10 @@ def _register_cjk_font():
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+        "C:/Windows/Fonts/Deng.ttf",
     ]
     for p in cands:
         if not os.path.exists(p):
@@ -483,6 +488,10 @@ SCENES = [sc1, sc2, sc3, sc4, sc5]
 
 
 def main():
+    if shutil.which("ffmpeg") is None:
+        raise FileNotFoundError(
+            "ffmpeg is required to encode output video frames but was not found on PATH."
+        )
     d = dict(np.load(DATA))
     total = sum(c[4] for c in CH) + 4.0 + 4.0
     print(f"[render] {len(CH)} 章（4 地层 + 不变量）+ 片头片尾，共 {total:.1f}s @ {FPS}fps")
@@ -522,8 +531,6 @@ def main():
     print(f"[render] done -> {final}  ({sz:.2f} MB, {total:.1f}s)")
 
     if "--keep-frames" not in sys.argv:
-        import shutil
-
         for s in segs:
             os.remove(s)
         shutil.rmtree(FRAMES, ignore_errors=True)

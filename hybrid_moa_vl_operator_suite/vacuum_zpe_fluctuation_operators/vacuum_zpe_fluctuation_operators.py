@@ -95,6 +95,7 @@ class VacuumZPEFluctuationConfig:
     eps_casimir: float = 0.25             # Casimir cavity short-distance ultraviolet cutoff
     eps_zpe_floor: float = 0.05           # Minimum irreducible Planck/Heisenberg zero-point floor
     rms_norm_eps: float = 1e-6
+    causal: bool = False
 
 
 @dataclass
@@ -113,8 +114,14 @@ class GaussianQuantumOpticsConfig:
     max_squeezing_frac: float = 0.45      # Sub-threshold OPO stability margin: |r| <= frac * gamma * dt
     disable_squeezing_covariance: bool = False  # Ablation switch: isotropic SQL mode (no squeezing/QCRB)
     rms_norm_eps: float = 1e-6
+    polarization_mode: str = "piecewise_fp16"
+    fp16_safe_grad_clamp: bool = False
 
     def __post_init__(self) -> None:
+        if self.polarization_mode not in ("piecewise_fp16", "smooth_mollified"):
+            raise ValueError("polarization_mode must be 'piecewise_fp16' or 'smooth_mollified'")
+        if not isinstance(self.fp16_safe_grad_clamp, bool):
+            raise TypeError("fp16_safe_grad_clamp must be a bool")
         if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
             raise ValueError(f"d_model must be a positive even integer, got {self.d_model!r}.")
         if not math.isfinite(self.dt_step) or self.dt_step <= 0.0:
@@ -305,11 +312,11 @@ if HAS_TRITON:
             tl.store(GradQ_ptr + off, dq.to(GradQ_ptr.dtype.element_ty), mask=mask)
             tl.store(GradP_ptr + off, dp.to(GradP_ptr.dtype.element_ty), mask=mask)
             tl.store(GradBGap_ptr + off, db_gap.to(GradBGap_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradOmegaZPE_ptr + cols, d_omegazpe.to(GradOmegaZPE_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradRSqueeze_ptr + cols, d_rsqueeze.to(GradRSqueeze_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradMGap_ptr + cols, d_mgap.to(GradMGap_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradAlphaCas_ptr + cols, d_alphacas.to(GradAlphaCas_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradBetaZPE_ptr + cols, d_betazpe.to(GradBetaZPE_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradOmegaZPE_ptr + row_id * D_MODEL + cols, d_omegazpe.to(GradOmegaZPE_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradRSqueeze_ptr + row_id * D_MODEL + cols, d_rsqueeze.to(GradRSqueeze_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradMGap_ptr + row_id * D_MODEL + cols, d_mgap.to(GradMGap_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradAlphaCas_ptr + row_id * D_MODEL + cols, d_alphacas.to(GradAlphaCas_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradBetaZPE_ptr + row_id * D_MODEL + cols, d_betazpe.to(GradBetaZPE_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def fused_gaussian_quantum_channel_fwd_kernel(
@@ -512,11 +519,11 @@ if HAS_TRITON:
         GradVqq0_ptr,   # [B, M]
         GradVqp0_ptr,   # [B, M]
         GradVpp0_ptr,   # [B, M]
-        GradGamma_ptr,  # [M] atomic-accumulated in ACC
-        GradOmega0_ptr, # [M] atomic-accumulated in ACC
-        GradAlphaCas_ptr, # [M] atomic-accumulated in ACC
-        GradMGap_ptr,   # [M] atomic-accumulated in ACC
-        GradNTh_ptr,    # [M] atomic-accumulated in ACC
+        GradGamma_ptr,  # [rows, M] partial in ACC
+        GradOmega0_ptr, # [rows, M] partial in ACC
+        GradAlphaCas_ptr, # [rows, M] partial in ACC
+        GradMGap_ptr,   # [rows, M] partial in ACC
+        GradNTh_ptr,    # [rows, M] partial in ACC
         dt_arg,
         hbar_arg,
         ecas_arg,
@@ -529,7 +536,7 @@ if HAS_TRITON:
     ):
         """
         Single-launch reverse-time persistent SRAM BPTT kernel for the 5-state
-        Gaussian Quantum Channel. Zero extra HBM checkpoint buffers and only 1 atomic_add
+        Gaussian Quantum Channel. Zero extra HBM checkpoint buffers and one partial store
         per (b, block_m) for all 5 channel parameters.
         """
         b_idx = tl.program_id(0)
@@ -762,13 +769,13 @@ if HAS_TRITON:
         tl.store(GradVqp0_ptr + init_off, adj_vqp.to(GradVqp0_ptr.dtype.element_ty), mask=mask)
         tl.store(GradVpp0_ptr + init_off, adj_vpp.to(GradVpp0_ptr.dtype.element_ty), mask=mask)
 
-        # Single atomic_add per (b, block_m) for all 5 channel parameters
+        # One independent partial per (b, block_m) for all 5 channel parameters
         acc_dgam = acc_dlam * (-0.5 * dt_v * lam)
-        tl.atomic_add(GradGamma_ptr + cols, acc_dgam.to(GradGamma_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradOmega0_ptr + cols, acc_dom0.to(GradOmega0_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradAlphaCas_ptr + cols, acc_dacas.to(GradAlphaCas_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradMGap_ptr + cols, acc_dmg.to(GradMGap_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradNTh_ptr + cols, acc_dnth.to(GradNTh_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradGamma_ptr + b_idx * M_CH + cols, acc_dgam.to(GradGamma_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradOmega0_ptr + b_idx * M_CH + cols, acc_dom0.to(GradOmega0_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradAlphaCas_ptr + b_idx * M_CH + cols, acc_dacas.to(GradAlphaCas_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradMGap_ptr + b_idx * M_CH + cols, acc_dmg.to(GradMGap_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradNTh_ptr + b_idx * M_CH + cols, acc_dnth.to(GradNTh_ptr.dtype.element_ty), mask=mask)
 
 else:
     def fused_vacuum_zpe_casimir_schwinger_fwd_kernel(*args, **kwargs):
@@ -956,6 +963,7 @@ class VacuumZPEAnalyticalKernels:
         q: np.ndarray,
         p: np.ndarray,
         vacuum_modes: np.ndarray,
+        causal: bool = False,
     ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
         """
         Non-Local Virtual Boson Vacuum Correlator (`O(L * R_vac * D)`).
@@ -968,6 +976,31 @@ class VacuumZPEAnalyticalKernels:
 
         joint_qp = 0.5 * (q + p)
         scores_emit = np.einsum("rd,bld->brl", vacuum_modes, joint_qp) * scale
+        if causal:
+            # 各步只保存新输入的归一化权重和当前模式摘要，无 L×L 序列矩阵。
+            alphas = np.empty_like(scores_emit)
+            summaries = np.empty((*scores_emit.shape, D), dtype=np.result_type(scores_emit, p))
+            peak = scores_emit[:, :, 0]
+            total = np.zeros_like(peak)
+            accum = np.zeros_like(summaries[:, :, 0])
+            for t in range(L):
+                score = scores_emit[:, :, t]
+                next_peak = np.maximum(peak, score)
+                keep, weight = np.exp(peak - next_peak), np.exp(score - next_peak)
+                total = keep * total + weight
+                accum = keep[..., None] * accum + weight[..., None] * p[:, t, None, :]
+                summaries[:, :, t] = accum / total[..., None]
+                alphas[:, :, t] = weight / total
+                peak = next_peak
+            logits = np.einsum("bld,brld->blr", q, summaries) * scale
+            weights = np.exp(logits - logits.max(axis=-1, keepdims=True))
+            attn_abs = weights / weights.sum(axis=-1, keepdims=True)
+            b_gap = np.einsum("blr,brld->bld", attn_abs, summaries)
+            return b_gap, {
+                "q": q, "p": p, "vacuum_modes": vacuum_modes, "joint_qp": joint_qp,
+                "attn_emit": alphas, "v_boson": summaries, "attn_abs": attn_abs,
+                "scale": np.array(scale),
+            }
         se_max = np.max(scores_emit, axis=-1, keepdims=True)
         exp_se = np.exp(scores_emit - se_max)
         attn_emit = exp_se / np.sum(exp_se, axis=-1, keepdims=True)   # [B, R_vac, L]
@@ -1008,6 +1041,29 @@ class VacuumZPEAnalyticalKernels:
         v_boson = cache["v_boson"]
         attn_abs = cache["attn_abs"]
         scale = float(cache["scale"])
+
+        if v_boson.ndim == 4:
+            d_attn = np.einsum("bld,brld->blr", grad_bgap, v_boson)
+            ds = attn_abs * (d_attn - (d_attn * attn_abs).sum(-1, keepdims=True)) * scale
+            d_q = np.einsum("blr,brld->bld", ds, v_boson)
+            dv = (np.einsum("blr,bld->brld", attn_abs, grad_bgap)
+                  + np.einsum("blr,bld->brld", ds, q))
+            # 反向递推模式摘要及其对数配分函数，避免反向展开全前缀权重。
+            carry = np.zeros_like(dv[:, :, 0])
+            d_log_total = np.zeros_like(carry[..., 0])
+            d_emit = np.empty_like(attn_emit)
+            d_p = np.empty_like(d_q)
+            for t in reversed(range(q.shape[1])):
+                weight = attn_emit[:, :, t]
+                carry += dv[:, :, t]
+                d_p[:, t] = np.einsum("br,brd->bd", weight, carry)
+                local = (carry * (p[:, t, None, :] - v_boson[:, :, t])).sum(-1)
+                d_emit[:, :, t] = weight * (local + d_log_total)
+                d_log_total -= d_emit[:, :, t]
+                carry *= (1 - weight)[..., None]
+            d_modes = np.einsum("brl,bld->rd", d_emit, joint_qp) * scale
+            d_half = np.einsum("brl,rd->bld", d_emit, vacuum_modes) * (0.5 * scale)
+            return {"d_q": d_q + d_half, "d_p": d_p + d_half, "d_modes": d_modes}
 
         d_attn_abs = np.einsum("bld,brd->blr", grad_bgap, v_boson)
         d_vboson = np.einsum("blr,bld->brd", attn_abs, grad_bgap)
@@ -1108,6 +1164,60 @@ class VacuumZPEAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
+
+    def _prefix_pool(query, key, value, anchors, scale):
+        """逐步更新每个锚点的归一化摘要，保留线性步数和稳定的指数范围。"""
+        dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+        logits = torch.einsum("rhd,blhd->blhr", anchors, key).to(dtype) * scale
+        running_max = logits[:, 0].detach()
+        total = torch.zeros_like(running_max)
+        mixed = torch.zeros((*running_max.shape, value.size(-1)), dtype=dtype, device=query.device)
+        outputs = []
+        for t, score in enumerate(logits.unbind(dim=1)):
+            peak = torch.maximum(running_max, score.detach())
+            keep = (running_max - peak).exp()
+            weight = (score - peak).exp()
+            total = keep * total + weight
+            mixed = keep[..., None] * mixed + weight[..., None] * value[:, t, :, None, :]
+            summary = mixed / total[..., None]
+            attention = (query[:, t, :, None, :] * summary).sum(-1) * scale
+            outputs.append((attention.softmax(-1)[..., None] * summary).sum(-2))
+            running_max = peak
+        return torch.stack(outputs, dim=1).to(query.dtype)
+
 
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6):
@@ -1218,11 +1328,12 @@ if HAS_TORCH:
                 d_q = torch.empty_like(q, memory_format=torch.contiguous_format)
                 d_p = torch.empty_like(p, memory_format=torch.contiguous_format)
                 d_bgap = torch.empty_like(b_gap, memory_format=torch.contiguous_format)
-                d_omegazpe = torch.zeros_like(omega_zpe, dtype=acc_dtype)
-                d_rsqueeze = torch.zeros_like(r_squeeze, dtype=acc_dtype)
-                d_mgap = torch.zeros_like(m_gap, dtype=acc_dtype)
-                d_alphacas = torch.zeros_like(alpha_cas, dtype=acc_dtype)
-                d_betazpe = torch.zeros_like(beta_zpe, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_omegazpe = omega_zpe.new_empty((num_rows, *omega_zpe.shape), dtype=acc_dtype)
+                d_rsqueeze = r_squeeze.new_empty((num_rows, *r_squeeze.shape), dtype=acc_dtype)
+                d_mgap = m_gap.new_empty((num_rows, *m_gap.shape), dtype=acc_dtype)
+                d_alphacas = alpha_cas.new_empty((num_rows, *alpha_cas.shape), dtype=acc_dtype)
+                d_betazpe = beta_zpe.new_empty((num_rows, *beta_zpe.shape), dtype=acc_dtype)
 
                 fused_vacuum_zpe_casimir_schwinger_bwd_kernel[grid](
                     grad_out.contiguous(), q, p, b_gap,
@@ -1232,6 +1343,11 @@ if HAS_TORCH:
                     D, D_MODEL=D, eps_casimir=ctx.eps_casimir, eps_zpe_floor=ctx.eps_zpe_floor,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_omegazpe = d_omegazpe.sum(dim=0)
+                d_rsqueeze = d_rsqueeze.sum(dim=0)
+                d_mgap = d_mgap.sum(dim=0)
+                d_alphacas = d_alphacas.sum(dim=0)
+                d_betazpe = d_betazpe.sum(dim=0)
                 return (
                     d_q, d_p, d_bgap,
                     d_omegazpe.to(omega_zpe.dtype),
@@ -1335,16 +1451,19 @@ if HAS_TORCH:
             p_h = p.view(B, L, H, Dh)
             modes_h = self.vacuum_modes.view(self.num_vacuum_modes, H, Dh)
             joint_qp = 0.5 * (q_h + p_h)
-            attn_emit = F.softmax(
-                torch.einsum("rhd,blhd->bhrl", modes_h, joint_qp) * scale,
-                dim=-1,
-            )
-            v_boson = torch.einsum("bhrl,blhd->bhrd", attn_emit, p_h)
-            attn_abs = F.softmax(
-                torch.einsum("blhd,bhrd->bhlr", q_h, v_boson) * scale,
-                dim=-1,
-            )
-            b_gap = torch.einsum("bhlr,bhrd->blhd", attn_abs, v_boson).reshape(B, L, D)
+            if self.config.causal:
+                b_gap = _prefix_pool(q_h, joint_qp, p_h, modes_h, scale).reshape(B, L, D)
+            else:
+                attn_emit = F.softmax(
+                    torch.einsum("rhd,blhd->bhrl", modes_h, joint_qp) * scale,
+                    dim=-1,
+                )
+                v_boson = torch.einsum("bhrl,blhd->bhrd", attn_emit, p_h)
+                attn_abs = F.softmax(
+                    torch.einsum("blhd,bhrd->bhlr", q_h, v_boson) * scale,
+                    dim=-1,
+                )
+                b_gap = torch.einsum("bhlr,bhrd->blhd", attn_abs, v_boson).reshape(B, L, D)
 
             fused = FusedVacuumZPECasimirSchwingerFunction.apply(
                 q, p, b_gap,
@@ -1368,11 +1487,11 @@ if HAS_TORCH:
                     self.config.eps_casimir + b_gap.pow(2)
                 ).pow(2)
                 g_schw = torch.exp(-self.m_gap.view(1, 1, -1).pow(2) / e_vac)
-                diagnostics = {
-                    "mean_vacuum_zpe_energy": float(e_vac.mean().item()),
-                    "mean_casimir_pressure_kernel": float(w_cas.mean().item()),
-                    "mean_schwinger_pair_rate": float(g_schw.mean().item()),
-                }
+                diagnostics = _LazyDiagDict({
+                    "mean_vacuum_zpe_energy": e_vac.mean(),
+                    "mean_casimir_pressure_kernel": w_cas.mean(),
+                    "mean_schwinger_pair_rate": g_schw.mean(),
+                })
             return out, diagnostics
 
 
@@ -1607,11 +1726,12 @@ if HAS_TORCH:
                 grad_vqp0 = torch.empty_like(vqp0_c, memory_format=torch.contiguous_format)
                 grad_vpp0 = torch.empty_like(vpp0_c, memory_format=torch.contiguous_format)
 
-                grad_gam = torch.zeros_like(gam_c, dtype=acc_dtype)
-                grad_om0 = torch.zeros_like(om0_c, dtype=acc_dtype)
-                grad_acas = torch.zeros_like(acas_c, dtype=acc_dtype)
-                grad_mg = torch.zeros_like(mg_c, dtype=acc_dtype)
-                grad_nth = torch.zeros_like(nth_c, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_gam = gam_c.new_empty((B, *gam_c.shape), dtype=acc_dtype)
+                grad_om0 = om0_c.new_empty((B, *om0_c.shape), dtype=acc_dtype)
+                grad_acas = acas_c.new_empty((B, *acas_c.shape), dtype=acc_dtype)
+                grad_mg = mg_c.new_empty((B, *mg_c.shape), dtype=acc_dtype)
+                grad_nth = nth_c.new_empty((B, *nth_c.shape), dtype=acc_dtype)
 
                 block_m = 64 if M >= 64 else max(16, triton.next_power_of_2(M))
                 grid = (B, triton.cdiv(M, block_m))
@@ -1632,6 +1752,11 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                grad_gam = grad_gam.sum(dim=0)
+                grad_om0 = grad_om0.sum(dim=0)
+                grad_acas = grad_acas.sum(dim=0)
+                grad_mg = grad_mg.sum(dim=0)
+                grad_nth = grad_nth.sum(dim=0)
                 return (
                     grad_uq, grad_up, grad_dg, grad_ef, grad_rs, grad_th,
                     grad_q0, grad_p0, grad_vqq0, grad_vqp0, grad_vpp0,
@@ -1840,10 +1965,41 @@ if HAS_TORCH:
             )
 
 
-    def _stokes_pair(sx: torch.Tensor, sy: torch.Tensor, offset: float = 0.0):
-        """在求方向和相位前处理未定义的偏振，避免对零半径求导。"""
+    class _SafeHalfProjection(torch.autograd.Function):
+        """在 FP32 中累加局部雅可比积，只在回写半精度投影时饱和。"""
+
+        @staticmethod
+        def forward(ctx, value):
+            return value.float()
+
+        @staticmethod
+        def backward(ctx, grad):
+            limit = torch.finfo(torch.float16).max
+            return grad.clamp(-limit, limit).to(torch.float16)
+
+
+    def _projection_coordinates(sx, sy, offset, safe):
+        if sx.dtype == torch.float16 and safe:
+            return _SafeHalfProjection.apply(sx) + offset, _SafeHalfProjection.apply(sy)
         dtype = torch.float64 if sx.dtype == torch.float64 else torch.float32
-        x, y = sx.to(dtype) + offset, sy.to(dtype)
+        return sx.to(dtype) + offset, sy.to(dtype)
+
+
+    def _smooth_half_phase(sx, sy, offset):
+        # 半角公式采用正的正则化分母。负半轴改写为共轭商，避免 ρ+x 消去。
+        # 直接返回相位，避免方向角在低精度负半轴再次绕回。
+        x, y = _projection_coordinates(sx, sy, offset, True)
+        tau2 = torch.finfo(torch.float16).tiny ** 2
+        q = x.square() + y.square()
+        rho = torch.sqrt(q + tau2)
+        denom = torch.where(x >= 0, rho + x, (y.square() + tau2) / (rho + x.abs()))
+        return (q / (q + tau2)) * torch.atan2(y, denom)
+
+
+    def _stokes_pair(sx: torch.Tensor, sy: torch.Tensor, offset: float = 0.0,
+                     *, fp16_safe_grad_clamp=False):
+        """在求方向和相位前处理未定义的偏振，避免对零半径求导。"""
+        x, y = _projection_coordinates(sx, sy, offset, fp16_safe_grad_clamp)
         if sx.dtype == torch.float16:
             # 半精度投影的反向也会写回半精度。半径小于最小正规数时，
             # 沿用原点的固定方向和零方向梯度，其余位置保留真实导数。
@@ -1853,21 +2009,32 @@ if HAS_TORCH:
         return x.masked_fill(zero, 1.0), y.masked_fill(zero, 0.0)
 
 
-    def _stokes_half_phase(sx: torch.Tensor, sy: torch.Tensor, *, offset: float = 0.0):
-        """半角相位与单位方向共用同一回退条件。"""
-        x, y = _stokes_pair(sx, sy, offset)
+    def _stokes_half_phase(sx: torch.Tensor, sy: torch.Tensor, *, offset: float = 0.0,
+                           polarization_mode="piecewise_fp16", fp16_safe_grad_clamp=False):
+        """半角相位与单位方向共用同一偏振约定。"""
+        if polarization_mode == "smooth_mollified":
+            return _smooth_half_phase(sx, sy, offset)
+        if polarization_mode != "piecewise_fp16":
+            raise ValueError("未知的 polarization_mode")
+        x, y = _stokes_pair(sx, sy, offset, fp16_safe_grad_clamp=fp16_safe_grad_clamp)
         return 0.5 * torch.atan2(y, x)
 
 
     def _stokes_unit_coeffs(sx: torch.Tensor, sy: torch.Tensor, eps: float = 1e-8,
-                            *, offset: float = 0.0):
+                            *, offset: float = 0.0, polarization_mode="piecewise_fp16",
+                            fp16_safe_grad_clamp=False):
         """Return unit Stokes coefficients with a deterministic zero-vector limit.
 
         The epsilon keeps the first normalization finite at the origin; the second
         normalization restores c2^2+s2^2=1 so the induced squeezing matrix is exactly
         symplectic in real arithmetic.
         """
-        sx, sy = _stokes_pair(sx, sy, offset)
+        if polarization_mode == "smooth_mollified":
+            phase = 2 * _smooth_half_phase(sx, sy, offset)
+            return phase.cos(), phase.sin()
+        if polarization_mode != "piecewise_fp16":
+            raise ValueError("未知的 polarization_mode")
+        sx, sy = _stokes_pair(sx, sy, offset, fp16_safe_grad_clamp=fp16_safe_grad_clamp)
         norm = torch.sqrt(sx * sx + sy * sy + eps)
         c2 = sx / norm
         s2 = sy / norm
@@ -1967,7 +2134,10 @@ if HAS_TORCH:
                 # Stage A: Phase-wrap-free Stokes-vector symplectic pre-conditioning S(r_hom, theta_hom) in Sp(2, R)
                 # Allows up to ±17.4 dB (|r| <= 2.0) un-squeezing of anisotropic noise prior to cavity scan
                 r_hom = 2.0 * torch.tanh(rh_raw.to(acc_dtype))
-                c2_h, s2_h = _stokes_unit_coeffs(sxh_r, syh_r, offset=1e-4)
+                c2_h, s2_h = _stokes_unit_coeffs(
+                    sxh_r, syh_r, offset=1e-4, polarization_mode=self.config.polarization_mode,
+                    fp16_safe_grad_clamp=self.config.fp16_safe_grad_clamp,
+                )
                 cr_h = torch.cosh(r_hom)
                 sr_h = torch.sinh(r_hom)
                 s00_h = cr_h - sr_h * c2_h
@@ -1987,7 +2157,10 @@ if HAS_TORCH:
                     )
                 r_max = (self.config.max_squeezing_frac * gam * self.config.dt_step).view(1, 1, -1).clamp(max=0.45)
                 r_step = r_max * torch.tanh(r_raw.to(acc_dtype))
-                theta = _stokes_half_phase(sx_r, sy_r, offset=1e-4)
+                theta = _stokes_half_phase(
+                    sx_r, sy_r, offset=1e-4, polarization_mode=self.config.polarization_mode,
+                    fp16_safe_grad_clamp=self.config.fp16_safe_grad_clamp,
+                )
                 ef = ef_r.to(acc_dtype)
 
             # Initialize in exact pure vacuum state |0>: r_0 = 0, Sigma_0 = (hbar / 2) * I_2
@@ -2039,19 +2212,19 @@ if HAS_TORCH:
             out = self.out_norm(self.res_scale.view(1, 1, -1) * x + self.out_proj(combined))
 
             with torch.no_grad():
-                min_heis = float((det_raw - h2 * h2).min().item())
+                min_heis = (det_raw - h2 * h2).min()
                 tr = vqq + vpp
                 disc = torch.sqrt(((vqq - vpp).pow(2) + 4.0 * vqp.pow(2)).clamp(min=0.0))
                 v_min = (0.5 * (tr - disc)).clamp(min=1e-12)
-                sq_db = float((-10.0 * torch.log10(v_min / h2)).max().item())
-                vn_ent = float(gaussian_state_vn_entropy(det_safe, self.config.hbar).mean().item())
-                diagnostics = {
+                sq_db = (-10.0 * torch.log10(v_min / h2)).max()
+                vn_ent = gaussian_state_vn_entropy(det_safe, self.config.hbar).mean()
+                diagnostics = _LazyDiagDict({
                     "min_heisenberg_margin": min_heis,
-                    "mean_purity": float((h2 / torch.sqrt(det_safe)).mean().item()),
+                    "mean_purity": (h2 / torch.sqrt(det_safe)).mean(),
                     "mean_vn_entropy": vn_ent,
                     "max_squeezing_db": sq_db,
-                    "mean_gamma": float(gam.mean().item()),
-                }
+                    "mean_gamma": gam.mean(),
+                })
             return out, diagnostics
 
 if not HAS_TORCH:

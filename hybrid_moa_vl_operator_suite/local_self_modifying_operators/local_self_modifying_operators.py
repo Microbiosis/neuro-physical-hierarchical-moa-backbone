@@ -173,9 +173,9 @@ if HAS_TRITON:
         GradYBase_ptr,      # [B, L, G, D_g] contiguous output grad
         GradU_ptr,          # [B, L, G, D_g, R] contiguous output grad
         GradZ_ptr,          # [B, L, G, R] contiguous output grad
-        GradEta_ptr,        # [G, R] atomic-accumulated parameter grad in ACC
-        GradLambdaOja_ptr,  # [G] atomic-accumulated parameter grad in ACC
-        GradAlphaMod_ptr,   # [G, D_g] atomic-accumulated parameter grad in ACC
+        GradEta_ptr,        # [rows, G, R] partial parameter grad in ACC
+        GradLambdaOja_ptr,  # [rows, G] partial parameter grad in ACC
+        GradAlphaMod_ptr,   # [rows, G, D_g] partial parameter grad in ACC
         D_G: tl.constexpr,
         R_RANK: tl.constexpr,
         G_GROUPS: tl.constexpr,
@@ -203,7 +203,7 @@ if HAS_TRITON:
             z_r_pre = tl.load(Z_ptr + row_id * R_RANK + r).to(ACC)
             z_sq_sum += z_r_pre * z_r_pre
 
-        # Reduce 1-element tensor z_sq_sum to 0D scalar so tl.atomic_add passes tt.atomic_rmw verification
+        # Reduce 1-element tensor z_sq_sum to 0D scalar for the scalar gradient store
         e_loc = tl.sum(z_sq_sum, axis=0) / R_RANK
         oja_scale = 1.0 / (1.0 + lambda_oja * e_loc)
         oja_sq = oja_scale * oja_scale
@@ -228,7 +228,7 @@ if HAS_TRITON:
 
             d_psi_r = tl.sum(dy_plastic * u_col, axis=0)
             d_ez_r = d_psi_r * dpsi_dez
-            tl.atomic_add(GradEta_ptr + g_idx * R_RANK + r, (d_ez_r * z_r).to(GradEta_ptr.dtype.element_ty))
+            tl.store(GradEta_ptr + row_id * R_RANK + r, (d_ez_r * z_r).to(GradEta_ptr.dtype.element_ty))
 
             dz_oja = d_eloc * (2.0 * z_r / R_RANK)
             dz_r = d_ez_r * eta_r + dz_oja
@@ -237,14 +237,14 @@ if HAS_TRITON:
         dy_base = dout * oja_scale
         tl.store(GradYBase_ptr + base_offset, dy_base.to(GradYBase_ptr.dtype.element_ty), mask=mask_d)
 
-        tl.atomic_add(
-            GradLambdaOja_ptr + g_idx,
+        tl.store(
+            GradLambdaOja_ptr + row_id,
             tl.where(lambda_oja_raw >= 0.0, -dot_dout_ybase * e_loc * oja_sq, 0.0).to(
                 GradLambdaOja_ptr.dtype.element_ty
             ),
         )
-        tl.atomic_add(
-            GradAlphaMod_ptr + g_idx * D_G + cols,
+        tl.store(
+            GradAlphaMod_ptr + row_id * D_G + cols,
             (dout * y_plastic).to(GradAlphaMod_ptr.dtype.element_ty),
             mask=mask_d,
         )
@@ -1073,6 +1073,54 @@ def simulate_persistent_delta_oja_sram_kernel(
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
+    _KERNEL_ERRORS = (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError)
+    if HAS_NUMBA:
+        from numba.core.errors import NumbaError
+        _KERNEL_ERRORS += (NumbaError,)
+    if HAS_TRITON:
+        from triton.errors import TritonError
+        _KERNEL_ERRORS += (TritonError,)
+
+
+    def _numba_view(tensor):
+        """只在步长不兼容时复制，连续主机张量直接共享存储。"""
+        view = tensor.detach()
+        return (view if view.is_contiguous() else view.contiguous()).numpy()
+
+
 
     _DELTA_OJA_CONST_CACHE: Dict[Tuple[float, str, str], torch.Tensor] = {}
 
@@ -1157,7 +1205,7 @@ if HAS_TORCH:
                     ctx.fallback_reason = ""
                     _set_kernel_diagnostics(out, "triton")
                     return out
-                except Exception as _triton_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _triton_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     ctx.fallback_reason = _warn_kernel_fallback(
@@ -1215,9 +1263,10 @@ if HAS_TORCH:
                     d_ybase = torch.empty_like(yb_c, memory_format=torch.contiguous_format)
                     d_ubasis = torch.empty_like(ub_c, memory_format=torch.contiguous_format)
                     d_zproj = torch.empty_like(zp_c, memory_format=torch.contiguous_format)
-                    d_eta = torch.zeros_like(eta_c, dtype=acc_dtype, memory_format=torch.contiguous_format)
-                    d_lambda_oja = torch.zeros_like(lam_c, dtype=acc_dtype, memory_format=torch.contiguous_format)
-                    d_alpha_mod = torch.zeros_like(alp_c, dtype=acc_dtype, memory_format=torch.contiguous_format)
+                    # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                    d_eta = eta_c.new_empty((B * L, *eta_c.shape), dtype=acc_dtype)
+                    d_lambda_oja = lam_c.new_empty((B * L, *lam_c.shape), dtype=acc_dtype)
+                    d_alpha_mod = alp_c.new_empty((B * L, *alp_c.shape), dtype=acc_dtype)
 
                     fused_local_self_mod_weight_bwd_kernel[grid](
                         dout_c,
@@ -1239,6 +1288,9 @@ if HAS_TORCH:
                         BLOCK_DG=block_dg,
                         ACC=tl_acc,
                     )
+                    d_lambda_oja = d_lambda_oja.sum(dim=0)
+                    d_alpha_mod = d_alpha_mod.sum(dim=0)
+                    d_eta = d_eta.sum(dim=0)
                     return (
                         d_ybase.to(yb_c.dtype),
                         d_ubasis.to(ub_c.dtype),
@@ -1247,7 +1299,7 @@ if HAS_TORCH:
                         d_lambda_oja.to(lam_c.dtype),
                         d_alpha_mod.to(alp_c.dtype),
                     )
-                except Exception as _triton_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _triton_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     _warn_kernel_fallback(
@@ -1416,7 +1468,7 @@ if HAS_TORCH:
                     ctx.fallback_reason = ""
                     _set_kernel_diagnostics(y_out, "triton")
                     return y_out, w_final
-                except Exception as _triton_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _triton_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     ctx.fallback_reason = _warn_kernel_fallback(
@@ -1428,17 +1480,17 @@ if HAS_TORCH:
             if HAS_NUMBA and not q.is_cuda and q.dtype in (torch.float32, torch.float64):
                 try:
                     w_4d = (
-                        w_base.unsqueeze(0).expand(B, -1, -1, -1).contiguous()
+                        w_base.unsqueeze(0).expand(B, -1, -1, -1)
                         if w_base.ndim == 3
-                        else w_base.contiguous()
+                        else w_base
                     )
                     y_np, w_np, wh_np = _numba_delta_oja_forward(
-                        q.detach().contiguous().numpy(),
-                        k.detach().contiguous().numpy(),
-                        v.detach().contiguous().numpy(),
-                        w_4d.detach().numpy(),
-                        eta_gate.detach().contiguous().numpy(),
-                        gamma_forget.detach().contiguous().numpy(),
+                        _numba_view(q),
+                        _numba_view(k),
+                        _numba_view(v),
+                        _numba_view(w_4d),
+                        _numba_view(eta_gate),
+                        _numba_view(gamma_forget),
                         beta_oja,
                         need_grad,
                     )
@@ -1454,7 +1506,7 @@ if HAS_TORCH:
                     ctx.fallback_reason = ""
                     _set_kernel_diagnostics(y_out, "numba")
                     return y_out, w_fast
-                except Exception as _numba_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _numba_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     ctx.fallback_reason = _warn_kernel_fallback(
@@ -1567,7 +1619,7 @@ if HAS_TORCH:
                         d_gam.to(gamma_forget.dtype),
                         None,
                     )
-                except Exception as _triton_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _triton_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     _warn_kernel_fallback(
@@ -1580,18 +1632,18 @@ if HAS_TORCH:
                 try:
                     has_gwf = grad_w_final is not None
                     gwf = (
-                        grad_w_final.detach().contiguous().numpy()
+                        _numba_view(grad_w_final)
                         if has_gwf
-                        else np.zeros((B, G, D_g, D_g), dtype=w_hist.detach().numpy().dtype)
+                        else np.zeros((B, G, D_g, D_g), dtype=_numba_view(w_hist).dtype)
                     )
                     dq_np, dk_np, dv_np, dw_batch_np, deta_np, dgam_np = _numba_delta_oja_backward(
-                        grad_y.detach().contiguous().numpy(),
-                        q.detach().contiguous().numpy(),
-                        k.detach().contiguous().numpy(),
-                        v.detach().contiguous().numpy(),
-                        w_hist.detach().contiguous().numpy(),
-                        eta_gate.detach().contiguous().numpy(),
-                        gamma_forget.detach().contiguous().numpy(),
+                        _numba_view(grad_y),
+                        _numba_view(q),
+                        _numba_view(k),
+                        _numba_view(v),
+                        _numba_view(w_hist),
+                        _numba_view(eta_gate),
+                        _numba_view(gamma_forget),
                         beta_oja,
                         gwf,
                         has_gwf,
@@ -1610,7 +1662,7 @@ if HAS_TORCH:
                         torch.from_numpy(dgam_np).to(gamma_forget.dtype),
                         None,
                     )
-                except Exception as _numba_exc:  # noqa: BLE001
+                except _KERNEL_ERRORS as _numba_exc:
                     if not _kernel_fallback_allowed():
                         raise
                     _warn_kernel_fallback(
@@ -1843,19 +1895,19 @@ if HAS_TORCH:
 
             with torch.no_grad():
                 ref_w = self.w_base.unsqueeze(0) if state is None else state
-                drift = float(
-                    (w_fast.detach() - ref_w.detach()).norm().item()
+                drift = (
+                    (w_fast.detach() - ref_w.detach()).norm()
                     / math.sqrt(B * self.G * self.D_g * self.D_g)
                 )
-                mean_oja = float(
-                    (1.0 / (1.0 + self.lambda_oja.detach().clamp_min(0.0).view(1, 1, -1, 1) * z_proj.detach().pow(2).mean(dim=-1, keepdim=True))).mean().item()
+                mean_oja = (
+                    (1.0 / (1.0 + self.lambda_oja.detach().clamp_min(0.0).view(1, 1, -1, 1) * z_proj.detach().pow(2).mean(dim=-1, keepdim=True))).mean()
                 )
             rec_backend = getattr(y_rec_4d, "_moa_backend", "eager")
             rec_fallback_reason = getattr(y_rec_4d, "_moa_fallback_reason", "")
             fallback_reasons = [
                 reason for reason in (inst_fallback_reason, rec_fallback_reason) if reason
             ]
-            diag = {
+            diag = _LazyDiagDict({
                 "backend": "eager" if fallback_reasons else rec_backend,
                 "fallback_reason": "; ".join(fallback_reasons),
                 "instantaneous_backend": inst_backend,
@@ -1864,7 +1916,7 @@ if HAS_TORCH:
                 "recurrent_fallback_reason": rec_fallback_reason,
                 "rms_fast_weight_drift": drift,
                 "mean_oja_homeostasis_scale": mean_oja,
-            }
+            })
             if return_state:
                 return out, w_fast, diag
             return out, diag

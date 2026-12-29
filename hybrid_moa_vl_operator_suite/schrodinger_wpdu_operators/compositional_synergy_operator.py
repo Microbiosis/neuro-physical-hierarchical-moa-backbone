@@ -37,7 +37,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -101,6 +101,7 @@ class CompositionalSynergyConfig:
     dephasing_gamma: float = 0.05
     mollifier_beta: float = 4.0
     interface: Literal["complex", "real_imag"] = "complex"
+    differentiable_mcwf: bool = False
 
     def __post_init__(self) -> None:
         """Validate configuration invariants."""
@@ -140,6 +141,13 @@ class CompositionalSynergyOutput:
     density_matrix: Any | None = None
     density_trace: float | None = None
     density_min_eig: float | None = None
+
+    def __getattribute__(self, name):
+        # 保留公开诊断值的标量接口，在实际读取时再取回设备值。
+        value = super().__getattribute__(name)
+        if HAS_TORCH and torch.is_tensor(value) and value.ndim == 0 and not value.requires_grad:
+            return value.item()
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -939,10 +947,18 @@ if HAS_TORCH:
                 (b3.sum(-2) - 1).abs().amax(),
                 (-b3).clamp_min(0).amax(),
             ))
-        residual = torch.stack(errors).amax().item()
-        if not math.isfinite(residual):
+        residual = torch.stack(errors).amax()
+        if residual.is_cuda:
+            torch._assert_async(torch.isfinite(residual), "混合矩阵含非有限值。")
+        elif not torch.isfinite(residual):
             raise ValueError("混合矩阵含非有限值。")
         return residual
+
+    def _complex_pair(real, imag):
+        if real.dtype in (torch.float16, torch.bfloat16):
+            real, imag = real.float(), imag.float()
+        return torch.complex(real, imag)
+
 
     class YoshidaLowRankUnitaryLayer(nn.Module):
         """Stage 1: Yoshida 4th-order splitting composed with exact low-rank exp."""
@@ -965,7 +981,7 @@ if HAS_TORCH:
             freqs = torch.fft.fftfreq(seq_len, device=psi.device, dtype=psi.real.dtype)
             k_disp = (freqs[:, None] ** 2) * self.k_scale[None, :]
             half_k = torch.exp((-0.5j * step_dt) * k_disp)
-            pot = torch.exp((-1.0j * step_dt) * self.v_pot)
+            pot = torch.exp((-1.0j * step_dt) * self.v_pot.to(psi.real.dtype))
 
             psi_k = torch.fft.fft(psi, dim=-2, norm="ortho")
             psi_half = torch.fft.ifft(psi_k * half_k, dim=-2, norm="ortho")
@@ -980,9 +996,9 @@ if HAS_TORCH:
             out = self._strang_step(out, w0 * self.dt)
             out = self._strang_step(out, w1 * self.dt)
 
-            q_raw = torch.complex(self.q_real, self.q_imag)
+            q_raw = _complex_pair(self.q_real, self.q_imag)
             q_mat, _ = torch.linalg.qr(q_raw, mode="reduced")
-            m_raw = torch.complex(self.m_real, self.m_imag)
+            m_raw = _complex_pair(self.m_real, self.m_imag)
             m_herm = 0.5 * (m_raw + m_raw.conj().transpose(-2, -1))
             exp_m = torch.linalg.matrix_exp((-1.0j * self.dt) * m_herm)
             eye_r = torch.eye(self.low_rank, device=psi.device, dtype=exp_m.dtype)
@@ -1017,7 +1033,7 @@ if HAS_TORCH:
 
         def forward(self, psi: torch.Tensor, *, return_error: bool = False):
             """保留仅返回张量的接口，诊断模式同时返回实际使用的因子残差。"""
-            b3_w = torch.softmax(self.b3_logits, dim=-1)
+            b3_w = torch.softmax(self.b3_logits.to(psi.real.dtype), dim=-1)
             m_b3 = torch.einsum("k,kij->ij", b3_w, self.s3_basis.to(psi.real.dtype))
             dim = self.embed_dim
             if dim < 3:
@@ -1083,7 +1099,7 @@ if HAS_TORCH:
 
         def kraus_operators(self) -> torch.Tensor:
             """Return exact Stiefel Kraus operators of shape ``(r_K, D, D)``."""
-            raw = torch.complex(self.k_real, self.k_imag)
+            raw = _complex_pair(self.k_real, self.k_imag)
             stacked = raw.reshape(self.kraus_rank * self.embed_dim, self.embed_dim)
             q_stiefel, _ = torch.linalg.qr(stacked, mode="reduced")
             return q_stiefel.reshape(self.kraus_rank, self.embed_dim, self.embed_dim)
@@ -1183,6 +1199,15 @@ if HAS_TORCH:
                         norm_scaled > 0, norm_scaled, torch.ones_like(norm_scaled)
                     )
                 ) * (scale_scaled * psi_peak)
+                if self.cfg.differentiable_mcwf:
+                    # 直通估计保留抽中的前向轨迹，额外传播 Born 概率的代理梯度。
+                    probs = sizes_scaled.square()
+                    probs = probs / torch.where(probs.sum(-1, keepdim=True) > 0,
+                                                probs.sum(-1, keepdim=True), 1.)
+                    norms = sizes_scaled.detach().unsqueeze(-1)
+                    states = branches_scaled.detach() / torch.where(norms > 0, norms, 1.)
+                    proxy = ((probs - probs.detach()).unsqueeze(-1) * states).sum(-2)
+                    out = out + proxy * (scale_scaled * psi_peak).detach()
                 return out, None
 
             # 每个样本以各位置的平均波函数构造密度矩阵（按峰值缩放防下溢）。均值为零时保留零矩阵。
@@ -1210,6 +1235,18 @@ if HAS_TORCH:
             raise ValueError(f"未知耗散模式 {mode}")
 
         def forward(self, x: torch.Tensor) -> CompositionalSynergyOutput:
+            with torch.autocast(x.device.type, enabled=False):
+                original = x.dtype
+                if original in (torch.float16, torch.bfloat16):
+                    x = x.float()
+                elif original == getattr(torch, "complex32", None):
+                    x = x.to(torch.complex64)
+                result = self._evolve(x)
+                if original in (torch.float16, torch.bfloat16):
+                    result = replace(result, output=result.output.to(original))
+                return result
+
+        def _evolve(self, x: torch.Tensor) -> CompositionalSynergyOutput:
             """Execute ``Stage 1 → Stage 2 → Stage 3 → Stage 4``."""
             if self.cfg.interface == "real_imag" and x.shape[-1] != 2:
                 raise ValueError(
@@ -1220,11 +1257,11 @@ if HAS_TORCH:
                 if self.cfg.interface == "real_imag"
                 else x
             )
-            in_e = float((psi.real**2 + psi.imag**2).sum().detach().item())
+            in_e = (psi.real**2 + psi.imag**2).sum().detach()
 
             psi_u = self.stage1_unitary(psi)
-            u_e = float((psi_u.real**2 + psi_u.imag**2).sum().detach().item())
-            u_drift = abs(u_e - in_e) / max(in_e, 1e-30)
+            u_e = (psi_u.real**2 + psi_u.imag**2).sum().detach()
+            u_drift = abs(u_e - in_e) / in_e.clamp_min(1e-30)
 
             psi_m, ds_error = self.stage2_mixer(psi_u, return_error=True)
             psi_k, rho = self._open_channel(psi_m)
@@ -1232,8 +1269,8 @@ if HAS_TORCH:
             if rho is not None:
                 # 矩阵保留每个样本，标量报告批次中最小的迹和最小特征值。
                 with torch.no_grad():
-                    trace = rho.diagonal(dim1=-2, dim2=-1).real.sum(-1).amin().item()
-                    min_eig = torch.linalg.eigvalsh(0.5 * (rho + rho.mH)).amin().item()
+                    trace = rho.diagonal(dim1=-2, dim2=-1).real.sum(-1).amin()
+                    min_eig = torch.linalg.eigvalsh(0.5 * (rho + rho.mH)).amin()
 
             energy = psi_k.real**2 + psi_k.imag**2
             margin = energy - energy.mean(dim=-1, keepdim=True)
@@ -1244,8 +1281,8 @@ if HAS_TORCH:
             over = actual > limit
             out_c = out_c * torch.where(over, limit / torch.where(over, actual, 1.0), 1.0)
 
-            out_e = float((out_c.real**2 + out_c.imag**2).sum().detach().item())
-            ratio = out_e / in_e if in_e > 0.0 else 0.0
+            out_e = (out_c.real**2 + out_c.imag**2).sum().detach()
+            ratio = out_e / torch.where(in_e > 0, in_e, 1.)
             out_final = (
                 torch.stack([out_c.real, out_c.imag], dim=-1)
                 if self.cfg.interface == "real_imag"

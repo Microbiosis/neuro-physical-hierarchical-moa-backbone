@@ -96,6 +96,7 @@ class SplitStepSchrodingerConfig:
     v_ext_scale_init: float = 2.0      # Scale of bounded content-conditioned barrier potential
     disable_kinetic_dispersion: bool = False  # Ablation switch: forces inv_mass = 0
     rms_norm_eps: float = 1e-6
+    causal: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
@@ -213,9 +214,9 @@ if HAS_TRITON:
         GradPhi0_ptr,       # [B, L, D] output grad
         GradSigma_ptr,      # [B, L, D] output grad
         GradDeltaV_ptr,     # [B, L, D] output grad
-        GradOmega_ptr,      # [D] atomic-accumulated parameter grad in ACC
-        GradHarmW_ptr,      # [M, D] atomic-accumulated parameter grad in ACC
-        GradHarmPhases_ptr, # [M, D] atomic-accumulated parameter grad in ACC
+        GradOmega_ptr,      # [rows, D] partial parameter grad in ACC
+        GradHarmW_ptr,      # [rows, M, D] partial parameter grad in ACC
+        GradHarmPhases_ptr, # [rows, M, D] partial parameter grad in ACC
         stride_row,
         L_SEQ: tl.constexpr,
         D_MODEL: tl.constexpr,
@@ -307,9 +308,9 @@ if HAS_TRITON:
                 d_cm = d_phi0 * cos_a
                 d_angle = d_phi0 * (-c_m * sin_a)
                 d_omega_acc += d_angle * (m * t_val)
-                tl.atomic_add(GradHarmW_ptr + m_off, d_cm.to(GradHarmW_ptr.dtype.element_ty), mask=mask)
-                tl.atomic_add(GradHarmPhases_ptr + m_off, d_angle.to(GradHarmPhases_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradOmega_ptr + cols, d_omega_acc.to(GradOmega_ptr.dtype.element_ty), mask=mask)
+                tl.store(GradHarmW_ptr + row_id * M_HARMONICS * D_MODEL + m_off, d_cm.to(GradHarmW_ptr.dtype.element_ty), mask=mask)
+                tl.store(GradHarmPhases_ptr + row_id * M_HARMONICS * D_MODEL + m_off, d_angle.to(GradHarmPhases_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradOmega_ptr + row_id * D_MODEL + cols, d_omega_acc.to(GradOmega_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def fused_schrodinger_potential_kick_fwd_kernel(
@@ -421,7 +422,7 @@ if HAS_TRITON:
         """
         Tiled analytical backward kernel for the unitary potential kick.
         Accumulates per-channel parameter gradients across TILE_L rows in SRAM
-        registers before a single atomic_add per tile, cutting atomic contention by TILE_L.
+        registers before writing disjoint per-tile partials.
         """
         pid0 = tl.program_id(0)
         m_block = tl.program_id(1)
@@ -521,11 +522,11 @@ if HAS_TRITON:
                     acc_d_omega += g_ang * (h_f * x_val)
                     acc_d_tf += g_ang * (-t_phys)
 
-            tl.atomic_add(GradHarmW_ptr + h_off, acc_d_hw.to(GradHarmW_ptr.dtype.element_ty), mask=mask)
-            tl.atomic_add(GradHarmP_ptr + h_off, acc_d_hp.to(GradHarmP_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradHarmW_ptr + pid0 * H_HARMONICS * M_CH + h_off, acc_d_hw.to(GradHarmW_ptr.dtype.element_ty), mask=mask)
+            tl.store(GradHarmP_ptr + pid0 * H_HARMONICS * M_CH + h_off, acc_d_hp.to(GradHarmP_ptr.dtype.element_ty), mask=mask)
 
-        tl.atomic_add(GradOmega_ptr + cols, acc_d_omega.to(GradOmega_ptr.dtype.element_ty), mask=mask)
-        tl.atomic_add(GradTidalF_ptr + cols, acc_d_tf.to(GradTidalF_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradOmega_ptr + pid0 * M_CH + cols, acc_d_omega.to(GradOmega_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradTidalF_ptr + pid0 * M_CH + cols, acc_d_tf.to(GradTidalF_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def fused_schrodinger_kinetic_phase_fwd_kernel(
@@ -648,7 +649,7 @@ if HAS_TRITON:
                 tl.store(GradHatRe_ptr + offset, d_hr.to(GradHatRe_ptr.dtype.element_ty), mask=mask)
                 tl.store(GradHatIm_ptr + offset, d_hi.to(GradHatIm_ptr.dtype.element_ty), mask=mask)
 
-        tl.atomic_add(GradInvM_ptr + cols, acc_d_inv_m.to(GradInvM_ptr.dtype.element_ty), mask=mask)
+        tl.store(GradInvM_ptr + pid0 * M_CH + cols, acc_d_inv_m.to(GradInvM_ptr.dtype.element_ty), mask=mask)
 
 
 # ==============================================================================
@@ -863,6 +864,39 @@ class QuantumTidalAnalyticalKernels:
 # ==============================================================================
 
 if HAS_TORCH:
+    class _LazyDiagDict(dict):
+        """读取诊断值时再转换设备标量，保留可微辅助张量。"""
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(value, torch.Tensor) and value.ndim == 0:
+                value = value.detach().item()
+                self[key] = value
+            return value
+
+        def get(self, key, default=None):
+            return self[key] if key in self else default
+
+        def _materialize(self):
+            for key in self:
+                self[key]
+
+        def values(self):
+            self._materialize()
+            return super().values()
+
+        def items(self):
+            self._materialize()
+            return super().items()
+
+        def copy(self):
+            self._materialize()
+            return super().copy()
+
+        def __repr__(self):
+            return repr(self.copy())
+
+
 
     class RMSNorm(nn.Module):
         """Root Mean Square Layer Normalization."""
@@ -979,9 +1013,10 @@ if HAS_TORCH:
                 d_phi0 = torch.empty_like(phi0, memory_format=torch.contiguous_format)
                 d_sigma = torch.empty_like(sigma, memory_format=torch.contiguous_format)
                 d_deltav = torch.empty_like(delta_v, memory_format=torch.contiguous_format)
-                d_omega = torch.zeros_like(omega, dtype=acc_dtype)
-                d_harm_weights = torch.zeros_like(harm_weights, dtype=acc_dtype)
-                d_harm_phases = torch.zeros_like(harm_phases, dtype=acc_dtype)
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                d_omega = omega.new_empty((num_rows, *omega.shape), dtype=acc_dtype)
+                d_harm_weights = harm_weights.new_empty((num_rows, *harm_weights.shape), dtype=acc_dtype)
+                d_harm_phases = harm_phases.new_empty((num_rows, *harm_phases.shape), dtype=acc_dtype)
 
                 fused_quantum_tidal_wave_bwd_kernel[grid](
                     grad_real.contiguous(), grad_imag.contiguous(),
@@ -992,6 +1027,9 @@ if HAS_TORCH:
                     hbar_eff=ctx.hbar_eff, kappa=ctx.kappa, wkb_eps=ctx.wkb_eps,
                     BLOCK_D=block_d, ACC=tl_acc, FP64=is_fp64,
                 )
+                d_omega = d_omega.sum(dim=0)
+                d_harm_weights = d_harm_weights.sum(dim=0)
+                d_harm_phases = d_harm_phases.sum(dim=0)
                 return (
                     d_amp, d_phi0, d_sigma, d_deltav,
                     d_omega.to(omega.dtype),
@@ -1153,14 +1191,14 @@ if HAS_TORCH:
             out = self.out_norm(self.collapse_proj(combined))
 
             with torch.no_grad():
-                mean_damping = float(torch.exp(-0.5 * (self.config.hbar_eff * sigma).pow(2)).mean().item())
-                mean_tunneling = float(
-                    torch.exp(-2.0 * self.config.tunneling_kappa * torch.sqrt(delta_v + self.config.wkb_eps)).mean().item()
+                mean_damping = torch.exp(-0.5 * (self.config.hbar_eff * sigma).pow(2)).mean()
+                mean_tunneling = (
+                    torch.exp(-2.0 * self.config.tunneling_kappa * torch.sqrt(delta_v + self.config.wkb_eps)).mean()
                 )
-            diagnostics = {
+            diagnostics = _LazyDiagDict({
                 "mean_decoherence_damping": mean_damping,
                 "mean_wkb_tunneling_coeff": mean_tunneling,
-            }
+            })
             return out, diagnostics
 
 
@@ -1323,16 +1361,17 @@ if HAS_TORCH:
                 grad_pr = torch.empty_like(pr_c, memory_format=torch.contiguous_format)
                 grad_pi = torch.empty_like(pi_c, memory_format=torch.contiguous_format)
                 grad_ve_acc = torch.empty((B, L, M), device=pr_c.device, dtype=acc_dtype)
-                grad_om = torch.zeros_like(om_c, dtype=acc_dtype)
-                grad_hw = torch.zeros_like(hw_c, dtype=acc_dtype)
-                grad_hp = torch.zeros_like(hp_c, dtype=acc_dtype)
-                grad_tf = torch.zeros_like(tf_c, dtype=acc_dtype)
 
                 block_m = 64 if M >= 64 else max(16, triton.next_power_of_2(M))
                 tile_l = 32 if L >= 32 else max(1, triton.next_power_of_2(L))
                 n_l_tiles = triton.cdiv(L, tile_l)
                 grid = (B * n_l_tiles, triton.cdiv(M, block_m))
 
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_om = om_c.new_empty((B * n_l_tiles, *om_c.shape), dtype=acc_dtype)
+                grad_hw = hw_c.new_empty((B * n_l_tiles, *hw_c.shape), dtype=acc_dtype)
+                grad_hp = hp_c.new_empty((B * n_l_tiles, *hp_c.shape), dtype=acc_dtype)
+                grad_tf = tf_c.new_empty((B * n_l_tiles, *tf_c.shape), dtype=acc_dtype)
                 fused_schrodinger_potential_kick_bwd_kernel[grid](
                     grad_out_re.contiguous(), grad_out_im.contiguous(),
                     pr_c, pi_c, ve_c, om_c, hw_c, hp_c, tf_c, scalars,
@@ -1345,6 +1384,10 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                grad_om = grad_om.sum(dim=0)
+                grad_tf = grad_tf.sum(dim=0)
+                grad_hw = grad_hw.sum(dim=0)
+                grad_hp = grad_hp.sum(dim=0)
                 return (
                     grad_pr,
                     grad_pi,
@@ -1482,13 +1525,14 @@ if HAS_TORCH:
 
                 grad_hr = torch.empty_like(hr_c, memory_format=torch.contiguous_format)
                 grad_hi = torch.empty_like(hi_c, memory_format=torch.contiguous_format)
-                grad_im = torch.zeros_like(im_c, dtype=acc_dtype)
 
                 block_m = 64 if M >= 64 else max(16, triton.next_power_of_2(M))
                 tile_l = 32 if L >= 32 else max(1, triton.next_power_of_2(L))
                 n_l_tiles = triton.cdiv(L, tile_l)
                 grid = (B * n_l_tiles, triton.cdiv(M, block_m))
 
+                # 每个程序写独立分片，再按固定次序归约共享参数梯度。
+                grad_im = im_c.new_empty((B * n_l_tiles, *im_c.shape), dtype=acc_dtype)
                 fused_schrodinger_kinetic_phase_bwd_kernel[grid](
                     grad_out_re.contiguous(), grad_out_im.contiguous(),
                     hr_c, hi_c, k2_c, im_c, scalars,
@@ -1500,6 +1544,7 @@ if HAS_TORCH:
                     ACC=tl_acc,
                     FP64=is_fp64,
                 )
+                grad_im = grad_im.sum(dim=0)
                 return grad_hr, grad_hi, None, grad_im.to(im_c.dtype), None, None
 
             hat_re, hat_im, k2_a, inv_mass, cos_p, sin_p, out_r_a, out_i_a = ctx.saved_tensors
@@ -1684,6 +1729,30 @@ if HAS_TORCH:
                 out: Residual quantum-evolved feature tensor [B, L, D].
                 diagnostics: Unitarity, kinetic mass, density, and probability current stats.
             """
+            if not self.config.causal:
+                return self._evolve_lattice(x, v_ext_override, use_triton)
+            # L 是周期空间坐标，整段 FFT 或周期边界差分会读取未来位置。
+            # 因果模式为各前缀单独演化，取其末点，诊断值描述最后一张完整网格。
+            if x.size(1) == 0:
+                raise ValueError("因果模式要求非空序列")
+            field = None
+            if v_ext_override is not None:
+                field = _validate_and_broadcast_field(
+                    v_ext_override, (*x.shape[:2], self.m_channels), "v_ext_override"
+                )
+            outputs = []
+            for end in range(1, x.size(1) + 1):
+                prefix = None if field is None else field[:, :end]
+                y, diagnostics = self._evolve_lattice(x[:, :end], prefix, use_triton)
+                outputs.append(y[:, -1:])
+            return torch.cat(outputs, dim=1), diagnostics
+
+        def _evolve_lattice(
+            self,
+            x: torch.Tensor,
+            v_ext_override: Optional[torch.Tensor] = None,
+            use_triton: bool = True,
+        ) -> Tuple[torch.Tensor, Dict[str, float]]:
             x_norm = self.in_norm(x)
             psi_re_0 = self.wave_re_proj(x_norm)
             psi_im_0 = self.wave_im_proj(x_norm)
@@ -1744,17 +1813,17 @@ if HAS_TORCH:
             with torch.no_grad():
                 norm_in = (pr_0_acc.pow(2) + pi_0_acc.pow(2)).sum(dim=1)
                 norm_out = (psi_re_T.pow(2) + psi_im_T.pow(2)).sum(dim=1)
-                unitarity_err = float(((norm_out - norm_in).abs() / (norm_in + 1e-12)).max().item())
-                diagnostics = {
-                    "l2_norm_in": float(norm_in.mean().item()),
-                    "l2_norm_out": float(norm_out.mean().item()),
+                unitarity_err = ((norm_out - norm_in).abs() / (norm_in + 1e-12)).max()
+                diagnostics = _LazyDiagDict({
+                    "l2_norm_in": norm_in.mean(),
+                    "l2_norm_out": norm_out.mean(),
                     "unitarity_rel_err": unitarity_err,
-                    "mean_inv_mass": float(inv_mass.float().mean().item()),
-                    "mean_prob_density": float(rho.float().mean().item()),
-                    "mean_abs_current": float(j_curr.float().abs().mean().item()),
-                    "mean_potential_abs": float(v_ext.float().abs().mean().item()),
+                    "mean_inv_mass": inv_mass.float().mean(),
+                    "mean_prob_density": rho.float().mean(),
+                    "mean_abs_current": j_curr.float().abs().mean(),
+                    "mean_potential_abs": v_ext.float().abs().mean(),
                     "n_ssfm_steps": float(self.config.n_steps),
-                }
+                })
             return out, diagnostics
 
 

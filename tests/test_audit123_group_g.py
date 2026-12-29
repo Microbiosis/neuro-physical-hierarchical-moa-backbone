@@ -499,3 +499,46 @@ def test_122_has_torch_propagates_broken_torch_errors(monkeypatch) -> None:
     finder = _FailingFinder(ModuleNotFoundError("No module named 'torch'", name="torch"))
     monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
     assert smoke_test.has_torch() is False
+
+
+def test_followup_16_bootstrap_native_fallback_warns(monkeypatch, tmp_path) -> None:
+    import shutil
+    import subprocess
+    import warnings
+
+    def _boom(*args, **kwargs):
+        raise OSError("forced compiler failure")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    monkeypatch.setattr(shutil, "which", lambda name: "fake-cc" if name == "gcc" else None)
+    py_src = boot.SelfBootstrappingCompilerEngine._synthesize_self_hosting_ast_source(
+        0.35, 0.30, 0.25, 0.20, 0.30, 0.15, 0.40
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        art = boot.SelfBootstrappingCompilerEngine.compile_c99_shared_library(
+            py_src, stage_id=1, build_dir=str(tmp_path)
+        )
+    assert art.compiler_used != "fake-cc -O3 -fPIC -shared"
+    assert any("falling back to self-hosting Python AST stage" in str(w.message) for w in caught)
+
+
+def test_followup_18_pyproject_toml_valid() -> None:
+    import tomllib
+
+    cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert cfg["project"]["name"] == "neuro-physical-hierarchical-moa-backbone"
+    assert cfg["tool"]["setuptools"]["packages"]["find"]["include"] == [
+        "hybrid_moa_vl_operator_suite*"
+    ]
+
+
+def test_followup_20_render_film_checks_ffmpeg_and_windows_fonts(monkeypatch) -> None:
+    import shutil
+    from viz import render_film
+
+    src = (REPO_ROOT / "viz" / "render_film.py").read_text(encoding="utf-8")
+    assert "C:/Windows/Fonts/msyh.ttc" in src
+    monkeypatch.setattr(shutil, "which", lambda cmd: None)
+    with pytest.raises(FileNotFoundError, match="ffmpeg"):
+        render_film.main()
