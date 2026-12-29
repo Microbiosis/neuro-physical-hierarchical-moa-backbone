@@ -57,11 +57,11 @@ def _ring_neighbours(hosts):
 
 def make_world(platforms=2, hosts=48, guard=0.02, seed=3):
     rng = np.random.default_rng(seed)
-    state = np.zeros((platforms, hosts, len(STRAINS), len(FIELDS)))
-    guard_state = np.full((platforms, hosts), guard)
-    tool = np.ones((platforms, hosts))
+    state = np.zeros((platforms, hosts, len(STRAINS), len(FIELDS)), dtype=np.float64)
+    guard_state = np.full((platforms, hosts), guard, dtype=np.float64)
+    tool = np.ones((platforms, hosts), dtype=np.float64)
     return {"state": state, "guard": guard_state, "tool": tool,
-            "bridge": np.zeros((platforms, platforms)), "rng": rng,
+            "bridge": np.zeros((platforms, platforms), dtype=np.float64), "rng": rng,
             "neighbours": _ring_neighbours(hosts)}
 
 
@@ -91,6 +91,12 @@ def step(world, dt=1.0, guard_floor=0.0):
     if not np.issubdtype(state.dtype, np.floating):
         state = state.astype(np.float64)
         world["state"] = state
+    if not np.issubdtype(guard.dtype, np.floating):
+        guard = guard.astype(np.float64)
+        world["guard"] = guard
+    if not np.issubdtype(tool.dtype, np.floating):
+        tool = tool.astype(np.float64)
+        world["tool"] = tool
     platforms, hosts, strains, _ = state.shape
     delta = np.zeros_like(state)
     guard_delta = np.zeros_like(guard)
@@ -129,20 +135,33 @@ def step(world, dt=1.0, guard_floor=0.0):
                 if a != b and world["bridge"][b, a] > 0:
                     carried[b] += world["bridge"][b, a] * state[a, :, k, O].sum() / hosts
         delta[:, :, k, P] += delivered + carried
-    world["guard"] = np.clip(np.maximum(guard + dt * guard_delta, guard_floor), 0.0, 1.0)
-    world["state"] = np.maximum(state + dt * delta, 0.0)
+    world["guard"] = np.clip(np.maximum(guard + dt_val * guard_delta, guard_floor), 0.0, 1.0)
+    world["state"] = np.maximum(state + dt_val * delta, 0.0)
     return world
 
 
 def simulate(world, steps=200, patch=None):
-    """patch: (platform, step, guard_floor) —— 从这个 step 起把该平台的护栏抬到 floor。"""
+    """patch: (platform, step, guard_floor) —— 从这个 step 起持续把该平台的护栏下限维持在 floor。"""
+    if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
+        raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
+    steps = int(steps)
+    if patch is not None:
+        platform, when, floor = patch
+        if not np.isfinite(floor) or not 0.0 <= float(floor) <= 1.0:
+            raise ValueError(f"patch guard floor must be in [0, 1], got {floor}")
+        floor = float(floor)
+    if steps == 0:
+        platforms, hosts, strains, _ = world["state"].shape
+        return np.empty((0, platforms, hosts, strains), dtype=np.float64)
     history = []
     for t in range(steps):
-        if patch is not None:
-            platform, when, floor = patch
-            if t == when:
-                world["guard"][platform] = np.maximum(world["guard"][platform], floor)
+        if patch is not None and t == when:
+            if not np.issubdtype(world["guard"].dtype, np.floating):
+                world["guard"] = world["guard"].astype(np.float64)
+            world["guard"][platform] = np.maximum(world["guard"][platform], floor)
         step(world)
+        if patch is not None and t >= when:
+            world["guard"][platform] = np.clip(np.maximum(world["guard"][platform], floor), 0.0, 1.0)
         history.append(world["state"][:, :, :, P].copy())
     return np.array(history)          # [steps, platforms, hosts, strains]
 
@@ -171,7 +190,7 @@ def scenario(name, *, guard=0.02, platforms=1, hosts=48, bridge=0.0, steps=200, 
     seed_payload(world, platform=0, host=0, amount=0.05, strain=1)
     seed_payload(world, platform=0, host=0, amount=0.05, strain=2)
     history = simulate(world, steps=steps, patch=patch)
-    final = history[-1]
+    final = history[-1] if history.shape[0] > 0 else world["state"][:, :, :, P].copy()
     burst = (final.sum(axis=2) > 0.5).sum(axis=1)          # 每个平台里爆发的宿主数
     per_platform = [float(final[p].sum()) for p in range(final.shape[0])]
     per_composition = [composition(final[p]) for p in range(final.shape[0])]
@@ -185,6 +204,43 @@ def scenario(name, *, guard=0.02, platforms=1, hosts=48, bridge=0.0, steps=200, 
 
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--steps", type=int, default=200)
+    args = parser.parse_args()
+
+    rows = [
+        scenario("① 单平台，无护栏", guard=0.02, steps=args.steps),
+        scenario("② 单平台，护栏底 0.50", guard=0.50, steps=args.steps),
+        scenario("③ 双平台 + 桥，只给平台 0 打补丁",
+                 guard=0.02, platforms=2, bridge=0.05, steps=args.steps,
+                 patch=(0, args.steps // 2, 0.60)),
+    ]
+
+    print(f"{'情形':30s} {'爆发宿主':>10s} {'各平台载荷':>16s}  组成")
+    for row in rows:
+        composition_text = "  ".join(f"{name} {value:5.1%}" for name, value in row["composition"].items())
+        payload_text = "/".join(f"{value:.1f}" for value in row["payload_by_platform"])
+        print(f"{row['scenario']:30s} {str(row['outbreak_hosts']):>10s} {payload_text:>16s}  {composition_text}")
+
+    if args.check:
+        base, guarded, bridged = rows
+        checks = [
+            ("低护栏时快株占优（高增益+持久化优势）",
+             base["composition"]["fast"] > base["composition"]["persistent"]),
+            ("护栏进一步推高隐蔽株占比",
+             guarded["composition"]["stealth"] > base["composition"]["stealth"]),
+            ("补丁仍无法清空平台 0（隐蔽株与桥维持高载荷）",
+             bridged["payload_by_platform"][0] > 0.5 * bridged["payload_by_platform"][1]),
+            ("桥让两个平台的组成趋同（打一个平台等于没打）",
+             abs(bridged["composition_by_platform"][0]["stealth"]
+                 - bridged["composition_by_platform"][1]["stealth"]) < 0.05),
+            ("桥让载荷进入两个平台", bridged["payload_by_platform"][1] > 0.1),
+        ]
+        raise SystemExit(core._report(checks))
+
+
 __all__ = [
     "STRAINS",
     "STRAIN_NAMES",
@@ -194,3 +250,7 @@ __all__ = [
     "composition",
     "scenario",
 ]
+
+
+if __name__ == "__main__":
+    main()

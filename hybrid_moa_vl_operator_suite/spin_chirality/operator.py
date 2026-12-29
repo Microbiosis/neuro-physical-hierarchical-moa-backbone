@@ -286,6 +286,7 @@ def spin_chirality_numpy_forward(x, params, dt: float, absorption: bool = True,
 
 
 _VALID_REAL_REPS = ("dirac8", "chiral4", "su2_quat4")
+_SCALE_CLIP_MIN = 1e-15
 
 
 def _inv_softplus_np(rate: np.ndarray) -> np.ndarray:
@@ -435,7 +436,7 @@ def fit_chiral_procrustes(x, y, dt: float = 1.0) -> dict:
     scale_L = np.abs(zL) / np.maximum(nL2, eps)
     scale_R = np.abs(zR) / np.maximum(nR2, eps)
     scale = (np.abs(zL) + np.abs(zR)) / np.maximum(nL2 + nR2, eps)
-    gamma = np.maximum(0.0, -np.log(np.clip(scale, 1e-15, 1.0)) / float(dt))
+    gamma = np.maximum(0.0, -np.log(np.clip(scale, _SCALE_CLIP_MIN, 1.0)) / float(dt))
 
     z_axial = zL.conj() + zR
     axial_angle = np.angle(z_axial)
@@ -726,9 +727,7 @@ if HAS_TORCH:
                 raise TypeError(f"仅支持 complex64 / complex128，当前 {u.dtype}")
             real_dtype = torch.float64 if u.dtype == torch.complex128 else torch.float32
             M = propagator_torch(self, dtype=u.dtype, overrides=overrides) if M_seq is None else M_seq.to(dtype=u.dtype, device=u.device)
-            c_t = coupling if isinstance(coupling, torch.Tensor) else torch.tensor(
-                float(coupling), dtype=real_dtype, device=u.device
-            )
+            c_t = _prepare_coupling_tensor(coupling, real_dtype, u.device)
             fn = AnalyticSequenceFunction if analytic else SequenceFunction
             return fn.apply(u, M, c_t)
 
@@ -963,7 +962,7 @@ if HAS_TORCH:
                         self.inner.mass.zero_()
                         self.inner.B.zero_()
                         if self.config.absorption:
-                            g_eff = -np.log(np.clip(res["scale"], 1e-12, 1.0)) / dt
+                            g_eff = np.maximum(0.0, -np.log(np.clip(res["scale"], _SCALE_CLIP_MIN, 1.0)) / dt)
                             g_raw = _inv_softplus_np(g_eff)
                             self.inner.gamma.copy_(torch.as_tensor(g_raw, dtype=param_dtype, device=dev))
                 return report
@@ -985,7 +984,7 @@ if HAS_TORCH:
                     self.inner.mass.zero_()
                     self.inner.theta_R.zero_()
                     if self.config.absorption:
-                        g_eff = -np.log(np.clip(scale_g, 1e-12, 1.0)) / dt
+                        g_eff = np.maximum(0.0, -np.log(np.clip(scale_g, _SCALE_CLIP_MIN, 1.0)) / dt)
                         g_raw = _inv_softplus_np(g_eff)
                         self.inner.gamma.copy_(torch.as_tensor(g_raw, dtype=param_dtype, device=dev))
             return {"omega": omega, "scale": scale, "U": U}
@@ -1064,7 +1063,7 @@ def propagator_sequence_numpy(params_seq, dt: float, absorption: bool = True, n_
                 if arr.ndim == 0:
                     is_time_varying = False
                 elif n_groups == 1:
-                    is_time_varying = arr.ndim == 1
+                    is_time_varying = arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1)
                 else:
                     is_time_varying = arr.ndim == 2 and arr.shape[1] == n_groups
                     if arr.ndim == 1 and arr.shape[0] != n_groups:
@@ -1074,7 +1073,10 @@ def propagator_sequence_numpy(params_seq, dt: float, absorption: bool = True, n_
                         )
             elif key in ("axis_L", "axis_R", "B"):
                 if n_groups == 1:
-                    is_time_varying = arr.ndim == 2 and arr.shape[1] == 3
+                    is_time_varying = (
+                        (arr.ndim == 2 and arr.shape[1] == 3)
+                        or (arr.ndim == 3 and arr.shape[1:] == (3, 1))
+                    )
                 else:
                     is_time_varying = arr.ndim == 3 and arr.shape[1:] == (3, n_groups)
             else:
@@ -1147,6 +1149,29 @@ def sequence_scan_numpy(u, M, coupling: float):
 
 if HAS_TORCH:
 
+    def _prepare_coupling_tensor(
+        coupling,
+        real_dtype: torch.dtype,
+        device: torch.device,
+        *,
+        allow_complex: bool = True,
+    ) -> torch.Tensor:
+        if isinstance(coupling, torch.Tensor):
+            if coupling.dtype == torch.bool:
+                raise TypeError("coupling tensor must be numeric, not bool")
+            if coupling.numel() != 1:
+                raise ValueError(
+                    f"coupling must be a scalar tensor (numel == 1), got shape {tuple(coupling.shape)}"
+                )
+            if coupling.is_complex() and not allow_complex:
+                raise TypeError("AnalyticSequenceFunction only supports real coupling tensors")
+            if coupling.is_floating_point() or coupling.is_complex():
+                return coupling if coupling.device == device else coupling.to(device=device)
+            return coupling.to(dtype=real_dtype, device=device)
+        if isinstance(coupling, bool):
+            raise TypeError("coupling must be a real scalar or tensor, not bool")
+        return torch.tensor(float(coupling), dtype=real_dtype, device=device)
+
     def _validate_sequence_shapes(u: torch.Tensor, M: torch.Tensor) -> None:
         if u.ndim != 3:
             raise ValueError(f"u must have shape (B, L, 4G), got {tuple(u.shape)}")
@@ -1171,12 +1196,12 @@ if HAS_TORCH:
         """从 torch 算子提取传播子 M（可微，(G,4,4) 满足 y = M @ x）。"""
         G = op.config.n_groups
         dt = dtype or (torch.complex128 if op.theta_L.dtype == torch.float64 else torch.complex64)
-        x = torch.zeros(4 * G, 1, 4 * G, dtype=dt, device=op.theta_L.device)
-        for k in range(4 * G):
-            x[k, 0, k] = 1.0
+        eye4 = torch.eye(4, dtype=dt, device=op.theta_L.device)
+        # 仅用 4 个批次并行探测所有 G 组的标准基矢：显存 O(G) 而非 O(G^2)
+        x = eye4.unsqueeze(1).repeat(1, 1, G)
         y = op(x, overrides=overrides)
-        # x[4g+col] 为标准基矢 e_col，y[4g+col, 0, 4g+row] = M[g][row, col]，须转置对齐 M @ s
-        return torch.stack([y[4 * g:4 * g + 4, 0, 4 * g:4 * g + 4].transpose(-1, -2) for g in range(G)])
+        # y[col, 0, 4g+row] = M[g][row, col]，重排对齐 M[g, row, col]
+        return y.squeeze(1).reshape(4, G, 4).permute(1, 2, 0).contiguous()
 
     def sequence_scan_torch(u, M, coupling):
         """结合律前缀扫描（torch，可微），支持静态 M(G,4,4) 与时变 M(L,G,4,4)。"""
@@ -1222,21 +1247,39 @@ if HAS_TORCH:
 
         @staticmethod
         def forward(ctx, u, M, coupling):
+            real_dtype = torch.float64 if u.dtype == torch.complex128 else torch.float32
+            c_t = _prepare_coupling_tensor(coupling, real_dtype, u.device)
             with torch.no_grad():
-                y = sequence_scan_torch(u, M, coupling)
-            ctx.save_for_backward(u, M, coupling)
+                y = sequence_scan_torch(u, M, c_t)
+            ctx.save_for_backward(u, M, c_t)
             return y
 
         @staticmethod
         def backward(ctx, grad_out):
             u, M, coupling = ctx.saved_tensors
+            if not any(ctx.needs_input_grad):
+                return None, None, None
+            need_u, need_M, need_c = ctx.needs_input_grad
+            if need_c and not (coupling.is_floating_point() or coupling.is_complex()):
+                need_c = False
             with torch.enable_grad():
-                u_ = u.detach().requires_grad_(True)
-                M_ = M.detach().requires_grad_(True)
-                c_ = coupling.detach().requires_grad_(True)
+                u_ = u.detach().requires_grad_(need_u)
+                M_ = M.detach().requires_grad_(need_M)
+                c_ = coupling.detach().requires_grad_(need_c)
                 y = sequence_sequential_torch(u_, M_, c_)
                 loss = (grad_out.conj() * y).real.sum()
-                gu, gM, gc = torch.autograd.grad(loss, [u_, M_, c_])
+                targets = []
+                if need_u:
+                    targets.append(u_)
+                if need_M:
+                    targets.append(M_)
+                if need_c:
+                    targets.append(c_)
+                grads = torch.autograd.grad(loss, targets)
+            it = iter(grads)
+            gu = next(it) if need_u else None
+            gM = next(it) if need_M else None
+            gc = next(it) if need_c else None
             return gu, gM, gc
 
 
@@ -1367,14 +1410,13 @@ if HAS_TORCH and HAS_TRITON:
 
     def sequence_triton_forward(u, M, coupling):
         """Triton 融合前向（fp64，CUDA），支持静态 M(G,4,4) 与时变 M(L,G,4,4)。"""
+        _validate_sequence_shapes(u, M)
         Mr = _c2r_mat(M).contiguous()
         ur = _c2r_vec(u)
         B, L, _ = ur.shape
         if M.ndim == 3:
             G, tv = M.shape[0], False
         elif M.ndim == 4:
-            if M.shape[0] != L:
-                raise ValueError(f"时变 M 首维须等于序列长度 L={L}，当前 {M.shape[0]}")
             G, tv = M.shape[1], True
         else:
             raise ValueError(f"M 维度必须为 3 或 4，当前 {M.ndim}")
@@ -1391,6 +1433,11 @@ if HAS_TORCH and HAS_TRITON:
 
     def sequence_triton_backward(go, u, y, M, coupling):
         """Triton 融合反向（fp64，CUDA）：支持静态/时变 M，返回 (dUr, dMr, dC)。"""
+        _validate_sequence_shapes(u, M)
+        if tuple(go.shape) != tuple(u.shape) or tuple(y.shape) != tuple(u.shape):
+            raise ValueError(
+                f"go and y must match u shape {tuple(u.shape)}, got go={tuple(go.shape)}, y={tuple(y.shape)}"
+            )
         Mr = _c2r_mat(M).contiguous()
         ur = _c2r_vec(u)
         g_ur = _c2r_vec(go)
@@ -1399,8 +1446,6 @@ if HAS_TORCH and HAS_TRITON:
         if M.ndim == 3:
             G, tv = M.shape[0], False
         elif M.ndim == 4:
-            if M.shape[0] != L:
-                raise ValueError(f"时变 M 首维须等于序列长度 L={L}，当前 {M.shape[0]}")
             G, tv = M.shape[1], True
         else:
             raise ValueError(f"M 维度必须为 3 或 4，当前 {M.ndim}")
@@ -1418,11 +1463,27 @@ if HAS_TORCH and HAS_TRITON:
 if HAS_TORCH:
     def sequence_adjoint_real(go, u, y, M, c):
         """离散伴随（实表示）：λ_n = g_n + M_{n+1}ᵀ λ_{n+1}，支持静态/时变 M。"""
+        if u.ndim != 3:
+            raise ValueError(f"u must have shape (B, L, 8G), got {tuple(u.shape)}")
+        if tuple(go.shape) != tuple(u.shape) or tuple(y.shape) != tuple(u.shape):
+            raise ValueError(
+                f"go and y must match u shape {tuple(u.shape)}, got go={tuple(go.shape)}, y={tuple(y.shape)}"
+            )
         B, L, D8 = u.shape
+        if L <= 0:
+            raise ValueError(f"Sequence length must be positive, got {L}")
+        if D8 <= 0 or D8 % 8 != 0:
+            raise ValueError(f"u feature dimension must be a positive multiple of 8, got {D8}")
+        G = D8 // 8
         tv = M.ndim == 4
-        G = M.shape[1] if tv else M.shape[0]
-        if tv and M.shape[0] != L:
-            raise ValueError(f"时变 M 首维须等于序列长度 L={L}，当前 {M.shape[0]}")
+        if M.ndim == 3:
+            if tuple(M.shape) != (G, 8, 8):
+                raise ValueError(f"Static real M must have shape {(G, 8, 8)}, got {tuple(M.shape)}")
+        elif tv:
+            if tuple(M.shape) != (L, G, 8, 8):
+                raise ValueError(f"Time-varying real M must have shape {(L, G, 8, 8)}, got {tuple(M.shape)}")
+        else:
+            raise ValueError(f"M must have 3 or 4 dimensions, got {M.ndim}")
         lam = torch.zeros(B, G, 8, dtype=u.dtype, device=u.device)
         dM = torch.zeros_like(M)
         dc = torch.zeros((), dtype=u.dtype, device=u.device)
@@ -1450,21 +1511,29 @@ if HAS_TORCH:
 
         @staticmethod
         def forward(ctx, u, M, coupling):
+            real_dtype = torch.float64 if u.dtype == torch.complex128 else torch.float32
+            c_t = _prepare_coupling_tensor(coupling, real_dtype, u.device, allow_complex=False)
             with torch.no_grad():
-                y = sequence_scan_torch(u, M, coupling)
-            ctx.save_for_backward(u, M, coupling, y)
+                y = sequence_scan_torch(u, M, c_t)
+            ctx.save_for_backward(u, M, c_t, y)
             return y
 
         @staticmethod
         def backward(ctx, grad_out):
             u, M, coupling, y = ctx.saved_tensors
             ur, gur, Mr, yr = _c2r_vec(u), _c2r_vec(grad_out), _c2r_mat(M), _c2r_vec(y)
-            dUr, dMr, dC = sequence_adjoint_real(gur, ur, yr, Mr, float(coupling))
+            c_scalar = float(coupling.detach().reshape(()).item())
+            dUr, dMr, dC = sequence_adjoint_real(gur, ur, yr, Mr, c_scalar)
             dU = _r2c_vec(dUr)
             A = dMr[..., :4, :4] + dMr[..., 4:, 4:]
             Bm = -dMr[..., :4, 4:] + dMr[..., 4:, :4]
             dM = torch.complex(A, Bm).to(M.dtype)
-            return dU.to(u.dtype), dM, dC.to(coupling.dtype)
+            grad_c = (
+                dC.reshape(coupling.shape).to(coupling.dtype)
+                if ctx.needs_input_grad[2] and coupling.is_floating_point()
+                else None
+            )
+            return dU.to(u.dtype), dM, grad_c
 
 
     def sequence_axial_charge(y):

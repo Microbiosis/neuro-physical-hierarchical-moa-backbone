@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -113,6 +114,8 @@ def test_issue_080_weighted_dream_sampling_matches_probabilities() -> None:
 
 def test_issue_081_mixed_batch_size_one_stays_one(monkeypatch) -> None:
     model = sleep.WakeSleepConsolidationOp(_config())
+    model.ca3.observe_wake_batch(torch.randn(2, _config().d_in))
+    model.dream_gen.fit_dream_anchors(torch.randn(4, _config().d_dream_latent))
     model.sleep_cycles = 1
     seen = []
     original = sleep.NeocorticalDreamGenerator.vae_loss
@@ -122,7 +125,7 @@ def test_issue_081_mixed_batch_size_one_stays_one(monkeypatch) -> None:
         return original(self, x, *args, **kwargs)
 
     monkeypatch.setattr(sleep.NeocorticalDreamGenerator, "vae_loss", record)
-    model.sleep_consolidate(
+    report = model.sleep_consolidate(
         n_nrem_steps=1,
         batch_size=1,
         enable_old_dream_replay=True,
@@ -130,6 +133,8 @@ def test_issue_081_mixed_batch_size_one_stays_one(monkeypatch) -> None:
         reset_ca3_after_sleep=False,
     )
     assert seen == [1]
+    assert math.isfinite(report["last_nrem_loss"])
+    assert math.isfinite(report["last_rem_orth"])
 
 
 def test_issue_082_zero_anchors_is_rejected() -> None:

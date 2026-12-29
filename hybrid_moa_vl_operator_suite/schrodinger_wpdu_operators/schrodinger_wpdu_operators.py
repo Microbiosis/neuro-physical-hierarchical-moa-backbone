@@ -170,6 +170,18 @@ def split_wave(psi: Tensor, complex_format: ComplexFormat) -> tuple[Tensor, Tens
     """Split a wave tensor into (real, imag) tensors of shape [B, ..., D]."""
     _require_torch("split_wave")
     if complex_format == "real_imag":
+        if torch.is_complex(psi):
+            msg = (
+                "psi must be real-valued with trailing dim 2 when "
+                f"complex_format='real_imag', got complex dtype {psi.dtype}."
+            )
+            raise ValueError(msg)
+        if psi.ndim < 1 or psi.shape[-1] != 2:
+            msg = (
+                "psi must have trailing dim 2 for complex_format='real_imag', "
+                f"got shape {tuple(psi.shape)}."
+            )
+            raise ValueError(msg)
         return psi[..., 0], psi[..., 1]
     if torch.is_complex(psi):
         return psi.real, psi.imag
@@ -190,9 +202,17 @@ def _wave_prob_density(psi: Tensor, complex_format: ComplexFormat) -> Tensor:
 def _wave_l2_norm(
     psi: Tensor, complex_format: ComplexFormat, spatial_layout: SpatialLayout
 ) -> Tensor:
-    prob = _wave_prob_density(psi, complex_format)
+    re, im = split_wave(psi, complex_format)
+    orig_dtype = re.dtype
+    if orig_dtype in (torch.float16, torch.bfloat16):
+        re = re.float()
+        im = im.float()
     dims = (1, 2) if spatial_layout == "1d" else (1, 2, 3)
-    return torch.sqrt(prob.sum(dim=dims).clamp_min(0.0))
+    sq = (re * re + im * im).sum(dim=dims)
+    positive = sq > 0
+    safe_sq = torch.where(positive, sq, torch.ones_like(sq))
+    norm = torch.where(positive, torch.sqrt(safe_sq), torch.zeros_like(sq))
+    return norm.to(orig_dtype) if norm.dtype != orig_dtype else norm
 
 
 def _phase_rotate_wave(
@@ -209,33 +229,49 @@ def _phase_rotate_wave(
 def _fft_ortho_wave(
     psi: Tensor, complex_format: ComplexFormat, spatial_layout: SpatialLayout
 ) -> Tensor:
-    z = (
-        torch.view_as_complex(psi.contiguous())
+    orig_dtype = psi.dtype
+    work_psi = (
+        psi.float()
         if complex_format == "real_imag"
+        and orig_dtype in (torch.float16, torch.bfloat16)
         else psi
+    )
+    z = (
+        torch.view_as_complex(work_psi.contiguous())
+        if complex_format == "real_imag"
+        else work_psi
     )
     zk = (
         torch.fft.fft(z, dim=1, norm="ortho")
         if spatial_layout == "1d"
         else torch.fft.fft2(z, dim=(1, 2), norm="ortho")
     )
-    return torch.view_as_real(zk) if complex_format == "real_imag" else zk
+    out = torch.view_as_real(zk) if complex_format == "real_imag" else zk
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 def _ifft_ortho_wave(
     psi_k: Tensor, complex_format: ComplexFormat, spatial_layout: SpatialLayout
 ) -> Tensor:
-    zk = (
-        torch.view_as_complex(psi_k.contiguous())
+    orig_dtype = psi_k.dtype
+    work_psi_k = (
+        psi_k.float()
         if complex_format == "real_imag"
+        and orig_dtype in (torch.float16, torch.bfloat16)
         else psi_k
+    )
+    zk = (
+        torch.view_as_complex(work_psi_k.contiguous())
+        if complex_format == "real_imag"
+        else work_psi_k
     )
     z = (
         torch.fft.ifft(zk, dim=1, norm="ortho")
         if spatial_layout == "1d"
         else torch.fft.ifft2(zk, dim=(1, 2), norm="ortho")
     )
-    return torch.view_as_real(z) if complex_format == "real_imag" else z
+    out = torch.view_as_real(z) if complex_format == "real_imag" else z
+    return out.to(orig_dtype) if out.dtype != orig_dtype else out
 
 
 @dataclass
@@ -342,6 +378,16 @@ class UnitarySchrodingerConfig:
     enable_cayley_channel_mix: bool = True
     complex_format: ComplexFormat = "complex"
     eps: float = 1e-4
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.n_steps, bool)
+            or not isinstance(self.n_steps, int)
+            or self.n_steps < 0
+        ):
+            raise ValueError(
+                f"n_steps must be a non-negative integer, got {self.n_steps!r}."
+            )
 
 
 @dataclass
@@ -456,8 +502,10 @@ def sinkhorn_doubly_stochastic(
     x = bounded - bounded.amax(dim=(-2, -1), keepdim=True)
     m = torch.exp(x).clamp_min(eps)
     for _ in range(n_iters):
-        m = m / (m.sum(dim=-1, keepdim=True) + eps)
-        m = m / (m.sum(dim=-2, keepdim=True) + eps)
+        row_sum = m.sum(dim=-1, keepdim=True)
+        m = m / torch.where(row_sum > 0, row_sum, torch.ones_like(row_sum))
+        col_sum = m.sum(dim=-2, keepdim=True)
+        m = m / torch.where(col_sum > 0, col_sum, torch.ones_like(col_sum))
     return m
 
 
@@ -537,11 +585,16 @@ class CayleyUnitaryLinear(_MODULE_BASE):
         self, real_dtype: torch.dtype, device: torch.device
     ) -> tuple[Tensor, Tensor]:
         """Compute ``(U_re, U_im)`` via a real ``2D x 2D`` Cayley linear solve."""
-        w_re = self.w_re.to(device=device, dtype=real_dtype)
-        w_im = self.w_im.to(device=device, dtype=real_dtype)
+        solve_dtype = (
+            torch.float32
+            if real_dtype in (torch.float16, torch.bfloat16)
+            else real_dtype
+        )
+        w_re = self.w_re.to(device=device, dtype=solve_dtype)
+        w_im = self.w_im.to(device=device, dtype=solve_dtype)
         a_re = 0.5 * (w_re - w_re.transpose(-2, -1))
         a_im = 0.5 * (w_im + w_im.transpose(-2, -1))
-        eye = torch.eye(self.d_model, device=device, dtype=real_dtype)
+        eye = torch.eye(self.d_model, device=device, dtype=solve_dtype)
 
         lhs = torch.cat(
             [
@@ -559,8 +612,8 @@ class CayleyUnitaryLinear(_MODULE_BASE):
         )
         u_block = torch.linalg.solve(lhs, rhs)
         return (
-            u_block[: self.d_model, : self.d_model],
-            u_block[self.d_model :, : self.d_model],
+            u_block[: self.d_model, : self.d_model].to(real_dtype),
+            u_block[self.d_model :, : self.d_model].to(real_dtype),
         )
 
     def forward(self, psi: Tensor) -> Tensor:
@@ -739,8 +792,13 @@ class UnitarySchrodingerOperator(_MODULE_BASE):
         kinetic_disp = self._kinetic_dispersion(psi, layout, real_dtype, mass_x, mass_y)
         norm_in = _wave_l2_norm(psi, fmt, layout)
 
+        n_steps = self.cfg.n_steps
+        if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 0:
+            raise ValueError(
+                f"n_steps must be a non-negative integer, got {n_steps!r}."
+            )
         psi_cur = psi
-        for _ in range(self.cfg.n_steps):
+        for _ in range(n_steps):
             psi_cur = self._strang_split_step(
                 psi_cur, v_ext, kinetic_disp, dt, kerr_g, layout
             )

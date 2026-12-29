@@ -114,6 +114,22 @@ class GaussianQuantumOpticsConfig:
     disable_squeezing_covariance: bool = False  # Ablation switch: isotropic SQL mode (no squeezing/QCRB)
     rms_norm_eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
+            raise ValueError(f"d_model must be a positive even integer, got {self.d_model!r}.")
+        if not math.isfinite(self.dt_step) or self.dt_step <= 0.0:
+            raise ValueError(f"dt_step must be finite and positive, got {self.dt_step!r}.")
+        if not math.isfinite(self.hbar) or self.hbar <= 0.0:
+            raise ValueError(f"hbar must be finite and positive, got {self.hbar!r}.")
+        # Exact sub-threshold contraction bound for both mean and covariance maps:
+        # |r_step| <= max_squeezing_frac * gamma * dt, lambda = exp(-0.5 * gamma * dt),
+        # so lambda * exp(|r_step|) <= exp((max_squeezing_frac - 0.5) * gamma * dt) < 1
+        # iff 0 <= max_squeezing_frac < 0.5.
+        if not math.isfinite(self.max_squeezing_frac) or not (0.0 <= self.max_squeezing_frac < 0.5):
+            raise ValueError(
+                f"max_squeezing_frac must be finite and in [0, 0.5) for strict contraction, got {self.max_squeezing_frac!r}."
+            )
+
 
 # ==============================================================================
 # 2. Triton GPU Kernels (@triton.jit) — Fused ZPE + Squeezing + Casimir + Schwinger
@@ -1362,6 +1378,8 @@ if HAS_TORCH:
 
     def gaussian_state_vn_entropy(det_sigma: torch.Tensor, hbar: float = 1.0) -> torch.Tensor:
         """Exact Von Neumann entropy S_vN of a 1-mode bosonic Gaussian state from det(Sigma)."""
+        if not math.isfinite(hbar) or hbar <= 0.0:
+            raise ValueError(f"hbar must be finite and positive, got {hbar!r}.")
         nu = torch.sqrt(det_sigma.clamp(min=(0.5 * hbar) ** 2)) / hbar
         xp = nu + 0.5
         xm = (nu - 0.5).clamp(min=0.0)
@@ -1403,6 +1421,10 @@ if HAS_TORCH:
             eps_schw: float = 1e-3,
             use_triton: bool = True,
         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            if not math.isfinite(dt_step) or dt_step <= 0.0:
+                raise ValueError(f"dt_step must be finite and positive, got {dt_step!r}.")
+            if not math.isfinite(hbar) or hbar <= 0.0:
+                raise ValueError(f"hbar must be finite and positive, got {hbar!r}.")
             B, L, M = uq.shape
             ctx.dt_step = float(dt_step)
             ctx.hbar = float(hbar)
@@ -1955,12 +1977,22 @@ if HAS_TORCH:
                 up = s01_h * uq_in + s11_h * up_in
 
                 # Stage B: Sub-threshold OPO stability guarantee: lambda * exp(|r_step|) < 1
+                if (
+                    not math.isfinite(self.config.max_squeezing_frac)
+                    or not (0.0 <= self.config.max_squeezing_frac < 0.5)
+                ):
+                    raise ValueError(
+                        "max_squeezing_frac must be finite and in [0, 0.5) for strict contraction, "
+                        f"got {self.config.max_squeezing_frac!r}."
+                    )
                 r_max = (self.config.max_squeezing_frac * gam * self.config.dt_step).view(1, 1, -1).clamp(max=0.45)
                 r_step = r_max * torch.tanh(r_raw.to(acc_dtype))
                 theta = _stokes_half_phase(sx_r, sy_r, offset=1e-4)
                 ef = ef_r.to(acc_dtype)
 
             # Initialize in exact pure vacuum state |0>: r_0 = 0, Sigma_0 = (hbar / 2) * I_2
+            if not math.isfinite(self.config.hbar) or self.config.hbar <= 0.0:
+                raise ValueError(f"hbar must be finite and positive, got {self.config.hbar!r}.")
             h2 = 0.5 * self.config.hbar
             q0 = torch.zeros((B, self.m_channels), device=x.device, dtype=acc_dtype)
             p0 = torch.zeros((B, self.m_channels), device=x.device, dtype=acc_dtype)

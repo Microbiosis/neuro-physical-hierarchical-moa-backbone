@@ -69,12 +69,14 @@ from __future__ import annotations
 
 import ast
 import atexit
+import copy
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -240,16 +242,132 @@ class BootstrapStageArtifact:
     native_so_path: Optional[str]
     forward_callable: Callable
     backward_callable: Callable
+    ast_sha256: str = ""
+    emit_next_stage_source: Optional[Callable[[], str]] = None
+    hyperparams: Tuple[float, ...] = ()
 
 
-def _bootstrap_verified(report: Dict[str, object]) -> bool:
-    if float(report.get("stage1_to_stage2_bwd_diff", float("inf"))) >= 1e-12:
+def _is_valid_bootstrap_diff(value: object, tol: float = 1e-12) -> bool:
+    if isinstance(value, bool):
         return False
-    if float(report.get("stage0_to_stage2_bwd_diff", float("inf"))) >= 1e-12:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
         return False
+    return math.isfinite(numeric) and 0.0 <= numeric < tol
+
+
+def _bootstrap_verified(report: Dict[str, object], *, require_fwd_diffs: bool = False) -> bool:
+    if not isinstance(report, dict):
+        return False
+    if not _is_valid_bootstrap_diff(report.get("stage1_to_stage2_bwd_diff")):
+        return False
+    if not _is_valid_bootstrap_diff(report.get("stage0_to_stage2_bwd_diff")):
+        return False
+    # Forward diffs are always emitted and strictly required by execute_three_stage_self_bootstrap;
+    # for standalone legacy contract dicts (e.g., issue 044) enforce them whenever present.
+    for fwd_key in ("stage1_to_stage2_fwd_diff", "stage0_to_stage2_fwd_diff"):
+        if require_fwd_diffs or fwd_key in report:
+            if not _is_valid_bootstrap_diff(report.get(fwd_key)):
+                return False
     if bool(report.get("is_native_binary")):
         return bool(report.get("binary_fixed_point_match"))
     return bool(report.get("ast_fixed_point_match"))
+
+
+def _compute_ast_sha256(tree: ast.AST) -> str:
+    canonical = ast.dump(tree, annotate_fields=True, include_attributes=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_c_ssa_ast_sha256(c_source: str) -> str:
+    start = c_source.find("void c_cpu_gpu_bootstrap_forward(")
+    end = c_source.find("BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(")
+    if start < 0 or end <= start:
+        return ""
+    body = c_source[start:end]
+    assign_re = re.compile(
+        r"^\s*(?:const\s+)?double\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);",
+        re.MULTILINE,
+    )
+    stmts = [f"    {name} = {expr.strip()}" for name, expr in assign_re.findall(body)]
+    if not stmts:
+        return ""
+    try:
+        tree = ast.parse("def c_fwd_ssa():\n" + "\n".join(stmts) + "\n", mode="exec")
+    except SyntaxError:
+        return ""
+    return _compute_ast_sha256(tree)
+
+
+def _clone_bootstrap_entry(entry: Dict[str, object]) -> Dict[str, object]:
+    cloned: Dict[str, object] = {}
+    for key, value in entry.items():
+        if isinstance(value, BootstrapStageArtifact):
+            cloned[key] = replace(value)
+        elif isinstance(value, (dict, list, set)):
+            cloned[key] = copy.deepcopy(value)
+        else:
+            cloned[key] = value
+    return cloned
+
+
+_C_SELF_EMITTER_BODY = """BOOTSTRAP_API int c_emit_self_c99_source(char* out_buf, int buf_cap) {
+    const char* hex = "0123456789abcdef";
+    size_t total_data = sizeof(_SELF_SRC_DATA);
+    size_t split = 0;
+    while (split < total_data && _SELF_SRC_DATA[split] != 0) {
+        ++split;
+    }
+    int pos = 0;
+    for (size_t i = 0; i < split; ++i) {
+        if (out_buf && pos < buf_cap) out_buf[pos] = (char)_SELF_SRC_DATA[i];
+        ++pos;
+    }
+    for (size_t i = 0; i < total_data; ++i) {
+        if (i % 12 == 0) {
+            const char* ind = "    ";
+            for (int k = 0; ind[k]; ++k) {
+                if (out_buf && pos < buf_cap) out_buf[pos] = ind[k];
+                ++pos;
+            }
+        }
+        unsigned char b = _SELF_SRC_DATA[i];
+        char tok[5];
+        tok[0] = '0';
+        tok[1] = 'x';
+        tok[2] = hex[(b >> 4) & 0xF];
+        tok[3] = hex[b & 0xF];
+        tok[4] = ',';
+        for (int k = 0; k < 5; ++k) {
+            if (out_buf && pos < buf_cap) out_buf[pos] = tok[k];
+            ++pos;
+        }
+        if (i % 12 == 11 || i + 1 == total_data) {
+            if (out_buf && pos < buf_cap) out_buf[pos] = '\\n';
+            ++pos;
+        } else {
+            if (out_buf && pos < buf_cap) out_buf[pos] = ' ';
+            ++pos;
+        }
+    }
+    for (size_t i = split + 1; i < total_data; ++i) {
+        if (out_buf && pos < buf_cap) out_buf[pos] = (char)_SELF_SRC_DATA[i];
+        ++pos;
+    }
+    return pos;
+}"""
+
+
+def _wrap_self_emitting_c99_source(kernel_body: str) -> str:
+    part_a = f"{kernel_body}\nstatic const unsigned char _SELF_SRC_DATA[] = {{\n"
+    part_b = "};\n\n" + _C_SELF_EMITTER_BODY + "\n"
+    raw = part_a.encode("utf-8") + b"\x00" + part_b.encode("utf-8")
+    hex_lines = [
+        "    " + ", ".join(f"0x{b:02x}" for b in raw[i:i + 12]) + ","
+        for i in range(0, len(raw), 12)
+    ]
+    return part_a + "\n".join(hex_lines) + "\n" + part_b
 
 
 def _backend_metrics(eager_ms: float, triton_ms: float | None, triton_available: bool) -> Dict[str, object]:
@@ -326,11 +444,17 @@ class SelfBootstrappingCompilerEngine:
     #define CPU_ISA_MEMORY_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #endif
 
-int c_get_compiled_host_isa_id(void) {{
+#if defined(_WIN32)
+    #define BOOTSTRAP_API __declspec(dllexport)
+#else
+    #define BOOTSTRAP_API
+#endif
+
+BOOTSTRAP_API int c_get_compiled_host_isa_id(void) {{
     return HOST_CPU_ISA_ID;
 }}
 
-void c_cpu_gpu_bootstrap_forward(
+BOOTSTRAP_API void c_cpu_gpu_bootstrap_forward(
     const double* __restrict__ x_x86,
     const double* __restrict__ x_arm,
     const double* __restrict__ x_rv,
@@ -388,7 +512,7 @@ void c_cpu_gpu_bootstrap_forward(
     CPU_ISA_MEMORY_FENCE();
 }}
 
-void c_cpu_gpu_bootstrap_backward(
+BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
     const double* __restrict__ grad_out,
     const double* __restrict__ x_x86,
     const double* __restrict__ x_arm,
@@ -558,7 +682,112 @@ void c_cpu_gpu_bootstrap_backward(
     }}
 }}
 """
-        return c_src
+        return _wrap_self_emitting_c99_source(c_src)
+
+    @staticmethod
+    def _synthesize_self_hosting_ast_source(
+        gamma_flush: float = 0.35,
+        gamma_barrier: float = 0.30,
+        gamma_rvwmo: float = 0.25,
+        eps_rvv: float = 0.20,
+        gamma_warp: float = 0.30,
+        eps_roof: float = 0.15,
+        lambda_boot: float = 0.40,
+    ) -> str:
+        """Synthesize self-hosting Python source containing both the kernel and its own AST emitter."""
+        lines = [
+            "def ast_synthesized_forward(x8, xa, xv, p, c, th8, kap8, kapa, w8, wa, wv, ar, bs, eb, np):",
+            "    exp = np.exp",
+            "    sqrt = np.sqrt",
+            f"    gamma_flush = {gamma_flush:.16e}",
+            f"    gamma_barrier = {gamma_barrier:.16e}",
+            f"    gamma_rvwmo = {gamma_rvwmo:.16e}",
+            f"    eps_rvv = {eps_rvv:.16e}",
+            f"    gamma_warp = {gamma_warp:.16e}",
+            f"    eps_roof = {eps_roof:.16e}",
+            f"    lambda_boot = {lambda_boot:.16e}",
+        ]
+        for var_name, expr in SSA_FORWARD_IR_SPEC:
+            lines.append(f"    {var_name} = {expr}")
+        lines.append("    return out")
+        part_a = "\n".join(lines) + "\n\n_SELF_TEMPLATE = "
+        part_b = (
+            "\n\ndef ast_emit_self_source():\n"
+            "    return _SELF_TEMPLATE[0] + repr(_SELF_TEMPLATE) + _SELF_TEMPLATE[1]\n"
+        )
+        template = (part_a, part_b)
+        return part_a + repr(template) + part_b
+
+    @classmethod
+    def _compile_python_ast_stage_source(
+        cls,
+        py_source: str,
+        stage_id: int,
+        hyperparams: Tuple[float, float, float, float, float, float, float],
+    ) -> BootstrapStageArtifact:
+        """Parse Python stage source into an AST, hash its canonical AST structure, and compile it."""
+        tree = ast.parse(py_source, filename=f"<self_bootstrapped_stage_{stage_id}_ast_ir>", mode="exec")
+        ast.fix_missing_locations(tree)
+        ast_hash = _compute_ast_sha256(tree)
+        src_hash = hashlib.sha256(py_source.encode("utf-8")).hexdigest()
+        code_obj = compile(tree, filename=f"<self_bootstrapped_stage_{stage_id}_ast_ir>", mode="exec")
+        ns: Dict[str, object] = {}
+        exec(code_obj, ns)
+        fn = ns["ast_synthesized_forward"]  # type: ignore
+        emit_fn = ns["ast_emit_self_source"]  # type: ignore
+
+        def wrapped_ast_forward(
+            x_x86: np.ndarray,
+            x_arm: np.ndarray,
+            x_rv: np.ndarray,
+            p_gpu: np.ndarray,
+            c_ir: np.ndarray,
+            theta_x86: np.ndarray,
+            kappa_x86: np.ndarray,
+            kappa_arm: np.ndarray,
+            w_isa_logits: np.ndarray,
+            alpha_roof: np.ndarray,
+            beta_simt: np.ndarray,
+            eta_boot: np.ndarray,
+        ) -> np.ndarray:
+            return fn(
+                x_x86,
+                x_arm,
+                x_rv,
+                p_gpu,
+                c_ir,
+                theta_x86[None, None, :],
+                kappa_x86[None, None, :],
+                kappa_arm[None, None, :],
+                w_isa_logits[0][None, None, :],
+                w_isa_logits[1][None, None, :],
+                w_isa_logits[2][None, None, :],
+                alpha_roof[None, None, :],
+                beta_simt[None, None, :],
+                eta_boot[None, None, :],
+                np,
+            )
+
+        return BootstrapStageArtifact(
+            stage_id=stage_id,
+            host_isa_detected=cls.detect_host_cpu_isa(),
+            source_sha256=src_hash,
+            binary_sha256="",
+            compiler_used="python_ast_bytecode_compiler",
+            native_so_path=None,
+            forward_callable=wrapped_ast_forward,
+            backward_callable=lambda go, x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, _hp=hyperparams: (
+                CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_backward(
+                    go,
+                    CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_forward(
+                        x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, *_hp
+                    )[1],
+                )
+            ),
+            ast_sha256=ast_hash,
+            emit_next_stage_source=emit_fn,  # type: ignore[arg-type]
+            hyperparams=tuple(float(v) for v in hyperparams),
+        )
 
     @staticmethod
     def synthesize_and_compile_python_ast_kernel(
@@ -694,6 +923,22 @@ void c_cpu_gpu_bootstrap_backward(
                 ctypes.c_int, ctypes.c_int,
             ]
             c_bwd.restype = None
+
+            c_emit = lib.c_emit_self_c99_source
+            c_emit.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            c_emit.restype = ctypes.c_int
+
+            def emit_next_stage_c_source() -> str:
+                needed = int(c_emit(None, 0))
+                if needed <= 0:
+                    raise RuntimeError("Stage native emitter returned non-positive source size.")
+                buf = ctypes.create_string_buffer(needed + 1)
+                written = int(c_emit(buf, needed))
+                if written != needed:
+                    raise RuntimeError(
+                        f"Stage native emitter size mismatch: expected {needed}, wrote {written}."
+                    )
+                return buf.raw[:written].decode("utf-8")
 
             def native_forward(
                 x_x86: np.ndarray,
@@ -844,6 +1089,11 @@ void c_cpu_gpu_bootstrap_backward(
                     "d_etaboot": d_eb,
                 }
 
+            hp_tuple = (
+                tuple(float(v) for v in hyperparams)
+                if hyperparams is not None
+                else (0.35, 0.30, 0.25, 0.20, 0.30, 0.15, 0.40)
+            )
             return BootstrapStageArtifact(
                 stage_id=stage_id,
                 host_isa_detected=host_isa_desc,
@@ -853,33 +1103,20 @@ void c_cpu_gpu_bootstrap_backward(
                 native_so_path=so_path,
                 forward_callable=native_forward,
                 backward_callable=native_backward,
+                ast_sha256=_extract_c_ssa_ast_sha256(c_source),
+                emit_next_stage_source=emit_next_stage_c_source,
+                hyperparams=hp_tuple,
             )
-          except (subprocess.SubprocessError, OSError):
+          except (subprocess.SubprocessError, OSError, AttributeError):
             pass
 
         hp = (
-            hyperparams
+            tuple(float(v) for v in hyperparams)
             if hyperparams is not None
             else (0.35, 0.30, 0.25, 0.20, 0.30, 0.15, 0.40)
         )
-        ast_fwd = cls.synthesize_and_compile_python_ast_kernel(*hp)
-        return BootstrapStageArtifact(
-            stage_id=stage_id,
-            host_isa_detected=host_isa_desc,
-            source_sha256=src_hash,
-            binary_sha256="",
-            compiler_used="python_ast_bytecode_compiler",
-            native_so_path=None,
-            forward_callable=ast_fwd,
-            backward_callable=lambda go, x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, _hp=hp: (
-                CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_backward(
-                    go,
-                    CPUGPUSelfBootstrappingAnalyticalKernels.fused_cpu_gpu_bootstrap_forward(
-                        x8, xa, xv, pg, ci, th8, kp8, kpa, w_isa, ar, bs, eb, *_hp
-                    )[1],
-                )
-            ),
-        )
+        py_src = cls._synthesize_self_hosting_ast_source(*hp)
+        return cls._compile_python_ast_stage_source(py_src, stage_id=stage_id, hyperparams=hp)
 
     @classmethod
     def execute_three_stage_self_bootstrap(
@@ -914,7 +1151,10 @@ void c_cpu_gpu_bootstrap_backward(
             float(lambda_boot),
         )
         if cache_key in cls._BOOTSTRAPPED_CACHE:
-            return cls._BOOTSTRAPPED_CACHE[cache_key]
+            cached = cls._BOOTSTRAPPED_CACHE[cache_key]
+            if _bootstrap_verified(cached, require_fwd_diffs=True):
+                return _clone_bootstrap_entry(cached)
+            cls._BOOTSTRAPPED_CACHE.pop(cache_key, None)
 
         build_dir = tempfile.mkdtemp(prefix="self_bootstrap_tri_isa_")
         cls._LAST_BUILD_DIR = build_dir
@@ -973,18 +1213,24 @@ void c_cpu_gpu_bootstrap_backward(
             th8_cal, kp8_cal, kpa_cal, w_isa_cal, ar_cal, bs_cal, eb_cal
         )
 
-        # Stage 1 validates itself and emits & compiles Stage 2 Self-Hosted Binary
+        # Stage 1 validates itself and emits Stage 2 source via its own compiled artifact
         diff_s0_s1 = float(np.max(np.abs(y_stage0 - y_stage1)))
-        if not (diff_s0_s1 < 1e-14):
+        if not (math.isfinite(diff_s0_s1) and diff_s0_s1 < 1e-14):
             raise RuntimeError(f"Stage 1 bootstrap drift: {diff_s0_s1}")
+        if stage1_art.emit_next_stage_source is None:
+            raise RuntimeError("Stage 1 artifact does not provide a next-stage source emitter.")
 
-        c_src_stage2 = cls.synthesize_c99_native_source(
-            gamma_flush, gamma_barrier, gamma_rvwmo, eps_rvv, gamma_warp, eps_roof, lambda_boot,
-            stage_tag="BOOTSTRAP_TRI_ISA_FIXED_POINT_IR_V2",
-        )
-        stage2_art = cls.compile_c99_shared_library(
-            c_src_stage2, stage_id=2, build_dir=build_dir, hyperparams=cache_key
-        )
+        stage2_source = stage1_art.emit_next_stage_source()
+        if stage1_art.native_so_path:
+            stage2_art = cls.compile_c99_shared_library(
+                stage2_source, stage_id=2, build_dir=build_dir, hyperparams=cache_key
+            )
+            stage2_emitter = "stage1_native_c_emitter"
+        else:
+            stage2_art = cls._compile_python_ast_stage_source(
+                stage2_source, stage_id=2, hyperparams=cache_key
+            )
+            stage2_emitter = "stage1_ast_bytecode_emitter"
         y_stage2 = stage2_art.forward_callable(
             x8_cal, xa_cal, xv_cal, pg_cal, ci_cal,
             th8_cal, kp8_cal, kpa_cal, w_isa_cal, ar_cal, bs_cal, eb_cal
@@ -995,34 +1241,67 @@ void c_cpu_gpu_bootstrap_backward(
         )
 
         diff_s1_s2_fwd = float(np.max(np.abs(y_stage1 - y_stage2)))
-        diff_s1_s2_bwd = float(np.max(np.abs(g_stage1["d_xx86"] - g_stage2["d_xx86"])))
-        diff_s0_s2_bwd = max(
-            float(np.max(np.abs(g_stage0[k] - g_stage2[k]))) for k in g_stage0
-        )
+        diff_s0_s2_fwd = float(np.max(np.abs(y_stage0 - y_stage2)))
+        if set(g_stage1.keys()) != set(g_stage2.keys()) or set(g_stage0.keys()) != set(g_stage2.keys()):
+            diff_s1_s2_bwd = float("inf")
+            diff_s0_s2_bwd = float("inf")
+        else:
+            diff_s1_s2_bwd = max(
+                float(np.max(np.abs(g_stage1[k] - g_stage2[k]))) for k in g_stage1
+            )
+            diff_s0_s2_bwd = max(
+                float(np.max(np.abs(g_stage0[k] - g_stage2[k]))) for k in g_stage0
+            )
 
         is_native_binary = bool(stage1_art.native_so_path and stage2_art.native_so_path)
         is_ast_fallback = not stage1_art.native_so_path and not stage2_art.native_so_path
         source_fixed_point_match = stage1_art.source_sha256 == stage2_art.source_sha256
+        ast_digest_match = (
+            bool(stage1_art.ast_sha256)
+            and bool(stage2_art.ast_sha256)
+            and stage1_art.ast_sha256 == stage2_art.ast_sha256
+        )
         entry = {
             "stage1": stage1_art,
             "stage2": stage2_art,
             "ast_forward": ast_fwd,
             "host_isa_detected": stage2_art.host_isa_detected,
+            "hyperparams": cache_key,
             "is_native_binary": is_native_binary,
             "source_fixed_point_match": source_fixed_point_match,
             "binary_fixed_point_match": (
                 is_native_binary
+                and bool(stage1_art.binary_sha256)
                 and stage1_art.binary_sha256 == stage2_art.binary_sha256
             ),
-            "ast_fixed_point_match": is_ast_fallback and source_fixed_point_match,
+            "stage1_ast_sha256": stage1_art.ast_sha256,
+            "stage2_ast_sha256": stage2_art.ast_sha256,
+            "ast_digest_match": ast_digest_match,
+            "ast_fixed_point_match": is_ast_fallback and ast_digest_match,
+            "stage2_emitted_by_stage1": True,
+            "stage2_source_emitter": stage2_emitter,
             "stage1_to_stage2_fwd_diff": diff_s1_s2_fwd,
             "stage1_to_stage2_bwd_diff": diff_s1_s2_bwd,
-            "stage0_to_stage2_fwd_diff": float(np.max(np.abs(y_stage0 - y_stage2))),
+            "stage0_to_stage2_fwd_diff": diff_s0_s2_fwd,
             "stage0_to_stage2_bwd_diff": diff_s0_s2_bwd,
             "stage0_to_ast_fwd_diff": float(np.max(np.abs(y_stage0 - y_ast))),
         }
-        cls._BOOTSTRAPPED_CACHE[cache_key] = entry
-        return entry
+        verified = (
+            _bootstrap_verified(entry, require_fwd_diffs=True)
+            and ast_digest_match
+            and bool(entry["stage2_emitted_by_stage1"])
+        )
+        entry["bootstrap_verified"] = verified
+        if not verified:
+            raise RuntimeError(
+                "Stage 2 bootstrap verification failed: "
+                f"s1_s2_fwd={diff_s1_s2_fwd}, s0_s2_fwd={diff_s0_s2_fwd}, "
+                f"s1_s2_bwd={diff_s1_s2_bwd}, s0_s2_bwd={diff_s0_s2_bwd}, "
+                f"ast_match={ast_digest_match}, "
+                f"binary_match={entry['binary_fixed_point_match']}"
+            )
+        cls._BOOTSTRAPPED_CACHE[cache_key] = _clone_bootstrap_entry(entry)
+        return _clone_bootstrap_entry(entry)
 
 
 # ==============================================================================
@@ -2152,9 +2431,25 @@ if HAS_TORCH:
         ) -> torch.Tensor:
             ctx.bootstrap_artifact = bootstrap_artifact
             ctx.used_native = False
+            live_hp = (
+                float(gamma_flush),
+                float(gamma_barrier),
+                float(gamma_rvwmo),
+                float(eps_rvv),
+                float(gamma_warp),
+                float(eps_roof),
+                float(lambda_boot),
+            )
+            artifact_hp = getattr(bootstrap_artifact, "hyperparams", None)
+            artifact_hp_matches = (
+                artifact_hp is None
+                or len(artifact_hp) == 0
+                or tuple(float(v) for v in artifact_hp) == live_hp
+            )
             if (
                 bootstrap_artifact is not None
                 and getattr(bootstrap_artifact, "native_so_path", None)
+                and artifact_hp_matches
                 and not x_x86.is_cuda
             ):
                 native_args = tuple(
@@ -2555,7 +2850,28 @@ if HAS_TORCH:
             self.out_proj = nn.Linear(D, D, bias=False)
             self.out_norm = RMSNorm(D, eps=config.rms_norm_eps)
 
+        def _current_hyperparams(self) -> Tuple[float, ...]:
+            return (
+                float(self.config.gamma_flush),
+                float(self.config.gamma_barrier),
+                float(self.config.gamma_rvwmo),
+                float(self.config.eps_rvv),
+                float(self.config.gamma_warp),
+                float(self.config.eps_roof),
+                float(self.config.lambda_boot),
+            )
+
         def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
+            current_hp = self._current_hyperparams()
+            if self.bootstrap_report.get("hyperparams") != current_hp:
+                self.bootstrap_report = SelfBootstrappingCompilerEngine.execute_three_stage_self_bootstrap(
+                    *current_hp
+                )
+            active_artifact = (
+                self.bootstrap_report.get("stage2")
+                if _bootstrap_verified(self.bootstrap_report)
+                else None
+            )
             B, L, D = x.shape
             H, Dh = self.n_heads, self.d_head
             x_x86, x_arm, x_rv, p_gpu = self.in_proj(x).chunk(4, dim=-1)
@@ -2587,7 +2903,7 @@ if HAS_TORCH:
                 self.config.gamma_warp,
                 self.config.eps_roof,
                 self.config.lambda_boot,
-                self.bootstrap_report.get("stage2"),
+                active_artifact,
             )
             out = self.out_norm(self.out_proj(fused))
 
@@ -2841,38 +3157,53 @@ if HAS_TORCH:
             warmup: int = 3,
             iters: int = 10,
         ) -> Dict[str, object]:
+            if iters <= 0:
+                raise ValueError(f"iters must be positive, got {iters}.")
+            if warmup < 0:
+                raise ValueError(f"warmup must be non-negative, got {warmup}.")
+            if batch <= 0 or seq_len <= 0:
+                raise ValueError(
+                    f"batch and seq_len must be positive, got batch={batch}, seq_len={seq_len}."
+                )
             p0 = next(block.parameters())
             dev, dt = p0.device, p0.dtype
             x = torch.randn(batch, seq_len, block.d_model, device=dev, dtype=dt)
 
-            def _bench(use_trit: bool) -> float:
+            def _bench(fn: Callable[[], object]) -> float:
                 with torch.no_grad():
                     for _ in range(warmup):
-                        block(x, use_triton=use_trit)
+                        fn()
                     if dev.type == "cuda":
                         torch.cuda.synchronize()
                     t0 = time.perf_counter()
                     for _ in range(iters):
-                        block(x, use_trit)
+                        fn()
                     if dev.type == "cuda":
                         torch.cuda.synchronize()
                     return (time.perf_counter() - t0) * 1000.0 / iters
 
-            eager_ms = _bench(False)
+            eager_ms = _bench(lambda: block(x, use_triton=False))
             triton_available = HAS_TRITON and dev.type == "cuda"
-            triton_ms = _bench(True) if triton_available else None
+            triton_ms = _bench(lambda: block(x, use_triton=True)) if triton_available else None
+            triton_scan_ms = None
+            if triton_available:
+                with torch.no_grad():
+                    up, uq = block.in_proj(x).chunk(2, dim=-1)
+                triton_scan_ms = _bench(lambda: block.solve_equilibrium(up, uq, use_triton=True))
             selected = "triton_sram_newton_ift" if (HAS_TRITON and dev.type == "cuda" and triton_ms <= eager_ms) else "pytorch_eager"
 
             # Arithmetic intensity of persistent SRAM scan: ~28 FLOPs/iter * max_iters per pair
-            # vs only 4 tensor reads/writes (up, uq, p, q) per pair across HBM
+            # for implicit Newton-Raphson, or 14 FLOPs (1 step) in explicit_only Euler mode,
+            # vs only 4 tensor reads/writes (up, uq, p, q) per pair across HBM.
             elem_bytes = 8 if dt == torch.float64 else (4 if dt == torch.float32 else 2)
-            flops_per_pair = 28.0 * block.max_newton_iters
+            effective_iters = 1 if block.explicit_only else block.max_newton_iters
+            flops_per_pair = 14.0 if block.explicit_only else 28.0 * effective_iters
             bytes_per_pair = 4.0 * elem_bytes
             ai_flop_per_byte = flops_per_pair / bytes_per_pair
             total_bytes = batch * seq_len * block.num_pairs * bytes_per_pair
             eff_gb_s = (
-                (total_bytes / 1e9) / max(triton_ms / 1e3, 1e-9)
-                if triton_ms is not None
+                (total_bytes / 1e9) / max(triton_scan_ms / 1e3, 1e-9)
+                if triton_scan_ms is not None
                 else None
             )
 
@@ -2880,6 +3211,9 @@ if HAS_TORCH:
                 "device": str(dev),
                 "selected_backend": selected,
                 **_backend_metrics(eager_ms, triton_ms, triton_available),
+                "triton_scan_ms": triton_scan_ms,
+                "scan_bytes": int(total_bytes),
+                "effective_solver_iters": effective_iters,
                 "arithmetic_intensity_flop_per_byte": ai_flop_per_byte,
                 "effective_scan_gb_s": eff_gb_s,
             }

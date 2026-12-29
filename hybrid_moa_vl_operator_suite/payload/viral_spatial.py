@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""空间：同样的宿主数、同样的平均度，只换拓扑，看传播与重组的差别。
+"""空间：比较五种拓扑上的传播与重组（默认沿用历史对照密度；`equal_degree=True` 对齐平均度）。
 
 前一层（`viral_recombination.py`）默认环形拓扑；这一层把拓扑变成变量：
 
-    ring          环（每个宿主两个邻居，均匀）
-    random        Erdős–Rényi（同平均度，但长程边多）
-    smallworld    Watts–Strogatz（局部 + 少量长程）
-    scalefree     Barabási–Albert（少数枢纽、多数叶子）
+    ring          环（默认 2 邻，等度模式下 k 邻，均匀）
+    random        Erdős–Rényi（目标平均度 k，长程边多）
+    smallworld    Watts–Strogatz（局部 + 少量长程；等度模式下保边重连）
+    scalefree     Barabási–Albert（少数枢纽、多数叶子；默认 m=k，等度模式下 m=k//2）
     community     两个团 + 两条桥（局部密集、全局稀疏）
 
 三件要验证的事：
 
-    ① 同样的平均度，拓扑不同则爆发规模不同（长程边让人群"变小"）；
+    ① 不同拓扑与连接结构影响爆发规模与临界阈值（需控制平均度时传入 `equal_degree=True`）；
     ② 重组次数与拓扑有关——重组要求两条谱系**在同一宿主里**碰上；
     ③ 隔离枢纽比随机隔离更有效。
 
@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 
 import numpy as np
 
@@ -43,12 +44,49 @@ ALLEE = 0.06
 MODE = "share"
 
 
-def build_graph(kind, hosts=HOSTS, k=MEAN_DEGREE, seed=0):
-    """拓扑交给 payload_core；参数按本层原来那张表的定义给，不能顺手改。
+def _rewired_ring(hosts, mean_degree, rewire=0.25, seed=0):
+    """保度小世界重连：从环出发替换边而非仅追加边，维持总边数与平均度不变。"""
+    rng = np.random.default_rng(seed)
+    adjacency = core.ring(hosts, max(1, mean_degree // 2))
+    edges = [(i, j) for i in range(hosts) for j in range(i + 1, hosts) if adjacency[i, j] > 0.0]
+    for u, v in edges:
+        if rng.random() >= rewire:
+            continue
+        candidates = [w for w in range(hosts) if w != u and adjacency[u, w] == 0.0]
+        if not candidates:
+            continue
+        w = int(rng.choice(candidates))
+        adjacency[u, v] = adjacency[v, u] = 0.0
+        adjacency[u, w] = adjacency[w, u] = 1.0
+    return adjacency
 
-    ring 两个邻居、random 平均度 4、smallworld 在 ring 上加 hosts/4 条边、
-    scalefree 每个新节点 4 条边、community 两团 0.35 + 两条桥。
+
+def build_graph(kind, hosts=HOSTS, k=MEAN_DEGREE, seed=0, *, equal_degree=False):
+    """拓扑交给 payload_core。
+
+    默认 (`equal_degree=False`) 保留本层既有对照表的参数定义（各拓扑默认平均度不同，
+    满足 `tests/physics_checks/payload/viral_spatial.py --check` 对照判据）：
+    ring 两个邻居、random 平均度 k、smallworld 在 ring(2) 上加 hosts/4 条边、
+    scalefree 每个新节点 k 条边、community 两团 0.35 + 两条桥。
+
+    传入 `equal_degree=True` 时，将五种拓扑统一对齐至目标平均度 `k`。
     """
+    if equal_degree:
+        half_k = max(1, k // 2)
+        if kind == "ring":
+            return core.ring(hosts, half_k)
+        if kind == "random":
+            return core.random_graph(hosts, mean_degree=k, seed=seed)
+        if kind == "smallworld":
+            return _rewired_ring(hosts, mean_degree=k, rewire=0.25, seed=seed)
+        if kind == "scalefree":
+            return core.scalefree(hosts, m=half_k, seed=seed)
+        if kind == "community":
+            half = hosts // 2
+            bridges = 2
+            intra = float(np.clip((k - 2.0 * bridges / max(hosts, 1)) / max(1, half - 1), 0.0, 1.0))
+            return core.community(hosts, intra=intra, bridges=bridges, seed=seed)
+        raise ValueError(kind)
     if kind == "ring":
         return core.ring(hosts, 1)
     if kind == "random":
@@ -112,13 +150,16 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
     rep = 0.9 * p * cooperative * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
     rep = np.where(pool.alive[None, :], rep, 0.0)
     delta = (gain[None, :] - 1.0) * rep - 0.25 * p
-    world["output"] += 0.30 * p - 0.50 * world["output"]
+    world["output"] = np.maximum(
+        world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
+    )
 
     events = rep.sum(axis=0)
     for slot in range(R.SLOTS):
         if not pool.alive[slot]:
             continue
-        if world["rng"].random() < min(1.0, events[slot] * R.MUTATION):
+        p_mut = -math.expm1(-max(0.0, float(events[slot]) * R.MUTATION * dt_val))
+        if world["rng"].random() < p_mut:
             child = pool._add(pool.alleles[slot].copy(), parents=(slot,))
             if child is not None:
                 locus = world["rng"].integers(R.LOCI)
@@ -129,9 +170,10 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
                 p[:, child] += moved
 
     if allow_recombination:
+        p_rec = -math.expm1(-R.RECOMBINATION * dt_val)
         for host in range(hosts):
             present = np.nonzero(p[host] > 0.02)[0]
-            if present.size < 2 or world["rng"].random() > R.RECOMBINATION:
+            if present.size < 2 or world["rng"].random() >= p_rec:
                 continue
             a, b = world["rng"].choice(present, 2, replace=False)
             cut = world["rng"].integers(1, R.LOCI)
@@ -144,7 +186,7 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
 
     matrix = core.normalise(adjacency) if effective_mode == "share" else adjacency
     delta += effective_transmission * (matrix @ world["output"])
-    world["payload"] = np.maximum(p + dt * delta, 0.0)
+    world["payload"] = np.maximum(p + dt_val * delta, 0.0)
     extinct = world["payload"].sum(axis=0) < 1e-5
     pool.alive[extinct] = False
     world["payload"][:, extinct] = 0.0
@@ -201,9 +243,76 @@ def isolate(adjacency, nodes):
 
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--threshold", action="store_true", help="测临界传播强度随拓扑的变化")
+    parser.add_argument("--steps", type=int, default=400)
+    args = parser.parse_args()
+
+    kinds = ("ring", "random", "smallworld", "scalefree", "community")
+
+    if args.threshold:
+        table = {
+            mode: {kind: critical_transmission(kind, mode=mode) for kind in kinds}
+            for mode in ("share", "broadcast")
+        }
+        print(f"{'拓扑':12s} {'share（按边均分）':>16s} {'broadcast（每边全量）':>18s}")
+        for kind in kinds:
+            print(f"{kind:12s} {table['share'][kind]:16.4f} {table['broadcast'][kind]:18.4f}")
+        if args.check:
+            share, broadcast = table["share"], table["broadcast"]
+            checks = [
+                ("按边均分时，无标度最难起（阈值最高）",
+                 share["scalefree"] > max(share[k] for k in kinds if k != "scalefree")),
+                ("每边全量时，无标度最容易起（阈值最低）",
+                 broadcast["scalefree"] < min(broadcast[k] for k in kinds if k != "scalefree")),
+                ("两种口径让方向翻转（无标度）",
+                 share["scalefree"] > broadcast["scalefree"]),
+            ]
+            raise SystemExit(core._report(checks))
+        return
+    rows = []
+    for kind in kinds:
+        adjacency = build_graph(kind)
+        world = simulate(adjacency, steps=args.steps)
+        state = summary(world)
+        state["scenario"] = kind
+        state["mean_degree"] = float(adjacency.sum(axis=1).mean())
+        rows.append(state)
+        # 隔离对照：枢纽 5 个 vs 随机 5 个
+        degree = adjacency.sum(axis=1)
+        hubs = np.argsort(-degree)[:5]
+        rng = np.random.default_rng(1)
+        randoms = rng.choice(adjacency.shape[0], 5, replace=False)
+        state["isolate_hubs"] = summary(simulate(isolate(adjacency, hubs), steps=args.steps))["outbreak"]
+        state["isolate_random"] = summary(simulate(isolate(adjacency, randoms), steps=args.steps))["outbreak"]
+
+    print(f"{'拓扑':12s} {'平均度':>6s} {'爆发宿主':>8s} {'峰值载荷':>8s} {'谱系':>4s} {'重组子':>6s} {'隔离枢纽':>8s} {'隔离随机':>8s}")
+    for row in rows:
+        print(f"{row['scenario']:12s} {row['mean_degree']:6.1f} {row['outbreak']:8d} "
+              f"{row['payload']:8.2f} {row['lineages']:4d} {row['recombinants']:6d} "
+              f"{row['isolate_hubs']:8d} {row['isolate_random']:8d}")
+
+    if args.check:
+        checks = [
+            ("五种拓扑的平均度不同（图本身是有效对照）",
+             len({round(row["mean_degree"], 1) for row in rows}) >= 4),
+            ("重组次数随拓扑波动（不是常数）",
+             max(row["recombinants"] for row in rows) - min(row["recombinants"] for row in rows) >= 3),
+            ("隔离效果取决于是否切断了种子所在的连通块",
+             any(row["isolate_hubs"] <= 1 for row in rows)),
+        ]
+        raise SystemExit(core._report(checks))
+
+
 __all__ = [
     "build_graph",
     "outbreak_curve",
     "critical_transmission",
     "isolate",
 ]
+
+
+if __name__ == "__main__":
+    main()

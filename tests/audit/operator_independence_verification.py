@@ -610,10 +610,31 @@ def _suite_revision() -> str:
     return digest.hexdigest()
 
 
+def _isolated_env() -> Dict[str, str]:
+    """Return a copy of the process environment without PYTHONPATH."""
+    return {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+
+
 def _review_revision(root: Path | None = None) -> str:
     """Hash review/audit scripts separately from operator sources."""
-    base = Path(__file__).resolve().parent if root is None else Path(root)
     digest = hashlib.sha256()
+    if root is None:
+        repo_root = Path(_ROOT_DIR)
+        targets = (
+            repo_root / "tests" / "audit",
+            repo_root / "tests" / "production_audit",
+            repo_root / "tests" / "physics_checks",
+        )
+        sources: List[Path] = []
+        for target in targets:
+            if target.exists():
+                sources.extend(target.rglob("*.py"))
+        for source in sorted(set(sources), key=lambda p: p.relative_to(repo_root).as_posix()):
+            digest.update(source.relative_to(repo_root).as_posix().encode("utf-8") + b"\0")
+            digest.update(source.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+        return digest.hexdigest()
+
+    base = Path(root)
     for source in sorted(base.rglob("*.py"), key=lambda p: p.relative_to(base).as_posix()):
         digest.update(source.relative_to(base).as_posix().encode("utf-8") + b"\0")
         digest.update(source.read_bytes().replace(b"\r\n", b"\n") + b"\0")
@@ -786,7 +807,7 @@ def run_five_dimensional_operator_independence_verification() -> None:
                 result = subprocess.run(
                     [sys.executable, "-B", "-c", probe], cwd=iso_dir,
                     capture_output=True, text=True, timeout=180,
-                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                    env=_isolated_env(),
                 )
                 if result.returncode:
                     raise ValueError(f"隔离自检失败 {rel_path} {result.stderr[-1000:]}")
@@ -804,11 +825,17 @@ def run_five_dimensional_operator_independence_verification() -> None:
                 # 再从外部 tests/physics_checks/spin_chirality/physics_audit.py 对隔离副本执行自检。
                 method += "+self-test"
                 _probe = (
-                    f"import sys; sys.path.insert(0, {iso_dir!r}); "
-                    "import spin_chirality.operator as op; "
+                    f"import os, sys; sys.path.insert(0, {iso_dir!r}); "
+                    "import spin_chirality as iso_pkg, spin_chirality.operator as op; "
+                    f"iso_root = os.path.abspath({iso_dir!r}); "
+                    "assert os.path.abspath(iso_pkg.__file__).startswith(iso_root), iso_pkg.__file__; "
+                    "assert os.path.abspath(op.__file__).startswith(iso_root), op.__file__; "
                     f"sys.path.insert(1, {_ROOT_DIR!r}); "
                     "import tests.physics_checks.spin_chirality.physics_audit as pa; "
-                    "pa.operator = op; "
+                    "pa._bind_operator(op, iso_pkg); "
+                    "assert pa.operator is op and pa._spin_pkg is iso_pkg; "
+                    "assert pa.su2_exp is op.su2_exp; "
+                    "assert pa.spin_chirality_numpy_forward is op.spin_chirality_numpy_forward; "
                     "r21 = pa._check_self_contained(); "
                     "r43 = pa._check_axis_smoothness(); "
                     "r44 = pa._check_strang_time_dependent(); "
@@ -823,7 +850,7 @@ def run_five_dimensional_operator_independence_verification() -> None:
                     cwd=iso_dir,
                     capture_output=True,
                     text=True,
-                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                    env=_isolated_env(),
                 )
                 assert r_imp.returncode == 0, f"隔离检查失败 {rel_path} {r_imp.stderr}"
                 _check_cli_output(r_imp.stdout)
@@ -837,10 +864,11 @@ def run_five_dimensional_operator_independence_verification() -> None:
                         shutil.copy2(_fam_src, os.path.join(iso_dir, os.path.basename(_fam_rel)))
 
                 r_imp = subprocess.run(
-                    [sys.executable, "-c", f"import {stem}"],
+                    [sys.executable, "-B", "-c", f"import {stem}"],
                     cwd=iso_dir,
                     capture_output=True,
                     text=True,
+                    env=_isolated_env(),
                 )
                 assert r_imp.returncode == 0, f"Isolated import failed for {rel_path}: {r_imp.stderr}"
 
@@ -876,7 +904,7 @@ def run_five_dimensional_operator_independence_verification() -> None:
                         cwd=iso_dir,
                         capture_output=True,
                         text=True,
-                        env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                        env=_isolated_env(),
                     )
                     if r_run.returncode != 0:
                         raise ValueError(f"{rel_path} 自检退出码 {r_run.returncode} {r_run.stderr[-1000:]}")

@@ -311,6 +311,18 @@ class NBSCOperator(_NBSC_MODULE_BASE):
             raise ValueError("state and inputs must match the emission-payload layout")
         # Fail fast on dtype drift. Without this the mismatch surfaces much later as
         # "index_copy_(): self and source expected to have the same dtype".
+        if state.refractory.dtype != torch.long:
+            raise TypeError(
+                f"state.refractory dtype must be torch.long, got {state.refractory.dtype}"
+            )
+        if state.return_strong.dtype != torch.bool:
+            raise TypeError(
+                f"state.return_strong dtype must be torch.bool, got {state.return_strong.dtype}"
+            )
+        if bool(((state.refractory < 0) | (state.refractory > self.refractory_steps)).any()):
+            raise ValueError(
+                f"state.refractory entries must be finite integers in [0, {self.refractory_steps}]"
+            )
         dtype = state.voltage.dtype
         for label, tensor in (("drive", drive), ("load", load)):
             if tensor.dtype != dtype:

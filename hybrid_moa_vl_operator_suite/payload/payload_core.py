@@ -46,10 +46,34 @@ def shannon(weights):
 
 
 def ring(hosts, neighbours=1):
+    if hosts < 1:
+        raise ValueError(f"hosts must be >= 1 for ring, got {hosts}")
+    if neighbours < 0:
+        raise ValueError(f"neighbours must be >= 0 for ring, got {neighbours}")
     adjacency = np.zeros((hosts, hosts))
+    n_req = int(neighbours)
+    max_step = min(n_req, (hosts - 1) // 2)
     for i in range(hosts):
-        for step in range(1, neighbours + 1):
+        for step in range(1, max_step + 1):
             adjacency[i, (i + step) % hosts] = 1.0
+            adjacency[(i + step) % hosts, i] = 1.0
+    if hosts % 2 == 0 and n_req >= hosts // 2:
+        half = hosts // 2
+        for i in range(half):
+            adjacency[i, i + half] = adjacency[i + half, i] = 1.0
+    return adjacency
+
+
+def directed_ring(hosts, neighbours=1):
+    """有向环：adjacency[target, source] = 1，每个节点指向后续 neighbours 个唯一接收者。"""
+    if hosts < 1:
+        raise ValueError(f"hosts must be >= 1 for directed_ring, got {hosts}")
+    if neighbours < 0:
+        raise ValueError(f"neighbours must be >= 0 for directed_ring, got {neighbours}")
+    adjacency = np.zeros((hosts, hosts))
+    max_step = min(int(neighbours), hosts - 1)
+    for i in range(hosts):
+        for step in range(1, max_step + 1):
             adjacency[(i + step) % hosts, i] = 1.0
     return adjacency
 
@@ -172,19 +196,38 @@ def bisect(outbreaks, low, high, target, rounds=9):
         raise ValueError(f"bisect bounds must be finite with low <= high, got ({low}, {high})")
     if not (np.isfinite(target) and 0.0 <= target <= 1.0):
         raise ValueError(f"bisect target must lie in [0, 1], got {target}")
-    if int(rounds) < 1:
-        raise ValueError(f"bisect rounds must be >= 1, got {rounds}")
-    if outbreaks(low) >= target:
+    if isinstance(rounds, bool) or not isinstance(rounds, (int, np.integer)) or int(rounds) < 1:
+        raise ValueError(f"bisect rounds must be an integer >= 1, got {rounds!r}")
+
+    def _eval(x):
+        value = float(outbreaks(x))
+        if not np.isfinite(value):
+            raise ValueError(f"bisect callback returned non-finite value {value!r} at x={x!r}")
+        return value
+
+    if _eval(low) >= target:
         return float(low)
-    if outbreaks(high) < target:
+    if _eval(high) < target:
         raise ValueError("No solution exists in the supplied bracket for the target.")
     for _ in range(int(rounds)):
         middle = 0.5 * (low + high)
-        if outbreaks(middle) >= target:
+        if _eval(middle) >= target:
             high = middle
         else:
             low = middle
-    return high
+    return float(high)
+
+
+def _report(checks, title=None):
+    """统一的 CLI 判据打印；返回退出码（不导出到 __all__）。"""
+    if title:
+        print(title)
+    failures = 0
+    for label, ok in checks:
+        print(f"[{'PASS' if ok else 'FAIL'}] {label}")
+        failures += 0 if ok else 1
+    print(f"判据 {len(checks)} 条，失败 {failures} 条")
+    return 1 if failures else 0
 
 
 
@@ -193,6 +236,7 @@ __all__ = [
     "normalise",
     "shannon",
     "ring",
+    "directed_ring",
     "random_graph",
     "smallworld",
     "scalefree",

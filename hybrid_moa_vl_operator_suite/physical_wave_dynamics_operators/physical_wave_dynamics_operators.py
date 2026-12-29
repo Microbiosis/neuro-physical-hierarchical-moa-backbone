@@ -89,11 +89,11 @@ EPS_ZPE: float = 1e-4
 
 
 def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
-    """NumPy 不直接接收 BF16，先提升到 FP32。"""
+    """NumPy 不直接接收 BF16，先提升到 FP32，并拷贝以避免与调用方共享存储。"""
     value = tensor.detach().cpu()
     if value.dtype == torch.bfloat16:
         value = value.float()
-    return value.numpy()
+    return value.numpy().copy()
 
 
 __all__ = [
@@ -950,10 +950,10 @@ def schwinger_zpe_wave_forward_numpy(
     eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Deterministic Double-Precision NumPy Forward for Schwinger ZPE Wave-Packet Operator."""
-    x64 = np.asarray(x, dtype=np.float64)
-    omega_raw64 = np.asarray(omega_raw, dtype=np.float64)
-    m_raw64 = np.asarray(m_gap_raw, dtype=np.float64)
-    alpha_raw64 = np.asarray(alpha_disp_raw, dtype=np.float64)
+    x64 = np.array(x, dtype=np.float64, copy=True)
+    omega_raw64 = np.array(omega_raw, dtype=np.float64, copy=True)
+    m_raw64 = np.array(m_gap_raw, dtype=np.float64, copy=True)
+    alpha_raw64 = np.array(alpha_disp_raw, dtype=np.float64, copy=True)
 
     omega_d = softplus_pos_np(omega_raw64, eps=eps_zpe)
     m_gap = softplus_pos_np(m_raw64, eps=eps_zpe)
@@ -1294,6 +1294,7 @@ def reaction_diffusion_2d_forward_numpy(
     b_raw: np.ndarray,
     kappa_raw: np.ndarray,
     grid_shape: Optional[Tuple[int, int]] = None,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     2D Turing Reaction-Diffusion PDE Differential Operator with Self-Adjoint Nonlocal
@@ -1322,8 +1323,8 @@ def reaction_diffusion_2d_forward_numpy(
     dv_eff = 0.25 * sigmoid_np(dv_raw64)
     dt_eff = sigmoid_np(dt_raw64)
     eps_eff = sigmoid_np(eps_raw64)
-    b_eff = softplus_pos_np(b_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    b_eff = softplus_pos_np(b_raw64, eps=eps_zpe)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
 
     nb_u = _neighbor_diffusion_2d_stencil(u_grid)
     nb_v = _neighbor_diffusion_2d_stencil(v_grid)
@@ -1522,6 +1523,7 @@ def dbi_gauge_membrane_forward_numpy(
     chi_raw: np.ndarray,
     mu_mem: np.ndarray,
     a_gauge: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """
     Stage VI: Dirac-Born-Infeld (DBI) Relativistic Membrane Stress & Antisymmetric
@@ -1542,8 +1544,8 @@ def dbi_gauge_membrane_forward_numpy(
     mu_mem64 = np.asarray(mu_mem, dtype=np.float64)
     a_gauge64 = np.asarray(a_gauge, dtype=np.float64)
 
-    tau_eff = softplus_pos_np(tau_raw64)
-    beta_eff = softplus_pos_np(beta_raw64)
+    tau_eff = softplus_pos_np(tau_raw64, eps=eps_zpe)
+    beta_eff = softplus_pos_np(beta_raw64, eps=eps_zpe)
     chi_eff = sigmoid_np(chi_raw64)
 
     d1 = x1 - mu_mem64
@@ -1988,6 +1990,7 @@ if HAS_TORCH:
                 _numpy_input(b_raw),
                 _numpy_input(kappa_raw),
                 grid_shape=(Hs, Ws),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2121,6 +2124,7 @@ if HAS_TORCH:
                 _numpy_input(chi_raw),
                 _numpy_input(mu_mem),
                 _numpy_input(a_gauge),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2724,6 +2728,7 @@ class UnifiedPhysicalWaveDynamicsLayer:
         self.kappa_shut_raw = np.array(-0.2, dtype=np.float64)
 
         self._stage_outputs: Dict[str, np.ndarray] = {}
+        self._backward_cache: Optional[Dict[str, Any]] = None
 
     def to_torch(
         self,
@@ -2750,93 +2755,129 @@ class UnifiedPhysicalWaveDynamicsLayer:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return self.to_torch(device=x.device, dtype=x.dtype)(x)
         x64 = np.asarray(x, dtype=np.float64)
-        out_zpe = (
-            self.op_zpe.forward(x64)
-            if self.config.enable_schwinger_zpe
-            else np.zeros_like(x64)
-        )
-        out_ham = (
-            self.op_ham.forward(x64)
-            if self.config.enable_symplectic_harmonic
-            else np.zeros_like(x64)
-        )
-        out_rd = (
-            self.op_rd.forward(x64)
-            if self.config.enable_reaction_diffusion
-            else np.zeros_like(x64)
-        )
-        out_dbi = (
-            self.op_dbi.forward(x64)
-            if self.config.enable_dbi_membrane
-            else np.zeros_like(x64)
-        )
+        enable_zpe = bool(self.config.enable_schwinger_zpe)
+        enable_ham = bool(self.config.enable_symplectic_harmonic)
+        enable_rd = bool(self.config.enable_reaction_diffusion)
+        enable_dbi = bool(self.config.enable_dbi_membrane)
 
-        g_zpe = sigmoid_np(self.zpe_tunnel_gate) if self.config.enable_schwinger_zpe else 0.0
-        g_ham = sigmoid_np(self.hamiltonian_symplectic_gate) if self.config.enable_symplectic_harmonic else 0.0
-        g_rd = sigmoid_np(self.reaction_diffusion_gate) if self.config.enable_reaction_diffusion else 0.0
-        g_dbi = sigmoid_np(self.dbi_membrane_gate) if self.config.enable_dbi_membrane else 0.0
+        if enable_zpe:
+            out_zpe, ctx_zpe = self.op_zpe.forward_with_context(x64)
+        else:
+            out_zpe, ctx_zpe = np.zeros_like(x64), None
+        if enable_ham:
+            out_ham, ctx_ham = self.op_ham.forward_with_context(x64)
+        else:
+            out_ham, ctx_ham = np.zeros_like(x64), None
+        if enable_rd:
+            out_rd, ctx_rd = self.op_rd.forward_with_context(x64)
+        else:
+            out_rd, ctx_rd = np.zeros_like(x64), None
+        if enable_dbi:
+            out_dbi, ctx_dbi = self.op_dbi.forward_with_context(x64)
+        else:
+            out_dbi, ctx_dbi = np.zeros_like(x64), None
+
+        zpe_gate_raw = self.zpe_tunnel_gate.copy()
+        ham_gate_raw = self.hamiltonian_symplectic_gate.copy()
+        rd_gate_raw = self.reaction_diffusion_gate.copy()
+        dbi_gate_raw = self.dbi_membrane_gate.copy()
+
+        g_zpe = sigmoid_np(zpe_gate_raw) if enable_zpe else 0.0
+        g_ham = sigmoid_np(ham_gate_raw) if enable_ham else 0.0
+        g_rd = sigmoid_np(rd_gate_raw) if enable_rd else 0.0
+        g_dbi = sigmoid_np(dbi_gate_raw) if enable_dbi else 0.0
 
         kappa_d = softplus_pos_np(self.kappa_shut_raw)
         e_ex = np.mean(x64 * x64, keepdims=True)
         g_shut_tensor = sigmoid_np(-kappa_d * e_ex)
 
         y_total = x64 + g_zpe * out_zpe + g_ham * out_ham + g_rd * out_rd + g_dbi * out_dbi
-        self._stage_outputs = {
-            "zpe": out_zpe,
-            "ham": out_ham,
-            "rd": out_rd,
-            "dbi": out_dbi,
-            "g_shut_tensor": g_shut_tensor,
+        self._backward_cache = {
+            "zpe": out_zpe.copy(),
+            "ham": out_ham.copy(),
+            "rd": out_rd.copy(),
+            "dbi": out_dbi.copy(),
+            "enable_zpe": enable_zpe,
+            "enable_ham": enable_ham,
+            "enable_rd": enable_rd,
+            "enable_dbi": enable_dbi,
+            "zpe_tunnel_gate": zpe_gate_raw,
+            "hamiltonian_symplectic_gate": ham_gate_raw,
+            "reaction_diffusion_gate": rd_gate_raw,
+            "dbi_membrane_gate": dbi_gate_raw,
+            "g_zpe": g_zpe,
+            "g_ham": g_ham,
+            "g_rd": g_rd,
+            "g_dbi": g_dbi,
+            "ctx_zpe": ctx_zpe,
+            "ctx_ham": ctx_ham,
+            "ctx_rd": ctx_rd,
+            "ctx_dbi": ctx_dbi,
         }
-        return y_total, self._stage_outputs
+        public_outputs = {
+            "zpe": out_zpe.copy(),
+            "ham": out_ham.copy(),
+            "rd": out_rd.copy(),
+            "dbi": out_dbi.copy(),
+            "g_shut_tensor": g_shut_tensor.copy(),
+        }
+        self._stage_outputs = {k: v.copy() for k, v in public_outputs.items()}
+        return y_total, public_outputs
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
+        cache = self._backward_cache
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward().")
         dy64 = np.asarray(dy, dtype=np.float64)
-        g_zpe = sigmoid_np(self.zpe_tunnel_gate) if self.config.enable_schwinger_zpe else 0.0
-        g_ham = sigmoid_np(self.hamiltonian_symplectic_gate) if self.config.enable_symplectic_harmonic else 0.0
-        g_rd = sigmoid_np(self.reaction_diffusion_gate) if self.config.enable_reaction_diffusion else 0.0
-        g_dbi = sigmoid_np(self.dbi_membrane_gate) if self.config.enable_dbi_membrane else 0.0
+        enable_zpe = cache["enable_zpe"]
+        enable_ham = cache["enable_ham"]
+        enable_rd = cache["enable_rd"]
+        enable_dbi = cache["enable_dbi"]
+        g_zpe = cache["g_zpe"]
+        g_ham = cache["g_ham"]
+        g_rd = cache["g_rd"]
+        g_dbi = cache["g_dbi"]
 
         def _zero_grads(operator: Any) -> Dict[str, np.ndarray]:
             return {name: np.zeros_like(value) for name, value in operator.parameters().items()}
 
-        if self.config.enable_schwinger_zpe:
-            dx_zpe, grads_zpe = self.op_zpe.backward(dy64 * g_zpe)
+        if enable_zpe:
+            dx_zpe, grads_zpe = self.op_zpe.backward(dy64 * g_zpe, ctx=cache["ctx_zpe"])
         else:
             dx_zpe, grads_zpe = np.zeros_like(dy64), _zero_grads(self.op_zpe)
-        if self.config.enable_symplectic_harmonic:
-            dx_ham, grads_ham = self.op_ham.backward(dy64 * g_ham)
+        if enable_ham:
+            dx_ham, grads_ham = self.op_ham.backward(dy64 * g_ham, ctx=cache["ctx_ham"])
         else:
             dx_ham, grads_ham = np.zeros_like(dy64), _zero_grads(self.op_ham)
-        if self.config.enable_reaction_diffusion:
-            dx_rd, grads_rd = self.op_rd.backward(dy64 * g_rd)
+        if enable_rd:
+            dx_rd, grads_rd = self.op_rd.backward(dy64 * g_rd, ctx=cache["ctx_rd"])
         else:
             dx_rd, grads_rd = np.zeros_like(dy64), _zero_grads(self.op_rd)
-        if self.config.enable_dbi_membrane:
-            dx_dbi, grads_dbi = self.op_dbi.backward(dy64 * g_dbi)
+        if enable_dbi:
+            dx_dbi, grads_dbi = self.op_dbi.backward(dy64 * g_dbi, ctx=cache["ctx_dbi"])
         else:
             dx_dbi, grads_dbi = np.zeros_like(dy64), _zero_grads(self.op_dbi)
 
         dx_total = dy64 + dx_zpe + dx_ham + dx_rd + dx_dbi
 
         d_gate_zpe = (
-            np.sum(dy64 * self._stage_outputs["zpe"]) * d_sigmoid_np(self.zpe_tunnel_gate)
-            if self.config.enable_schwinger_zpe
+            np.sum(dy64 * cache["zpe"]) * d_sigmoid_np(cache["zpe_tunnel_gate"])
+            if enable_zpe
             else 0.0
         )
         d_gate_ham = (
-            np.sum(dy64 * self._stage_outputs["ham"]) * d_sigmoid_np(self.hamiltonian_symplectic_gate)
-            if self.config.enable_symplectic_harmonic
+            np.sum(dy64 * cache["ham"]) * d_sigmoid_np(cache["hamiltonian_symplectic_gate"])
+            if enable_ham
             else 0.0
         )
         d_gate_rd = (
-            np.sum(dy64 * self._stage_outputs["rd"]) * d_sigmoid_np(self.reaction_diffusion_gate)
-            if self.config.enable_reaction_diffusion
+            np.sum(dy64 * cache["rd"]) * d_sigmoid_np(cache["reaction_diffusion_gate"])
+            if enable_rd
             else 0.0
         )
         d_gate_dbi = (
-            np.sum(dy64 * self._stage_outputs["dbi"]) * d_sigmoid_np(self.dbi_membrane_gate)
-            if self.config.enable_dbi_membrane
+            np.sum(dy64 * cache["dbi"]) * d_sigmoid_np(cache["dbi_membrane_gate"])
+            if enable_dbi
             else 0.0
         )
 

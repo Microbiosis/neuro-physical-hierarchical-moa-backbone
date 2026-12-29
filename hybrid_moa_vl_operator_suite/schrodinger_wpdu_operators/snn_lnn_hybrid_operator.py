@@ -442,14 +442,18 @@ def snn_lnn_hybrid_stack_np(
 ) -> tuple[np.ndarray, list[float]]:
     """Run ``K`` stacked coupled SNN–LNN fusion layers preserving ``l^2`` bound.
 
-    Each layer applies Butterfly doubly-stochastic mixing to ``x`` and convexly
-    gates with a contractive SNN branch ``S_d(x)`` (``||S_d(x)||_2 <= ||x||_2``),
-    matching ``coupled_snn_lnn_k_layer_l2_stability``.
+    Each layer validates ``cfg.embed_dim``, uses ``cfg.box_radius`` for the
+    contractive SNN branch (``||S_d(x)||_2 <= ||x||_2``), and defaults
+    ``fusion_gamma`` from ``cfg.init_fusion_bias`` when omitted. When a layer
+    dict also supplies ``tau``, ``w_cond``, and ``w_pot``, it delegates to
+    ``snn_lnn_hybrid_rollout_np(..., cfg=cfg)`` so every config field applies.
 
     Args:
-        x0: Initial real state array of shape ``(L, D)``.
+        x0: Initial real state array of shape ``(L, D)`` (with ``D == cfg.embed_dim``).
         layer_params: List of ``K`` dicts with ``butterfly_logits``,
-            ``fusion_gamma``, and ``snn_contraction`` (scalar in ``[0, 1]``).
+            ``snn_contraction`` (scalar in ``[0, 1]``), optional
+            ``fusion_gamma``, and optional rollout keys ``tau``, ``w_cond``,
+            ``w_pot``.
         cfg: Shared ``SNNLNNHybridConfig``.
 
     Returns:
@@ -457,18 +461,37 @@ def snn_lnn_hybrid_stack_np(
 
     """
     h = np.asarray(x0, dtype=np.float64)
+    if h.ndim < 1 or h.shape[-1] != cfg.embed_dim:
+        raise ValueError(
+            f"x0 trailing dimension must match cfg.embed_dim={cfg.embed_dim}, "
+            f"got shape {h.shape}."
+        )
+    default_gamma = 1.0 / (1.0 + math.exp(-cfg.init_fusion_bias))
     energies: list[float] = [float(np.sum(h**2))]
     for params in layer_params:
-        scale = float(params["snn_contraction"])
-        if not (0.0 <= scale <= 1.0):
-            raise ValueError("snn_contraction must lie in [0, 1].")
-        snn_branch = scale * np.tanh(h)
-        h, _ = snn_lnn_coupled_fusion_np(
-            h_vec=h,
-            v_vec=snn_branch,
-            butterfly_logits=params["butterfly_logits"],
-            fusion_gamma=float(params["fusion_gamma"]),
-        )
+        fusion_gamma = float(params.get("fusion_gamma", default_gamma))
+        if {"tau", "w_cond", "w_pot"}.issubset(params):
+            h = snn_lnn_hybrid_rollout_np(
+                u_seq=h,
+                tau=params["tau"],
+                w_cond=params["w_cond"],
+                w_pot=params["w_pot"],
+                butterfly_logits=params["butterfly_logits"],
+                fusion_gamma=fusion_gamma,
+                cfg=cfg,
+            ).output
+        else:
+            scale = float(params["snn_contraction"])
+            if not (0.0 <= scale <= 1.0):
+                raise ValueError("snn_contraction must lie in [0, 1].")
+            # |box_radius * tanh(h / box_radius)| <= |h| for all box_radius > 0.
+            snn_branch = scale * cfg.box_radius * np.tanh(h / cfg.box_radius)
+            h, _ = snn_lnn_coupled_fusion_np(
+                h_vec=h,
+                v_vec=snn_branch,
+                butterfly_logits=params["butterfly_logits"],
+                fusion_gamma=fusion_gamma,
+            )
         energies.append(float(np.sum(h**2)))
     return h, energies
 
@@ -617,21 +640,31 @@ if HAS_TORCH:
             ds_error = _mixing_error(probs)
             raw = (1.0 - gamma) * self._butterfly_mix(h_seq, probs) + gamma * v_seq
 
-            # 每个样本逐步结算能量。先屏蔽零分母与 sqrt(0)，保证静默时反向传播有限。
-            remaining = x.new_zeros((batch, 1))
+            # 每个样本逐步结算能量。半精度时升至 FP32 累加避免输入较大时平方溢出，并保证静默时反传有限。
+            energy_dtype = (
+                torch.float32
+                if x.dtype in (torch.float16, torch.bfloat16)
+                else x.dtype
+            )
+            remaining = x.new_zeros((batch, 1), dtype=energy_dtype)
             outputs = []
             for drive, value in zip(x.unbind(1), raw.unbind(1), strict=True):
-                available = remaining + drive.square().sum(-1, keepdim=True)
-                cost = value.square().sum(-1, keepdim=True)
+                drive_e = drive.to(energy_dtype)
+                value_e = value.to(energy_dtype)
+                available = remaining + drive_e.square().sum(-1, keepdim=True)
+                cost = value_e.square().sum(-1, keepdim=True)
                 over = cost > available
-                ratio = available / torch.where(over, cost, 1.0)
-                safe = torch.where(over & (available > 0), ratio, 1.0)
-                scale = torch.where(over & (available == 0), 0.0, safe.sqrt())
-                outputs.append(value * scale)
+                ones = torch.ones_like(cost)
+                ratio = available / torch.where(over, cost, ones)
+                safe = torch.where(over & (available > 0), ratio, ones)
+                scale = torch.where(
+                    over & (available == 0), torch.zeros_like(safe), safe.sqrt()
+                )
+                outputs.append(value * scale.to(value.dtype))
                 remaining = (available - cost).clamp_min(0)
             fused = torch.stack(outputs, dim=1)
-            e_out = float((fused**2).sum().detach().item())
-            e_ref = float(x.square().sum().detach().item())
+            e_out = float(fused.detach().to(energy_dtype).square().sum().item())
+            e_ref = float(x.detach().to(energy_dtype).square().sum().item())
             return SNNLNNHybridOutput(
                 output=fused,
                 lnn_states=h_seq,

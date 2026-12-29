@@ -55,16 +55,70 @@ OPS = [
 ]
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
 def _finite_output_and_gradients(module, x, out) -> bool:
     import torch
 
     if not bool(torch.isfinite(out).all()):
         return False
-    if x.grad is not None and not bool(torch.isfinite(x.grad).all()):
+    if x.grad is None or not bool(torch.isfinite(x.grad).all()):
         return False
     return all(
-        p.grad is None or bool(torch.isfinite(p.grad).all())
+        p.grad is not None and bool(torch.isfinite(p.grad).all())
         for p in module.parameters()
+        if p.requires_grad
+    )
+
+
+def _rel_diff(actual, reference) -> tuple[float, float]:
+    diff = float((actual - reference).abs().max())
+    denom = max(float(reference.abs().max()), 1e-9)
+    return diff, diff / denom
+
+
+def _check_cpu_gpu_parity(
+    op_gpu, op_cpu, x_gpu, out_gpu, grad_probe_cpu=None, rel_tol: float = 1e-4
+) -> str:
+    import torch
+
+    xc = x_gpu.detach().cpu().clone().requires_grad_(True)
+    rc = op_cpu(xc)
+    outc = rc[0] if isinstance(rc, tuple) else rc
+    if grad_probe_cpu is None:
+        outc.float().pow(2).mean().backward()
+    else:
+        (outc.float() * grad_probe_cpu).mean().backward()
+    if not _finite_output_and_gradients(op_cpu, xc, outc):
+        raise AssertionError("CPU 参考输出或梯度缺失/非有限")
+
+    fwd_diff, fwd_rel = _rel_diff(out_gpu.detach().cpu(), outc.detach())
+    _require(math.isfinite(fwd_rel) and fwd_rel < rel_tol, f"CPU/GPU 前向结果不一致 rel={fwd_rel:.2e}")
+
+    in_diff, in_rel = _rel_diff(x_gpu.grad.detach().cpu(), xc.grad.detach())
+    _require(math.isfinite(in_rel) and in_rel < rel_tol, f"CPU/GPU 输入梯度不一致 rel={in_rel:.2e}")
+
+    worst_param_name = ""
+    worst_param_rel = 0.0
+    cpu_params = dict(op_cpu.named_parameters())
+    for pname, pg in op_gpu.named_parameters():
+        if not pg.requires_grad:
+            continue
+        pc = cpu_params[pname]
+        _require(pg.grad is not None and pc.grad is not None, f"参数 {pname} 梯度缺失")
+        _, p_rel = _rel_diff(pg.grad.detach().cpu(), pc.grad.detach())
+        if not math.isfinite(p_rel) or p_rel >= rel_tol:
+            raise AssertionError(f"CPU/GPU 参数梯度不一致 {pname}: rel={p_rel:.2e}")
+        if p_rel >= worst_param_rel:
+            worst_param_rel = p_rel
+            worst_param_name = pname
+
+    return (
+        f" | 与 CPU 对拍 fwd_max={fwd_diff:.2e} (rel {fwd_rel:.1e}), "
+        f"dx_rel={in_rel:.1e}, dp_max_rel={worst_param_rel:.1e} ({worst_param_name})"
     )
 CFGK = dict(d_model=64, n_heads=4, num_vacuum_modes=16, num_dream_anchors=16,
             num_isa_anchors=16, num_local_groups=4, local_rank=2, num_extra_dims=3,
@@ -110,24 +164,24 @@ def main():
             x = torch.randn(B, L, D, device=dev, requires_grad=True)
             r = op(x)
             out = r[0] if isinstance(r, tuple) else r
-            out.float().pow(2).mean().backward()
-            g = float(x.grad.norm().cpu())
+            # Non-radial probe avoids RMSNorm(z)^2 == const cancelling gradients to O(eps).
+            gen = torch.Generator(device="cpu").manual_seed(1000 + i)
+            grad_probe_cpu = torch.randn(out.shape, generator=gen, dtype=torch.float32)
+            grad_probe = grad_probe_cpu.to(dev)
+            (out.float() * grad_probe).mean().backward()
             if not _finite_output_and_gradients(op, x, out):
-                raise AssertionError("输出或梯度非有限")
+                raise AssertionError("输出或梯度缺失/非有限")
+            g = float(x.grad.norm().cpu())
             if not math.isfinite(g) or g <= 0.0:
                 raise AssertionError("梯度为零或非有限")
             extra = ""
             if not quick:
-                # 与 numpy/CPU 路径对拍：同一权重、同一输入
+                # 与 numpy/CPU 路径对拍：同一权重、同一输入（前向 + 输入/参数反向梯度）
                 op_cpu = build(i, "cpu")
                 op_cpu.load_state_dict({k: v.detach().cpu() for k, v in op.state_dict().items()})
-                xc = x.detach().cpu().clone().requires_grad_(True)
-                rc = op_cpu(xc)
-                outc = rc[0] if isinstance(rc, tuple) else rc
-                d = float((out.detach().cpu() - outc.detach()).abs().max())
-                rel = d / max(float(outc.detach().abs().max()), 1e-9)
-                extra = f" | 与 CPU 路径 max|diff|={d:.2e} (rel {rel:.1e})"
-                assert rel < 1e-4, f"CPU/GPU 结果不一致 rel={rel:.2e}"
+                extra = _check_cpu_gpu_parity(
+                    op, op_cpu, x, out, grad_probe_cpu=grad_probe_cpu, rel_tol=1e-4
+                )
             ok += 1
             print(f"  PASS  {name:22s} out={tuple(out.shape)} |grad|={g:.4f}{extra}")
         except Exception as exc:  # noqa: BLE001

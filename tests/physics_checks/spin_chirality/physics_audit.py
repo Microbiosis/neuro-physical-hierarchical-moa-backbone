@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import sys
 from pathlib import Path
 
@@ -21,50 +22,38 @@ if str(_ROOT) not in sys.path:
 
 from hybrid_moa_vl_operator_suite.spin_chirality import operator as operator
 
-# 同步核心代数常量与运行函数（动态依赖如 HAS_TORCH / HAS_TRITON / torch / triton 均通过 operator.* 读取）
-I2 = operator.I2
-S1 = operator.S1
-S2 = operator.S2
-S3 = operator.S3
-Z2 = operator.Z2
-SIG = operator.SIG
-GAMMA0 = operator.GAMMA0
-GAMMA = operator.GAMMA
-GAMMA5 = operator.GAMMA5
-BETA = operator.BETA
-ETA = operator.ETA
-ID4 = operator.ID4
-PL = operator.PL
-PR = operator.PR
-ALPHA = operator.ALPHA
+_spin_pkg = None
+_BOUND_SYMBOLS = (
+    "I2", "S1", "S2", "S3", "Z2", "SIG", "GAMMA0", "GAMMA", "GAMMA5", "BETA",
+    "ETA", "ID4", "PL", "PR", "ALPHA",
+    "su2", "apply_su2_spinor", "su2_exp", "su2_generator", "larmor_unitary",
+    "spin_expectation_numpy", "dirac_hamiltonian", "SpinChiralityConfig",
+    "spin_chirality_numpy_forward", "real_spin_chirality_numpy_forward",
+    "_inv_softplus_np", "_pack_real_spinor_np", "_unpack_real_spinor_np",
+    "fit_chiral_procrustes", "fit_su2_procrustes", "propagator_numpy",
+    "propagator_sequence_numpy", "sequence_numpy_forward", "sequence_scan_numpy",
+    "su2_quat", "quat_conj", "quat_apply", "quat_mul",
+    "gauge_link", "gauge_links", "ff_from_eb", "anomaly_axial_charge_step",
+)
 
-su2 = operator.su2
-apply_su2_spinor = operator.apply_su2_spinor
-su2_exp = operator.su2_exp
-su2_generator = operator.su2_generator
-larmor_unitary = operator.larmor_unitary
-spin_expectation_numpy = operator.spin_expectation_numpy
-dirac_hamiltonian = operator.dirac_hamiltonian
-SpinChiralityConfig = operator.SpinChiralityConfig
-spin_chirality_numpy_forward = operator.spin_chirality_numpy_forward
-real_spin_chirality_numpy_forward = operator.real_spin_chirality_numpy_forward
-_inv_softplus_np = operator._inv_softplus_np
-_pack_real_spinor_np = operator._pack_real_spinor_np
-_unpack_real_spinor_np = operator._unpack_real_spinor_np
-fit_chiral_procrustes = operator.fit_chiral_procrustes
-fit_su2_procrustes = operator.fit_su2_procrustes
-propagator_numpy = operator.propagator_numpy
-propagator_sequence_numpy = operator.propagator_sequence_numpy
-sequence_numpy_forward = operator.sequence_numpy_forward
-sequence_scan_numpy = operator.sequence_scan_numpy
-su2_quat = operator.su2_quat
-quat_conj = operator.quat_conj
-quat_apply = operator.quat_apply
-quat_mul = operator.quat_mul
-gauge_link = operator.gauge_link
-gauge_links = operator.gauge_links
-ff_from_eb = operator.ff_from_eb
-anomaly_axial_charge_step = operator.anomaly_axial_charge_step
+
+def _bind_operator(mod, pkg=None):
+    """Rebind operator module and all imported algebra/kernel symbols (supports isolated tests)."""
+    global operator, _spin_pkg
+    operator = mod
+    if pkg is not None:
+        _spin_pkg = pkg
+    elif getattr(mod, "__package__", None):
+        pkg_name = mod.__package__
+        _spin_pkg = sys.modules.get(pkg_name) or importlib.import_module(pkg_name)
+    else:
+        _spin_pkg = None
+    g = globals()
+    for name in _BOUND_SYMBOLS:
+        g[name] = getattr(mod, name)
+
+
+_bind_operator(operator)
 
 
 
@@ -948,7 +937,9 @@ def _check_self_contained ()->dict :
     """
     import sys as _sys 
 
-    import hybrid_moa_vl_operator_suite .spin_chirality as pkg 
+    if _spin_pkg is None :
+        raise RuntimeError ("spin_chirality package is not bound")
+    pkg =_spin_pkg
     allnames =list (getattr (pkg ,"__all__",[]))
     # __version__ 之外的所有公开导出（含子模块）都必须进入 _PUBLIC_COVERAGE
     public =[n for n in allnames if n !="__version__"]

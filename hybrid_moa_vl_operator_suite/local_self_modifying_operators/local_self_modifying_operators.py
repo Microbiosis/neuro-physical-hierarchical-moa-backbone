@@ -530,18 +530,25 @@ def _numba_forward_available(*arrays) -> bool:
     return True
 
 
-def _delta_oja_sram_diagnostics(B, L, G, D_g, w_hist):
+def _delta_oja_sram_diagnostics(B, L, G, D_g, w_hist, elem_bytes: Optional[int] = None):
     """`persistent_delta_oja_sram_forward_pass` 的诊断字典（解析路径与 numba 路径共用）。"""
-    elem_bytes = 4
-    eager_bytes = (2 * B * L * G * D_g * D_g + 4 * B * L * G * D_g) * elem_bytes
-    persistent_bytes = (2 * B * G * D_g * D_g + 4 * B * L * G * D_g) * elem_bytes
-    hbm_saved = (1.0 - persistent_bytes / max(eager_bytes, 1)) * 100.0
+    actual_elem_bytes = int(w_hist.dtype.itemsize) if elem_bytes is None else int(elem_bytes)
+    w_hist_bytes = int(w_hist.nbytes) if w_hist is not None else 0
+    eager_bytes = (2 * B * L * G * D_g * D_g + 4 * B * L * G * D_g) * actual_elem_bytes
+    inference_persistent_bytes = (2 * B * G * D_g * D_g + 4 * B * L * G * D_g) * actual_elem_bytes
+    actual_persistent_bytes = inference_persistent_bytes + w_hist_bytes
+    hbm_saved_actual = (1.0 - actual_persistent_bytes / max(eager_bytes, 1)) * 100.0
+    hbm_saved_theoretical = (1.0 - inference_persistent_bytes / max(eager_bytes, 1)) * 100.0
     return {
+        "elem_bytes": actual_elem_bytes,
         "kernel_launches_eager": L * 8,
         "kernel_launches_persistent": 1,
         "eager_hbm_kb": eager_bytes / 1024.0,
-        "persistent_hbm_kb": persistent_bytes / 1024.0,
-        "hbm_saved_pct": hbm_saved,
+        "persistent_hbm_kb": actual_persistent_bytes / 1024.0,
+        "theoretical_inference_hbm_kb": inference_persistent_bytes / 1024.0,
+        "history_buffer_kb": w_hist_bytes / 1024.0,
+        "hbm_saved_pct": hbm_saved_actual,
+        "theoretical_inference_hbm_saved_pct": hbm_saved_theoretical,
         "speedup_launch_reduction": (L * 8) / 1.0,
         "w_hist": w_hist,
     }
@@ -895,7 +902,9 @@ class LocalSelfModifyingAnalyticalKernels:
                 beta_oja,
                 True,
             )
-            return y_out, w_final, _delta_oja_sram_diagnostics(B, L, G, D_g, w_hist)
+            return y_out, w_final, _delta_oja_sram_diagnostics(
+                B, L, G, D_g, w_hist, elem_bytes=q.dtype.itemsize
+            )
 
         y_out = np.zeros_like(q)
         w_final = np.zeros((B, G, D_g, D_g), dtype=q.dtype)
@@ -922,7 +931,9 @@ class LocalSelfModifyingAnalyticalKernels:
                     w_sram = gamma_forget[b, t, g] * w_sram + (0.20 * eta_gate[b, t, g]) * np.outer(dvec, kn)
                 w_final[b, g] = w_sram
 
-        return y_out, w_final, _delta_oja_sram_diagnostics(B, L, G, D_g, w_hist)
+        return y_out, w_final, _delta_oja_sram_diagnostics(
+            B, L, G, D_g, w_hist, elem_bytes=q.dtype.itemsize
+        )
 
     @staticmethod
     def persistent_delta_oja_sram_backward_pass(
@@ -1337,6 +1348,22 @@ if HAS_TORCH:
             ctx.w_init_ndim = w_base.ndim
             acc_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
 
+            if L == 0:
+                w_fast = (
+                    w_base.unsqueeze(0).expand(B, -1, -1, -1).clone()
+                    if w_base.ndim == 3
+                    else w_base.clone()
+                )
+                y_out = torch.empty((B, 0, G, D_g), device=q.device, dtype=q.dtype)
+                if need_grad:
+                    w_hist = torch.empty((B, 0, G, D_g, D_g), device=q.device, dtype=acc_dtype)
+                    ctx.save_for_backward(q, k, v, eta_gate, gamma_forget, w_hist)
+                ctx.used_triton = False
+                ctx.used_numba = False
+                ctx.fallback_reason = ""
+                _set_kernel_diagnostics(y_out, "eager", "")
+                return y_out, w_fast.to(q.dtype)
+
             if HAS_TRITON and q.is_cuda:
                 try:
                     q_c = q.contiguous()
@@ -1470,10 +1497,16 @@ if HAS_TORCH:
                 eta_t = (0.20 * eta_acc[:, t]).view(B, G, 1, 1)
                 w_fast = gam_t * w_fast + eta_t * outer_update
 
-            y_out = torch.stack(y_rec_list, dim=1).to(q.dtype)
-            if need_grad and w_hist_list is not None:
-                w_hist = torch.stack(w_hist_list, dim=1)
-                ctx.save_for_backward(q, k, v, eta_gate, gamma_forget, w_hist)
+            if L > 0:
+                y_out = torch.stack(y_rec_list, dim=1).to(q.dtype)
+                if need_grad and w_hist_list is not None:
+                    w_hist = torch.stack(w_hist_list, dim=1)
+                    ctx.save_for_backward(q, k, v, eta_gate, gamma_forget, w_hist)
+            else:
+                y_out = torch.empty((B, 0, G, D_g), device=q.device, dtype=q.dtype)
+                if need_grad and w_hist_list is not None:
+                    w_hist = torch.empty((B, 0, G, D_g, D_g), device=q.device, dtype=acc_dtype)
+                    ctx.save_for_backward(q, k, v, eta_gate, gamma_forget, w_hist)
             _set_kernel_diagnostics(y_out, "eager", getattr(ctx, "fallback_reason", ""))
             return y_out, w_fast.to(q.dtype)
 
@@ -1787,6 +1820,11 @@ if HAS_TORCH:
                 if state.ndim != 4:
                     raise ValueError(
                         f"state must have shape [B, G, D_g, D_g], got {tuple(state.shape)}"
+                    )
+                if state.shape[1:] != (self.G, self.D_g, self.D_g):
+                    raise ValueError(
+                        f"state shape [:, G, D_g, D_g] must be {(self.G, self.D_g, self.D_g)}, "
+                        f"got {tuple(state.shape[1:])}"
                     )
                 if state.shape[0] == 1 and B != 1:
                     state = state.expand(B, -1, -1, -1).contiguous()

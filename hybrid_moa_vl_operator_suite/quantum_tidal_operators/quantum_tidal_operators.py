@@ -97,6 +97,16 @@ class SplitStepSchrodingerConfig:
     disable_kinetic_dispersion: bool = False  # Ablation switch: forces inv_mass = 0
     rms_norm_eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
+            raise ValueError(f"d_model must be a positive even integer, got {self.d_model!r}.")
+        if isinstance(self.n_steps, bool) or not isinstance(self.n_steps, int) or self.n_steps < 0:
+            raise ValueError(f"n_steps must be a non-negative integer, got {self.n_steps!r}.")
+        if not math.isfinite(self.dx_grid) or self.dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {self.dx_grid!r}.")
+        if not math.isfinite(self.hbar) or self.hbar <= 0.0:
+            raise ValueError(f"hbar must be finite and positive, got {self.hbar!r}.")
+
 
 # ==============================================================================
 # 2. Fused Triton GPU Kernels (@triton.jit)
@@ -1154,6 +1164,35 @@ if HAS_TORCH:
             return out, diagnostics
 
 
+    def _validate_and_broadcast_field(
+        field: torch.Tensor,
+        target_shape: Tuple[int, int, int],
+        name: str,
+    ) -> torch.Tensor:
+        try:
+            bshape = torch.broadcast_shapes(tuple(field.shape), target_shape)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{name} shape {tuple(field.shape)} is not broadcastable to {target_shape}."
+            ) from exc
+        if tuple(bshape) != target_shape:
+            raise ValueError(
+                f"{name} shape {tuple(field.shape)} must match or broadcast to {target_shape}, got broadcast {tuple(bshape)}."
+            )
+        return field if tuple(field.shape) == target_shape else field.expand(target_shape)
+
+    def _reduce_grad_to_shape(grad: torch.Tensor, target_shape: Tuple[int, ...]) -> torch.Tensor:
+        if tuple(grad.shape) == target_shape:
+            return grad
+        ndim_diff = grad.ndim - len(target_shape)
+        sum_dims = list(range(ndim_diff))
+        for i, tgt in enumerate(target_shape):
+            if tgt == 1 and grad.shape[ndim_diff + i] != 1:
+                sum_dims.append(ndim_diff + i)
+        if sum_dims:
+            grad = grad.sum(dim=sum_dims, keepdim=True)
+        return grad.reshape(target_shape)
+
     def compute_schrodinger_k2(
         seq_len: int,
         dx_grid: float,
@@ -1161,6 +1200,8 @@ if HAS_TORCH:
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Exact discrete Fourier angular wavenumbers squared k_q^2 = (2*pi*fftfreq(L, dx))^2."""
+        if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
         k = (2.0 * math.pi) * torch.fft.fftfreq(seq_len, d=dx_grid, device=device, dtype=dtype)
         return (k * k).contiguous()
 
@@ -1190,10 +1231,19 @@ if HAS_TORCH:
             use_triton: bool = True,
         ) -> Tuple[torch.Tensor, torch.Tensor]:
             B, L, M = psi_re.shape
+            if tuple(psi_im.shape) != (B, L, M):
+                raise ValueError(
+                    f"psi_im shape {tuple(psi_im.shape)} must match psi_re shape {(B, L, M)}."
+                )
+            v_ext_orig_shape = tuple(v_ext.shape)
+            v_ext_full = _validate_and_broadcast_field(v_ext, (B, L, M), "v_ext")
+            if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+                raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
             H = harm_weights.shape[0]
             ctx.kick_coeff = float(kick_coeff)
             ctx.dx_grid = float(dx_grid)
             ctx.t_phys = float(t_phys)
+            ctx.v_ext_shape = v_ext_orig_shape
 
             is_fp64 = psi_re.dtype == torch.float64
             acc_dtype = torch.float64 if is_fp64 else torch.float32
@@ -1201,7 +1251,7 @@ if HAS_TORCH:
             if HAS_TRITON and use_triton and psi_re.is_cuda:
                 pr_c = psi_re.contiguous()
                 pi_c = psi_im.contiguous()
-                ve_c = v_ext.contiguous()
+                ve_c = v_ext_full.contiguous()
                 om_c = omega.contiguous()
                 hw_c = harm_weights.contiguous()
                 hp_c = harm_phases.contiguous()
@@ -1245,7 +1295,7 @@ if HAS_TORCH:
                 ang = (float(h) * x_pos.unsqueeze(1) * om_a) + harm_phases[h - 1].to(acc_dtype).unsqueeze(0) - tf_a * ctx.t_phys
                 v_tidal = v_tidal + harm_weights[h - 1].to(acc_dtype).unsqueeze(0) * torch.cos(ang)
 
-            v_tot = v_ext.to(acc_dtype) + v_tidal.unsqueeze(0)
+            v_tot = v_ext_full.to(acc_dtype) + v_tidal.unsqueeze(0)
             phi = -ctx.kick_coeff * v_tot
             cos_p = torch.cos(phi)
             sin_p = torch.sin(phi)
@@ -1255,7 +1305,7 @@ if HAS_TORCH:
             out_i_a = sin_p * pr_a + cos_p * pi_a
 
             ctx.save_for_backward(
-                psi_re, psi_im, v_ext, omega, harm_weights, harm_phases, tidal_freq,
+                psi_re, psi_im, v_ext_full, omega, harm_weights, harm_phases, tidal_freq,
                 cos_p, sin_p, out_r_a, out_i_a,
             )
             return out_r_a.to(psi_re.dtype), out_i_a.to(psi_im.dtype)
@@ -1298,7 +1348,7 @@ if HAS_TORCH:
                 return (
                     grad_pr,
                     grad_pi,
-                    grad_ve_acc.to(ve_c.dtype),
+                    _reduce_grad_to_shape(grad_ve_acc, ctx.v_ext_shape).to(ve_c.dtype),
                     grad_om.to(om_c.dtype),
                     grad_hw.to(hw_c.dtype),
                     grad_hp.to(hp_c.dtype),
@@ -1347,7 +1397,7 @@ if HAS_TORCH:
             return (
                 grad_pr.to(psi_re.dtype),
                 grad_pi.to(psi_im.dtype),
-                grad_ve.to(v_ext.dtype),
+                _reduce_grad_to_shape(grad_ve, ctx.v_ext_shape).to(v_ext.dtype),
                 grad_om.to(omega.dtype),
                 grad_hw.to(harm_weights.dtype),
                 grad_hp.to(harm_phases.dtype),
@@ -1489,14 +1539,26 @@ if HAS_TORCH:
         kicks.  The propagator is unitary in ideal real arithmetic; finite-precision
         execution and the final cast back to orig_dtype can introduce norm drift.
         """
+        if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 0:
+            raise ValueError(f"n_steps must be a non-negative integer, got {n_steps!r}.")
+        if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
+        if not math.isfinite(hbar) or hbar <= 0.0:
+            raise ValueError(f"hbar must be finite and positive, got {hbar!r}.")
+
         orig_dtype = psi_re.dtype
         fft_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
-        _, L, _ = psi_re.shape
+        B, L, M = psi_re.shape
+        if tuple(psi_im.shape) != (B, L, M):
+            raise ValueError(
+                f"psi_im shape {tuple(psi_im.shape)} must match psi_re shape {(B, L, M)}."
+            )
+        v_ext_full = _validate_and_broadcast_field(v_ext, (B, L, M), "v_ext")
 
         k2 = compute_schrodinger_k2(L, dx_grid, psi_re.device, fft_dtype)
         pr = psi_re.to(fft_dtype)
         pi = psi_im.to(fft_dtype)
-        v_e = v_ext.to(fft_dtype)
+        v_e = v_ext_full.to(fft_dtype)
         inv_m = inv_mass.to(fft_dtype)
         om = omega.to(fft_dtype)
         hw = harm_weights.to(fft_dtype)
@@ -1627,7 +1689,9 @@ if HAS_TORCH:
             psi_im_0 = self.wave_im_proj(x_norm)
 
             if v_ext_override is not None:
-                v_ext = v_ext_override
+                v_ext = _validate_and_broadcast_field(
+                    v_ext_override, tuple(psi_re_0.shape), "v_ext_override"
+                )
             else:
                 v_ext = self.v_ext_scale.view(1, 1, -1) * torch.tanh(self.potential_proj(x_norm))
 

@@ -106,6 +106,14 @@ class SymplecticRelativisticBraneConfig:
     disable_spatial_tension: bool = False # Ablation switch: zeros Nambu-Goto spatial tension (local only)
     rms_norm_eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if isinstance(self.d_model, bool) or not isinstance(self.d_model, int) or self.d_model <= 0 or self.d_model % 2 != 0:
+            raise ValueError(f"d_model must be a positive even integer, got {self.d_model!r}.")
+        if isinstance(self.n_steps, bool) or not isinstance(self.n_steps, int) or self.n_steps < 0:
+            raise ValueError(f"n_steps must be a non-negative integer, got {self.n_steps!r}.")
+        if not math.isfinite(self.dx_grid) or self.dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {self.dx_grid!r}.")
+
 
 # ==============================================================================
 # 2. Fused Triton GPU Kernels (@triton.jit)
@@ -1147,6 +1155,35 @@ if HAS_TORCH:
             return out, diagnostics
 
 
+    def _validate_and_broadcast_field(
+        field: torch.Tensor,
+        target_shape: Tuple[int, int, int],
+        name: str,
+    ) -> torch.Tensor:
+        try:
+            bshape = torch.broadcast_shapes(tuple(field.shape), target_shape)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{name} shape {tuple(field.shape)} is not broadcastable to {target_shape}."
+            ) from exc
+        if tuple(bshape) != target_shape:
+            raise ValueError(
+                f"{name} shape {tuple(field.shape)} must match or broadcast to {target_shape}, got broadcast {tuple(bshape)}."
+            )
+        return field if tuple(field.shape) == target_shape else field.expand(target_shape)
+
+    def _reduce_grad_to_shape(grad: torch.Tensor, target_shape: Tuple[int, ...]) -> torch.Tensor:
+        if tuple(grad.shape) == target_shape:
+            return grad
+        ndim_diff = grad.ndim - len(target_shape)
+        sum_dims = list(range(ndim_diff))
+        for i, tgt in enumerate(target_shape):
+            if tgt == 1 and grad.shape[ndim_diff + i] != 1:
+                sum_dims.append(ndim_diff + i)
+        if sum_dims:
+            grad = grad.sum(dim=sum_dims, keepdim=True)
+        return grad.reshape(target_shape)
+
     class FusedBraneSymplecticKickFunction(torch.autograd.Function):
         """
         Differentiable symplectic momentum kick combining:
@@ -1173,10 +1210,20 @@ if HAS_TORCH:
             use_triton: bool = True,
         ) -> torch.Tensor:
             B, L, M = phi.shape
+            if tuple(pi.shape) != (B, L, M):
+                raise ValueError(
+                    f"pi shape {tuple(pi.shape)} must match phi shape {(B, L, M)}."
+                )
+            f_ext_orig_shape = tuple(f_ext.shape)
+            f_ext_full = _validate_and_broadcast_field(f_ext, (B, L, M), "f_ext")
+            if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+                raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
             K = w_kk.shape[0]
             ctx.kick_dt = float(kick_dt)
             ctx.dx_grid = float(dx_grid)
             ctx.warp_eps = float(warp_eps)
+            ctx.f_ext_shape = f_ext_orig_shape
+            ctx.f_ext_dtype = f_ext.dtype
 
             is_fp64 = phi.dtype == torch.float64
             acc_dtype = torch.float64 if is_fp64 else torch.float32
@@ -1184,7 +1231,7 @@ if HAS_TORCH:
             if HAS_TRITON and use_triton and phi.is_cuda:
                 ph_c = phi.contiguous()
                 pi_c = pi.contiguous()
-                fe_c = f_ext.contiguous()
+                fe_c = f_ext_full.contiguous()
                 ts_c = tension_sp.contiguous()
                 m2_c = mass_sq.contiguous()
                 wk_c = w_kk.contiguous()
@@ -1217,7 +1264,7 @@ if HAS_TORCH:
             ctx.used_triton = False
             ph_a = phi.to(acc_dtype)
             pi_a = pi.to(acc_dtype)
-            fe_a = f_ext.to(acc_dtype)
+            fe_a = f_ext_full.to(acc_dtype)
             ts_a = tension_sp.to(acc_dtype).view(1, 1, M)
             m2_a = mass_sq.to(acc_dtype).view(1, 1, M)
             wk_a = w_kk.to(acc_dtype)
@@ -1237,7 +1284,7 @@ if HAS_TORCH:
                 du = du + wk_a[k] * warp_k * (kp_a[k] * phi_over_r * torch.cos(om_a[k] * ph_a) + om_a[k] * torch.sin(om_a[k] * ph_a))
 
             out_pi_a = pi_a + ctx.kick_dt * (f_ng - du - fe_a)
-            ctx.save_for_backward(phi, pi, f_ext, tension_sp, mass_sq, w_kk, kappa, omega)
+            ctx.save_for_backward(phi, pi, f_ext_full, tension_sp, mass_sq, w_kk, kappa, omega)
             return out_pi_a.to(pi.dtype)
 
         @staticmethod
@@ -1278,7 +1325,7 @@ if HAS_TORCH:
                 return (
                     grad_phi,
                     grad_pi,
-                    grad_fe,
+                    _reduce_grad_to_shape(grad_fe, ctx.f_ext_shape).to(ctx.f_ext_dtype),
                     grad_ts.to(ts_c.dtype),
                     grad_m2.to(m2_c.dtype),
                     grad_wk.to(wk_c.dtype),
@@ -1351,7 +1398,7 @@ if HAS_TORCH:
             return (
                 grad_phi.to(phi.dtype),
                 g_a.to(pi.dtype),
-                gamma.to(f_ext.dtype),
+                _reduce_grad_to_shape(gamma, ctx.f_ext_shape).to(f_ext.dtype),
                 grad_ts.to(tension_sp.dtype),
                 grad_m2.to(mass_sq.dtype),
                 grad_wk.to(w_kk.dtype),
@@ -1489,6 +1536,8 @@ if HAS_TORCH:
         Exact discrete separable relativistic Nambu-Goto + Randall-Sundrum/KK Hamiltonian
         H(phi, pi) [B, M] conserved to O(dt^2) with zero secular drift by Stormer-Verlet leapfrog.
         """
+        if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
         acc_dtype = torch.float64 if phi.dtype == torch.float64 else torch.float32
         ph = phi.to(acc_dtype)
         pp = pi.to(acc_dtype)
@@ -1536,14 +1585,23 @@ if HAS_TORCH:
         plus two boundary half-kicks, preserving exact symplecticity while cutting kick
         kernel invocations nearly in half.
         """
-        if n_steps <= 0:
+        if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 0:
+            raise ValueError(f"n_steps must be a non-negative integer, got {n_steps!r}.")
+        if not math.isfinite(dx_grid) or dx_grid <= 0.0:
+            raise ValueError(f"dx_grid must be finite and positive, got {dx_grid!r}.")
+        if tuple(pi.shape) != tuple(phi.shape):
+            raise ValueError(
+                f"pi shape {tuple(pi.shape)} must match phi shape {tuple(phi.shape)}."
+            )
+        f_ext_full = _validate_and_broadcast_field(f_ext, tuple(phi.shape), "f_ext")
+        if n_steps == 0:
             return phi, pi
 
         orig_dtype = phi.dtype
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
         ph = phi.to(acc_dtype)
         pp = pi.to(acc_dtype)
-        fe = f_ext.to(acc_dtype)
+        fe = f_ext_full.to(acc_dtype)
         ts = tension_spatial.to(acc_dtype)
         td = tension_drift.to(acc_dtype)
         cl = c_light.to(acc_dtype)
@@ -1634,7 +1692,9 @@ if HAS_TORCH:
             phi_0 = self.phi_proj(x_norm)
             pi_0 = self.pi_proj(x_norm)
             if f_ext_override is not None:
-                f_ext = f_ext_override
+                f_ext = _validate_and_broadcast_field(
+                    f_ext_override, tuple(phi_0.shape), "f_ext_override"
+                )
             else:
                 f_ext = self.f_ext_scale.view(1, 1, -1) * torch.tanh(self.f_ext_proj(x_norm))
 

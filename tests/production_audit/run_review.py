@@ -8,12 +8,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
-
-from tests.audit.operator_independence_verification import _review_revision
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.audit.operator_independence_verification import _review_revision
 HERE = "tests/production_audit/"
 ARCHIVE = "docs/operator_independence_2026-12-28.log"
 AUDIT = "tests/audit/operator_independence_verification.py"

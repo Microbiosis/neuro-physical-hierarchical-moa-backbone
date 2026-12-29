@@ -202,10 +202,19 @@ class LLMHierarchyConfig:
             raise ValueError("ffn_dim 与 vocab_size 必须为正")
         if self.n_layers <= 0:
             raise ValueError("n_layers 必须为正")
-        if self.eps <= 0.0:
+        if not math.isfinite(self.rope_base) or self.rope_base <= 0.0:
+            raise ValueError(f"rope_base 必须为正有限数，收到 {self.rope_base!r}")
+        if not math.isfinite(self.eps) or self.eps <= 0.0:
             raise ValueError("eps 必须为正（RMSNorm 分母安全下界）")
         if self.flash_min_len < 1:
             raise ValueError("flash_min_len 必须为正")
+        if (
+            isinstance(self.block, bool)
+            or not isinstance(self.block, int)
+            or self.block < 2
+            or (self.block & (self.block - 1)) != 0
+        ):
+            raise ValueError(f"block 必须为 >= 2 的 2 的幂，收到 {self.block!r}")
 
     @property
     def head_dim(self) -> int:
@@ -255,10 +264,18 @@ def _np_rms_scale(x: np.ndarray, eps: float) -> np.ndarray:
     return np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
 
 
+def _validate_rope_base(rope_base: float) -> float:
+    base_val = float(rope_base)
+    if not math.isfinite(base_val) or base_val <= 0.0:
+        raise ValueError(f"rope_base 必须为正有限数，收到 {rope_base!r}")
+    return base_val
+
+
 def _np_rope_theta(cfg: LLMHierarchyConfig, omega: Optional[np.ndarray]) -> np.ndarray:
     """RoPE 角频率 θ_i = base^(-2i/d) * exp(ω_i)，形状 (d/2,)。"""
+    base_val = _validate_rope_base(cfg.rope_base)
     idx = np.arange(cfg.pair_dim, dtype=np.float64)
-    theta = np.power(float(cfg.rope_base), -2.0 * idx / float(cfg.head_dim))
+    theta = np.power(base_val, -2.0 * idx / float(cfg.head_dim))
     if omega is not None:
         theta = theta * np.exp(omega)
     return theta
@@ -322,7 +339,7 @@ def np_embedding_forward(
         )
     scale = math.sqrt(float(cfg.dim))
     x = table[ids] * scale
-    return x, {"ids": ids, "scale": scale}
+    return x, {"ids": np.array(ids, copy=True), "scale": scale}
 
 
 def np_embedding_backward(
@@ -622,15 +639,20 @@ def np_block_forward(
     params: Dict[str, np.ndarray],
     cfg: LLMHierarchyConfig,
     kv_cache: Optional[Dict[str, np.ndarray]] = None,
-    offset: int = 0,
+    offset: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """一个 pre-norm 块：h1 = RMSNorm(x); a = Attn(h1, omega); x1 = Residual(x, a); x2 = Residual(x1, FFN(RMSNorm(x1)))。
 
     修复双重 RoPE 缺陷：残差流归一化不再在 W_Q/W_K/W_V 投影前旋转特征（避免污染 V 与破坏相对位置不变性），
     而是将可学频率调制参数 omega 传入注意力层，仅在 Q/K 投影后执行唯一一次旋转。
     """
+    eff_offset = (
+        (0 if kv_cache is None else int(kv_cache["k"].shape[1]))
+        if offset is None
+        else int(offset)
+    )
     h1, c1 = np_rmsnorm_position_forward(
-        x, params["gamma"], params["omega"], cfg, positional=False, offset=offset
+        x, params["gamma"], params["omega"], cfg, positional=False, offset=eff_offset
     )
     a, c2 = np_causal_attention_forward(
         h1,
@@ -641,11 +663,11 @@ def np_block_forward(
         cfg,
         kv_cache,
         omega=params["omega"],
-        offset=offset,
+        offset=eff_offset,
     )
     x1, c3 = np_residual_forward(x, a, params["res_attn_gate"])
     h2, c4 = np_rmsnorm_position_forward(
-        x1, params["ffn_gamma"], params["ffn_omega"], cfg, positional=False, offset=offset
+        x1, params["ffn_gamma"], params["ffn_omega"], cfg, positional=False, offset=eff_offset
     )
     f, c5 = np_swiglu_forward(
         h2, params["ffn_w_gate"], params["ffn_w_up"], params["ffn_w_down"], cfg
@@ -689,7 +711,28 @@ def np_model_forward(
     if ids.ndim != 2:
         raise ValueError("ids 必须为 (B, L) 的整数张量")
     x, c0 = np_embedding_forward(ids, params["embed"], cfg)
-    offset = 0 if caches is None else int(caches[0]["c2"]["length"])
+    if caches is None:
+        offset = 0
+    else:
+        if len(caches) != len(params["blocks"]):
+            raise ValueError(
+                f"Expected {len(params['blocks'])} KV caches, got {len(caches)}"
+            )
+        lengths: List[int] = []
+        for i, entry in enumerate(caches):
+            kv_entry = entry["c2"]
+            layer_len = int(kv_entry["length"])
+            k_entry = kv_entry.get("k")
+            if k_entry is not None and int(k_entry.shape[1]) != layer_len:
+                raise ValueError(
+                    f"KV cache length mismatch at layer {i}: length={layer_len}, k.shape[1]={k_entry.shape[1]}"
+                )
+            lengths.append(layer_len)
+        if len(set(lengths)) > 1:
+            raise ValueError(
+                f"Inconsistent KV cache lengths across layers: {lengths}"
+            )
+        offset = lengths[0]
     new_caches: List[Dict[str, Any]] = []
     for i, blk in enumerate(params["blocks"]):
         kv = None if caches is None else caches[i]["c2"]
@@ -737,8 +780,9 @@ if HAS_TORCH:
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """与 NumPy 引擎同构的 (1, L, 1, d/2) cos/sin 表（低精度下自动升 fp32 求角度以消除长序列相位漂移）。"""
         acc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        base_val = _validate_rope_base(cfg.rope_base)
         idx = torch.arange(cfg.pair_dim, dtype=acc_dtype, device=device)
-        base = torch.tensor(float(cfg.rope_base), dtype=acc_dtype, device=device)
+        base = torch.tensor(base_val, dtype=acc_dtype, device=device)
         theta = torch.pow(base, -2.0 * idx / float(cfg.head_dim))
         if omega is not None:
             theta = theta * torch.exp(omega.to(dtype=acc_dtype, device=device))
@@ -1090,7 +1134,7 @@ if HAS_TORCH:
             gate = x @ self.w_gate
             up = x @ self.w_up
             if self.cfg.use_triton and HAS_TRITON and x.is_cuda:
-                return _TritonSwiGLUAct.apply(gate, up)
+                return _TritonSwiGLUAct.apply(gate, up, int(self.cfg.block))
             return F.silu(gate) * up
 
         def forward(self, x: "torch.Tensor") -> "torch.Tensor":
@@ -1190,19 +1234,24 @@ if HAS_TORCH:
             self,
             x: "torch.Tensor",
             kv_cache: Optional[Dict[str, Any]] = None,
-            offset: int = 0,
+            offset: Optional[int] = None,
             attention_mask: Optional["torch.Tensor"] = None,
         ) -> Tuple["torch.Tensor", Dict[str, Any]]:
+            eff_offset = (
+                (0 if kv_cache is None else int(kv_cache.get("length", 0)))
+                if offset is None
+                else int(offset)
+            )
             h1 = self.norm_attn.forward_norm_only(x)
             a, cache = self.attn(
                 h1,
                 kv_cache,
                 omega=self.norm_attn.omega,
-                offset=offset,
+                offset=eff_offset,
                 attention_mask=attention_mask,
             )
             x = self.res_attn(x, a)
-            x = self.res_ffn(x, self.ffn(self.norm_ffn(x, offset)))
+            x = self.res_ffn(x, self.ffn(self.norm_ffn(x, eff_offset)))
             return x, cache
 
         def numpy_params(self) -> Dict[str, np.ndarray]:
@@ -1293,7 +1342,27 @@ if HAS_TORCH:
             attention_mask: Optional["torch.Tensor"] = None,
         ) -> Tuple["torch.Tensor", List[Dict[str, Any]]]:
             x = self.embedding(ids)
-            offset = 0 if caches is None else int(caches[0].get("length", 0))
+            if caches is None:
+                offset = 0
+            else:
+                if len(caches) != len(self.blocks):
+                    raise ValueError(
+                        f"Expected {len(self.blocks)} KV caches, got {len(caches)}"
+                    )
+                lengths: List[int] = []
+                for i, c_entry in enumerate(caches):
+                    layer_len = int(c_entry.get("length", 0))
+                    k_entry = c_entry.get("k")
+                    if k_entry is not None and int(k_entry.shape[1]) != layer_len:
+                        raise ValueError(
+                            f"KV cache length mismatch at layer {i}: length={layer_len}, k.shape[1]={k_entry.shape[1]}"
+                        )
+                    lengths.append(layer_len)
+                if len(set(lengths)) > 1:
+                    raise ValueError(
+                        f"Inconsistent KV cache lengths across layers: {lengths}"
+                    )
+                offset = lengths[0]
             new_caches: List[Dict[str, Any]] = []
             for i, block in enumerate(self.blocks):
                 cache = None if caches is None else caches[i]
@@ -1329,7 +1398,10 @@ if HAS_TORCH:
             同时支持左填充与右填充批次，按每条样本有效前缀采样并逐步扩展掩码。
             """
             bsz, prompt_len = int(ids.shape[0]), int(ids.shape[1])
-            max_total_len = prompt_len + int(max_new_tokens)
+            n_new = int(max_new_tokens)
+            if n_new < 0:
+                raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
+            max_total_len = prompt_len + n_new
             cur_mask: Optional["torch.Tensor"] = None
             work_ids = ids
             if attention_mask is not None:
@@ -1338,11 +1410,13 @@ if HAS_TORCH:
                         f"generate() expects 2D attention_mask matching ids shape {(bsz, prompt_len)}, "
                         f"got {tuple(attention_mask.shape)}."
                     )
-                is_float_mask = attention_mask.is_floating_point()
-                if attention_mask.dtype == torch.bool:
-                    valid = attention_mask
+                attn_mask_dev = attention_mask.to(device=ids.device)
+                is_float_mask = attn_mask_dev.is_floating_point()
+                if attn_mask_dev.dtype == torch.bool:
+                    valid = attn_mask_dev
                 elif is_float_mask:
-                    valid = torch.isfinite(attention_mask) & (attention_mask > -1e4)
+                    min_finite = torch.finfo(attn_mask_dev.dtype).min
+                    valid = torch.isfinite(attn_mask_dev) & (attn_mask_dev > min_finite)
                 else:
                     raise ValueError(
                         f"Unsupported attention_mask dtype={attention_mask.dtype}; pass torch.bool "
@@ -1351,35 +1425,35 @@ if HAS_TORCH:
                 if not bool(valid.any(dim=1).all().item()):
                     raise ValueError("Each sequence in generate() must have at least one valid token.")
                 if bool(valid[:, -1].all().item()):
-                    cur_mask = attention_mask.to(device=ids.device).clone()
+                    cur_mask = attn_mask_dev.clone()
                 else:
-                    # 将右填充提示左对齐到等宽缓冲区，确保末尾位置为每条样本的最后有效词元；
-                    # 若传入浮点加性偏置，保留有效位置的原始偏置值并以 -inf 填充无效槽位。
+                    # 仅将每条样本末尾的连续右填充移至左侧，保留内部空位与相对位置距离，
+                    # 确保同一带内部空位的提示词结果不随批次中其他样本的填充情况而改变。
                     work_ids = torch.zeros_like(ids)
                     if is_float_mask:
                         cur_mask = torch.full(
                             (bsz, prompt_len),
                             float("-inf"),
-                            dtype=attention_mask.dtype,
+                            dtype=attn_mask_dev.dtype,
                             device=ids.device,
                         )
                     else:
                         cur_mask = torch.zeros((bsz, prompt_len), dtype=torch.bool, device=ids.device)
                     for i in range(bsz):
-                        row_valid = valid[i]
-                        row_tokens = ids[i][row_valid]
-                        k_valid = int(row_tokens.numel())
-                        work_ids[i, prompt_len - k_valid :] = row_tokens
+                        last_valid = int(torch.nonzero(valid[i], as_tuple=False)[-1].item())
+                        keep_len = last_valid + 1
+                        shift = prompt_len - keep_len
+                        work_ids[i, shift:] = ids[i, :keep_len]
                         if is_float_mask:
-                            cur_mask[i, prompt_len - k_valid :] = attention_mask[i][row_valid].to(
-                                device=ids.device
-                            )
+                            cur_mask[i, shift:] = attn_mask_dev[i, :keep_len]
                         else:
-                            cur_mask[i, prompt_len - k_valid :] = True
+                            cur_mask[i, shift:] = valid[i, :keep_len]
+            if n_new == 0:
+                return ids
             caches = self.init_kv_cache(bsz, max_total_len, ids.device)
             logits, caches = self.forward(work_ids, caches, attention_mask=cur_mask)
             out = ids
-            for _ in range(int(max_new_tokens)):
+            for step_idx in range(n_new):
                 step = logits[:, -1] / max(float(temperature), 1e-6)
                 if greedy or top_k == 1:
                     nxt = torch.argmax(step, dim=-1, keepdim=True)
@@ -1391,14 +1465,15 @@ if HAS_TORCH:
                     probs = torch.softmax(step, dim=-1)
                     nxt = torch.multinomial(probs, num_samples=1)
                 out = torch.cat((out, nxt), dim=1)
-                if cur_mask is not None:
-                    pad_step = (
-                        torch.zeros((bsz, 1), dtype=cur_mask.dtype, device=ids.device)
-                        if cur_mask.is_floating_point()
-                        else torch.ones((bsz, 1), dtype=torch.bool, device=ids.device)
-                    )
-                    cur_mask = torch.cat((cur_mask, pad_step), dim=1)
-                logits, caches = self.forward(nxt, caches, attention_mask=cur_mask)
+                if step_idx + 1 < n_new:
+                    if cur_mask is not None:
+                        pad_step = (
+                            torch.zeros((bsz, 1), dtype=cur_mask.dtype, device=ids.device)
+                            if cur_mask.is_floating_point()
+                            else torch.ones((bsz, 1), dtype=torch.bool, device=ids.device)
+                        )
+                        cur_mask = torch.cat((cur_mask, pad_step), dim=1)
+                    logits, caches = self.forward(nxt, caches, attention_mask=cur_mask)
             return out
 
         # -- 与 NumPy 引擎交换参数 -------------------------------------------
@@ -1453,37 +1528,57 @@ if HAS_TORCH and HAS_TRITON:
         X, G, Y, EPS,
         D: tl.constexpr, BLOCK: tl.constexpr, ACC: tl.constexpr,
     ):
-        """纯 RMSNorm 融合前向核：在 ACC (fp32/fp64) 精度下归约平方和，防止 fp16 溢出。"""
+        """纯 RMSNorm 融合前向核：按 BLOCK 分块在 ACC (fp32/fp64) 精度下归约平方和，防止 fp16 溢出。"""
         row = tl.program_id(0)
-        d = tl.arange(0, BLOCK)
-        mask = d < D
         eps = tl.load(EPS).to(ACC)
-        x = tl.load(X + row * D + d, mask=mask, other=0.0).to(ACC)
-        g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
-        s = tl.sqrt(tl.sum(x * x) / D + eps)
-        y = (x / s) * g
-        tl.store(Y + row * D + d, y.to(Y.dtype.element_ty), mask=mask)
+        base = row * D
+        sum_sq = tl.full((), 0.0, dtype=ACC)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            sum_sq += tl.sum(x * x, axis=0)
+        s = tl.sqrt(sum_sq / D + eps)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            y = (x / s) * g
+            tl.store(Y + base + d, y.to(Y.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _rmsnorm_bwd_kernel(
         X, G, GO, GX, GG, EPS,
         D: tl.constexpr, BLOCK: tl.constexpr, ACC: tl.constexpr,
     ):
-        """纯 RMSNorm 融合反向核：GG 在 ACC (fp32/fp64) 缓冲区归约，消除半精度 atomic_add 误差。"""
+        """纯 RMSNorm 融合反向核：按 BLOCK 分块，GG 在 ACC (fp32/fp64) 缓冲区归约，消除半精度 atomic_add 误差。"""
         row = tl.program_id(0)
-        d = tl.arange(0, BLOCK)
-        mask = d < D
         eps = tl.load(EPS).to(ACC)
-        x = tl.load(X + row * D + d, mask=mask, other=0.0).to(ACC)
-        g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
-        gy = tl.load(GO + row * D + d, mask=mask, other=0.0).to(ACC)
-        s = tl.sqrt(tl.sum(x * x) / D + eps)
-        n = x / s
-        gn = gy * g
-        csum = tl.sum(gn * n) / D
-        gx = (gn - csum * n) / s
-        tl.store(GX + row * D + d, gx.to(GX.dtype.element_ty), mask=mask)
-        tl.atomic_add(GG + d, (gy * n).to(GG.dtype.element_ty), mask=mask)
+        base = row * D
+        sum_sq = tl.full((), 0.0, dtype=ACC)
+        gn_n_sum = tl.full((), 0.0, dtype=ACC)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            gy = tl.load(GO + base + d, mask=mask, other=0.0).to(ACC)
+            sum_sq += tl.sum(x * x, axis=0)
+            gn_n_sum += tl.sum(gy * g * x, axis=0)
+        s = tl.sqrt(sum_sq / D + eps)
+        csum = (gn_n_sum / s) / D
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            gy = tl.load(GO + base + d, mask=mask, other=0.0).to(ACC)
+            n = x / s
+            gn = gy * g
+            gx = (gn - csum * n) / s
+            tl.store(GX + base + d, gx.to(GX.dtype.element_ty), mask=mask)
+            tl.atomic_add(GG + d, (gy * n).to(GG.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _norm_rope_fwd_kernel(
@@ -1491,27 +1586,36 @@ if HAS_TORCH and HAS_TRITON:
         L, D: tl.constexpr, HD: tl.constexpr,
         BLOCK: tl.constexpr, ACC: tl.constexpr,
     ):
-        """RMSNorm + RoPE 融合前向核：利用寄存器内 reshape+split 成对旋转，消除 partner 二次全局访存。"""
+        """RMSNorm + RoPE 融合前向核：按 BLOCK 分块，利用寄存器内 reshape+split 成对旋转。"""
         row = tl.program_id(0)
-        d = tl.arange(0, BLOCK)
-        mask = d < D
         pos = row % L
         eps = tl.load(EPS).to(ACC)
-        x = tl.load(X + row * D + d, mask=mask, other=0.0).to(ACC)
-        g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
-        s = tl.sqrt(tl.sum(x * x) / D + eps)
-        h = (x / s) * g
-
-        d_pair = tl.arange(0, BLOCK // 2)
-        pair_mask = (d_pair * 2) < D
-        pair = d_pair % (HD // 2)
-        c = tl.load(COS + pos * (HD // 2) + pair, mask=pair_mask, other=1.0).to(ACC)
-        sn = tl.load(SIN + pos * (HD // 2) + pair, mask=pair_mask, other=0.0).to(ACC)
-        h_even, h_odd = tl.split(tl.reshape(h, (BLOCK // 2, 2)))
-        y_even = h_even * c - h_odd * sn
-        y_odd = h_even * sn + h_odd * c
-        y = tl.reshape(tl.join(y_even, y_odd), (BLOCK,))
-        tl.store(Y + row * D + d, y.to(Y.dtype.element_ty), mask=mask)
+        base = row * D
+        half_hd: tl.constexpr = HD // 2
+        half_block: tl.constexpr = BLOCK // 2
+        sum_sq = tl.full((), 0.0, dtype=ACC)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            sum_sq += tl.sum(x * x, axis=0)
+        s = tl.sqrt(sum_sq / D + eps)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            h = (x / s) * g
+            d_pair = (d0 // 2) + tl.arange(0, half_block)
+            pair_mask = (d_pair * 2) < D
+            pair = d_pair % half_hd
+            c = tl.load(COS + pos * half_hd + pair, mask=pair_mask, other=1.0).to(ACC)
+            sn = tl.load(SIN + pos * half_hd + pair, mask=pair_mask, other=0.0).to(ACC)
+            h_even, h_odd = tl.split(tl.reshape(h, (half_block, 2)))
+            y_even = h_even * c - h_odd * sn
+            y_odd = h_even * sn + h_odd * c
+            y = tl.reshape(tl.join(y_even, y_odd), (BLOCK,))
+            tl.store(Y + base + d, y.to(Y.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _norm_rope_bwd_kernel(
@@ -1519,42 +1623,68 @@ if HAS_TORCH and HAS_TRITON:
         L, D: tl.constexpr, HD: tl.constexpr,
         BLOCK: tl.constexpr, ACC: tl.constexpr,
     ):
-        """RMSNorm + RoPE 融合反向核：寄存器内成对回转，GG/DPHI 以 ACC 精度累加。"""
+        """RMSNorm + RoPE 融合反向核：按 BLOCK 分块，寄存器内成对回转，GG/DPHI 以 ACC 精度累加。"""
         row = tl.program_id(0)
-        d = tl.arange(0, BLOCK)
-        mask = d < D
         pos = row % L
         eps = tl.load(EPS).to(ACC)
-        x = tl.load(X + row * D + d, mask=mask, other=0.0).to(ACC)
-        g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
-        gy = tl.load(GO + row * D + d, mask=mask, other=0.0).to(ACC)
-        y = tl.load(Y + row * D + d, mask=mask, other=0.0).to(ACC)
-        s = tl.sqrt(tl.sum(x * x) / D + eps)
-        n = x / s
+        base = row * D
+        half_hd: tl.constexpr = HD // 2
+        half_block: tl.constexpr = BLOCK // 2
+        sum_sq = tl.full((), 0.0, dtype=ACC)
+        gn_n_sum = tl.full((), 0.0, dtype=ACC)
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            gy = tl.load(GO + base + d, mask=mask, other=0.0).to(ACC)
+            y = tl.load(Y + base + d, mask=mask, other=0.0).to(ACC)
+            sum_sq += tl.sum(x * x, axis=0)
 
-        d_pair = tl.arange(0, BLOCK // 2)
-        pair_mask = (d_pair * 2) < D
-        pair = d_pair % (HD // 2)
-        c = tl.load(COS + pos * (HD // 2) + pair, mask=pair_mask, other=1.0).to(ACC)
-        sn = tl.load(SIN + pos * (HD // 2) + pair, mask=pair_mask, other=0.0).to(ACC)
+            d_pair = (d0 // 2) + tl.arange(0, half_block)
+            pair_mask = (d_pair * 2) < D
+            pair = d_pair % half_hd
+            c = tl.load(COS + pos * half_hd + pair, mask=pair_mask, other=1.0).to(ACC)
+            sn = tl.load(SIN + pos * half_hd + pair, mask=pair_mask, other=0.0).to(ACC)
 
-        gy_even, gy_odd = tl.split(tl.reshape(gy, (BLOCK // 2, 2)))
-        y_even, y_odd = tl.split(tl.reshape(y, (BLOCK // 2, 2)))
-        g_rot_even = gy_even * c + gy_odd * sn
-        g_rot_odd = -gy_even * sn + gy_odd * c
-        g_rot = tl.reshape(tl.join(g_rot_even, g_rot_odd), (BLOCK,))
+            gy_even, gy_odd = tl.split(tl.reshape(gy, (half_block, 2)))
+            y_even, y_odd = tl.split(tl.reshape(y, (half_block, 2)))
+            g_rot_even = gy_even * c + gy_odd * sn
+            g_rot_odd = -gy_even * sn + gy_odd * c
+            g_rot = tl.reshape(tl.join(g_rot_even, g_rot_odd), (BLOCK,))
 
-        dphi = gy_odd * y_even - gy_even * y_odd
-        tl.atomic_add(
-            DPHI + pos * (HD // 2) + pair,
-            dphi.to(DPHI.dtype.element_ty),
-            mask=pair_mask,
-        )
-        gn = g_rot * g
-        csum = tl.sum(gn * n) / D
-        gx = (gn - csum * n) / s
-        tl.store(GX + row * D + d, gx.to(GX.dtype.element_ty), mask=mask)
-        tl.atomic_add(GG + d, (g_rot * n).to(GG.dtype.element_ty), mask=mask)
+            dphi = gy_odd * y_even - gy_even * y_odd
+            tl.atomic_add(
+                DPHI + pos * half_hd + pair,
+                dphi.to(DPHI.dtype.element_ty),
+                mask=pair_mask,
+            )
+            gn_n_sum += tl.sum(g_rot * g * x, axis=0)
+        s = tl.sqrt(sum_sq / D + eps)
+        csum = (gn_n_sum / s) / D
+        for d0 in range(0, D, BLOCK):
+            d = d0 + tl.arange(0, BLOCK)
+            mask = d < D
+            x = tl.load(X + base + d, mask=mask, other=0.0).to(ACC)
+            g = tl.load(G + d, mask=mask, other=0.0).to(ACC)
+            gy = tl.load(GO + base + d, mask=mask, other=0.0).to(ACC)
+            n = x / s
+
+            d_pair = (d0 // 2) + tl.arange(0, half_block)
+            pair_mask = (d_pair * 2) < D
+            pair = d_pair % half_hd
+            c = tl.load(COS + pos * half_hd + pair, mask=pair_mask, other=1.0).to(ACC)
+            sn = tl.load(SIN + pos * half_hd + pair, mask=pair_mask, other=0.0).to(ACC)
+
+            gy_even, gy_odd = tl.split(tl.reshape(gy, (half_block, 2)))
+            g_rot_even = gy_even * c + gy_odd * sn
+            g_rot_odd = -gy_even * sn + gy_odd * c
+            g_rot = tl.reshape(tl.join(g_rot_even, g_rot_odd), (BLOCK,))
+
+            gn = g_rot * g
+            gx = (gn - csum * n) / s
+            tl.store(GX + base + d, gx.to(GX.dtype.element_ty), mask=mask)
+            tl.atomic_add(GG + d, (g_rot * n).to(GG.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _swiglu_act_fwd_kernel(GATE, UP, OUT, N, BLOCK: tl.constexpr, FP64: tl.constexpr):
@@ -1617,11 +1747,12 @@ if HAS_TORCH and HAS_TRITON:
         cfg: LLMHierarchyConfig, dtype: "torch.dtype", device: "torch.device"
     ) -> "torch.Tensor":
         """缓存 θ_i = base^(-2i/d)（只与结构有关，无须每次重建）。"""
-        key = (float(cfg.rope_base), int(cfg.head_dim), str(dtype), str(device))
+        base_val = _validate_rope_base(cfg.rope_base)
+        key = (base_val, int(cfg.head_dim), str(dtype), str(device))
         inv = _INVF_CACHE.get(key)
         if inv is None:
             idx = torch.arange(cfg.pair_dim, dtype=dtype, device=device)
-            base = torch.tensor(float(cfg.rope_base), dtype=dtype, device=device)
+            base = torch.tensor(base_val, dtype=dtype, device=device)
             inv = torch.pow(base, -2.0 * idx / float(cfg.head_dim)).contiguous()
             _INVF_CACHE[key] = inv
         return inv
@@ -1663,11 +1794,15 @@ if HAS_TORCH and HAS_TRITON:
         device: "torch.device",
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """单核生成 (L, pair) 的 cos/sin 平表，位置从 offset 起算。"""
+        if omega.ndim != 1 or int(omega.numel()) != int(cfg.pair_dim):
+            raise ValueError(
+                f"omega must be 1D with length pair_dim={cfg.pair_dim}, got shape {tuple(omega.shape)}"
+            )
         acc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
         inv = _inv_freq_torch(cfg, acc_dtype, device)
         cos = torch.empty(length, cfg.pair_dim, dtype=acc_dtype, device=device)
         sin = torch.empty(length, cfg.pair_dim, dtype=acc_dtype, device=device)
-        block_p = 16
+        block_p = min(max(int(cfg.block), 1), 64)
         _rope_table_kernel[(triton.cdiv(length, block_p),)](
             inv, omega.to(acc_dtype).contiguous(), cos, sin, int(offset), int(length),
             PAIR_DIM=cfg.pair_dim, P=triton.next_power_of_2(cfg.pair_dim), BLOCK_P=block_p,
@@ -1686,17 +1821,27 @@ if HAS_TORCH and HAS_TRITON:
             cfg: LLMHierarchyConfig,
         ) -> "torch.Tensor":
             b, l, d = x.shape
+            if gamma.ndim != 1 or int(gamma.numel()) != d:
+                raise ValueError(
+                    f"gamma must be 1D with length {d}, got shape {tuple(gamma.shape)}"
+                )
             x2 = x.reshape(b * l, d).contiguous()
+            gamma_c = gamma.contiguous()
             y = torch.empty_like(x2)
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
-            eps = _eps_tensor(cfg.eps, acc_dtype, x2.device)
+            eps_val = float(cfg.eps)
+            block = int(cfg.block)
+            if block < 2 or (block & (block - 1)) != 0:
+                raise ValueError(f"block 必须为 >= 2 的 2 的幂，收到 {block!r}")
+            eps = _eps_tensor(eps_val, acc_dtype, x2.device)
             _rmsnorm_fwd_kernel[(b * l,)](
-                x2, gamma, y, eps, d,
-                BLOCK=triton.next_power_of_2(d), ACC=tl_acc,
+                x2, gamma_c, y, eps, d,
+                BLOCK=block, ACC=tl_acc,
             )
-            ctx.save_for_backward(x2, gamma)
-            ctx.cfg = cfg
+            ctx.save_for_backward(x2, gamma_c)
+            ctx.eps = eps_val
+            ctx.block = block
             ctx.shape = (b, l, d)
             return y.view(b, l, d)
 
@@ -1704,19 +1849,18 @@ if HAS_TORCH and HAS_TRITON:
         def backward(
             ctx: Any, gy: "torch.Tensor"
         ) -> Tuple["torch.Tensor", "torch.Tensor", None]:
-            x2, gamma = ctx.saved_tensors
-            cfg = ctx.cfg
+            x2, gamma_c = ctx.saved_tensors
             b, l, d = ctx.shape
             gx = torch.empty_like(x2)
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
             ggamma = torch.zeros(d, dtype=acc_dtype, device=x2.device)
-            eps = _eps_tensor(cfg.eps, acc_dtype, x2.device)
+            eps = _eps_tensor(ctx.eps, acc_dtype, x2.device)
             _rmsnorm_bwd_kernel[(b * l,)](
-                x2, gamma, gy.reshape(b * l, d).contiguous(), gx, ggamma, eps, d,
-                BLOCK=triton.next_power_of_2(d), ACC=tl_acc,
+                x2, gamma_c.contiguous(), gy.reshape(b * l, d).contiguous(), gx, ggamma, eps, d,
+                BLOCK=ctx.block, ACC=tl_acc,
             )
-            return gx.view(b, l, d), ggamma.to(gamma.dtype), None
+            return gx.view(b, l, d), ggamma.to(gamma_c.dtype), None
 
     class _TritonNormRope(torch.autograd.Function):
         """O1 独立调用的融合核包装：RMSNorm + 学习频率 RoPE，前向/反向均为单核。"""
@@ -1731,19 +1875,41 @@ if HAS_TORCH and HAS_TRITON:
             cfg: LLMHierarchyConfig,
         ) -> "torch.Tensor":
             b, l, d = x.shape
+            if gamma.ndim != 1 or int(gamma.numel()) != d:
+                raise ValueError(
+                    f"gamma must be 1D with length {d}, got shape {tuple(gamma.shape)}"
+                )
+            pair_dim = int(cfg.pair_dim)
+            head_dim = int(cfg.head_dim)
+            if omega.ndim != 1 or int(omega.numel()) != pair_dim:
+                raise ValueError(
+                    f"omega must be 1D with length pair_dim={pair_dim}, got shape {tuple(omega.shape)}"
+                )
+            eps_val = float(cfg.eps)
+            rope_base_val = _validate_rope_base(cfg.rope_base)
+            block = int(cfg.block)
+            if block < 2 or (block & (block - 1)) != 0:
+                raise ValueError(f"block 必须为 >= 2 的 2 的幂，收到 {block!r}")
             x2 = x.reshape(b * l, d).contiguous()
+            gamma_c = gamma.contiguous()
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
             cos, sin = _rope_tables_triton(cfg, omega, l, offset, x2.dtype, x2.device)
             y = torch.empty_like(x2)
-            eps = _eps_tensor(cfg.eps, acc_dtype, x2.device)
+            eps = _eps_tensor(eps_val, acc_dtype, x2.device)
             _norm_rope_fwd_kernel[(b * l,)](
-                x2, gamma, cos, sin, y, eps,
-                l, d, cfg.head_dim,
-                BLOCK=triton.next_power_of_2(d), ACC=tl_acc,
+                x2, gamma_c, cos, sin, y, eps,
+                l, d, head_dim,
+                BLOCK=block, ACC=tl_acc,
             )
-            ctx.save_for_backward(x2, gamma, omega, cos, sin, y)
-            ctx.cfg = cfg
+            ctx.save_for_backward(x2, gamma_c, cos, sin, y)
+            ctx.eps = eps_val
+            ctx.rope_base = rope_base_val
+            ctx.head_dim = head_dim
+            ctx.pair_dim = pair_dim
+            ctx.block = block
+            ctx.omega_snap = omega.detach().to(acc_dtype).clone()
+            ctx.omega_dtype = omega.dtype
             ctx.offset = int(offset)
             ctx.shape = (b, l, d)
             return y.view(b, l, d)
@@ -1752,56 +1918,70 @@ if HAS_TORCH and HAS_TRITON:
         def backward(
             ctx: Any, gy: "torch.Tensor"
         ) -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor", None, None]:
-            x2, gamma, omega, cos, sin, y = ctx.saved_tensors
-            cfg = ctx.cfg
+            x2, gamma_c, cos, sin, y = ctx.saved_tensors
             b, l, d = ctx.shape
             gx = torch.empty_like(x2)
             acc_dtype = torch.float64 if x2.dtype == torch.float64 else torch.float32
             tl_acc = tl.float64 if x2.dtype == torch.float64 else tl.float32
             ggamma = torch.zeros(d, dtype=acc_dtype, device=x2.device)
-            gphi = torch.zeros(l, cfg.pair_dim, dtype=acc_dtype, device=x2.device)
-            eps = _eps_tensor(cfg.eps, acc_dtype, x2.device)
+            gphi = torch.zeros(l, ctx.pair_dim, dtype=acc_dtype, device=x2.device)
+            eps = _eps_tensor(ctx.eps, acc_dtype, x2.device)
             _norm_rope_bwd_kernel[(b * l,)](
-                x2, gamma, cos, sin, y, gy.reshape(b * l, d).contiguous(), gx, ggamma, gphi,
-                eps, l, d, cfg.head_dim,
-                BLOCK=triton.next_power_of_2(d), ACC=tl_acc,
+                x2, gamma_c.contiguous(), cos, sin, y, gy.reshape(b * l, d).contiguous(), gx, ggamma, gphi,
+                eps, l, d, ctx.head_dim,
+                BLOCK=ctx.block, ACC=tl_acc,
             )
-            idx = torch.arange(cfg.pair_dim, dtype=acc_dtype, device=x2.device)
-            base = torch.tensor(float(cfg.rope_base), dtype=acc_dtype, device=x2.device)
-            theta = torch.pow(base, -2.0 * idx / float(cfg.head_dim)) * torch.exp(omega.to(acc_dtype))
+            idx = torch.arange(ctx.pair_dim, dtype=acc_dtype, device=x2.device)
+            base = torch.tensor(ctx.rope_base, dtype=acc_dtype, device=x2.device)
+            theta = torch.pow(base, -2.0 * idx / float(ctx.head_dim)) * torch.exp(ctx.omega_snap)
             pos = torch.arange(l, dtype=acc_dtype, device=x2.device) + float(ctx.offset)
             gomega = (gphi * pos[:, None] * theta[None, :]).sum(dim=0)
-            return gx.view(b, l, d), ggamma.to(gamma.dtype), gomega.to(omega.dtype), None, None
+            return gx.view(b, l, d), ggamma.to(gamma_c.dtype), gomega.to(ctx.omega_dtype), None, None
 
     class _TritonSwiGLUAct(torch.autograd.Function):
         """O3 的门控融合：silu(gate) ⊙ up 单核完成，反向单核回传。"""
 
         @staticmethod
-        def forward(ctx: Any, gate: "torch.Tensor", up: "torch.Tensor") -> "torch.Tensor":
+        def forward(
+            ctx: Any, gate: "torch.Tensor", up: "torch.Tensor", block: int = 1024
+        ) -> "torch.Tensor":
+            if gate.shape != up.shape:
+                raise ValueError(
+                    f"gate and up must have identical shapes, got {tuple(gate.shape)} and {tuple(up.shape)}"
+                )
+            block_i = int(block)
+            if block_i < 2 or (block_i & (block_i - 1)) != 0:
+                raise ValueError(f"block 必须为 >= 2 的 2 的幂，收到 {block!r}")
             gate_c = gate.contiguous()
             up_c = up.contiguous()
             out = torch.empty_like(gate_c, memory_format=torch.contiguous_format)
             n = gate_c.numel()
             if n > 0:
-                _swiglu_act_fwd_kernel[(_cdiv(n, 1024),)](
-                    gate_c, up_c, out, n, BLOCK=1024, FP64=(gate_c.dtype == torch.float64)
+                _swiglu_act_fwd_kernel[(_cdiv(n, block_i),)](
+                    gate_c, up_c, out, n, BLOCK=block_i, FP64=(gate_c.dtype == torch.float64)
                 )
             ctx.save_for_backward(gate_c, up_c)
+            ctx.block = block_i
             return out
 
         @staticmethod
-        def backward(ctx: Any, go: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor"]:
+        def backward(ctx: Any, go: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor", None]:
             gate_c, up_c = ctx.saved_tensors
+            if go.shape != gate_c.shape:
+                raise ValueError(
+                    f"grad_out shape {tuple(go.shape)} must match gate/up shape {tuple(gate_c.shape)}"
+                )
             go_c = go.contiguous()
             dgate = torch.empty_like(gate_c, memory_format=torch.contiguous_format)
             dup = torch.empty_like(up_c, memory_format=torch.contiguous_format)
             n = gate_c.numel()
+            block_i = ctx.block
             if n > 0:
-                _swiglu_act_bwd_kernel[(_cdiv(n, 1024),)](
-                    gate_c, up_c, go_c, dgate, dup, n, BLOCK=1024,
+                _swiglu_act_bwd_kernel[(_cdiv(n, block_i),)](
+                    gate_c, up_c, go_c, dgate, dup, n, BLOCK=block_i,
                     FP64=(gate_c.dtype == torch.float64),
                 )
-            return dgate, dup
+            return dgate, dup, None
 
 
     # ------------------------------------------------------------------
@@ -2074,11 +2254,18 @@ if HAS_TORCH and HAS_TRITON:
         device: "torch.device",
         omega: Optional["torch.Tensor"] = None,
         offset: int = 0,
+        expected_pair_dim: Optional[int] = None,
     ) -> Tuple["torch.Tensor", "torch.Tensor"]:
         """(L, d/2) 的 cos/sin 平表：支持可学频率 omega 与起始位置 offset，按 ACC 精度生成。"""
+        if inv.ndim != 1:
+            raise ValueError(f"inv_freq must be 1D, got shape {tuple(inv.shape)}")
         p = int(inv.numel())
-        if p & (p - 1):
-            raise ValueError(f"head_dim={2 * p} 不是 2 的幂，融合 RoPE 不支持")
+        if expected_pair_dim is not None and p != int(expected_pair_dim):
+            raise ValueError(
+                f"inv_freq length ({p}) must equal head_dim // 2 ({int(expected_pair_dim)})"
+            )
+        if p <= 0 or (p & (p - 1)):
+            raise ValueError(f"head_dim={2 * p} 不是正的 2 的幂，融合 RoPE 不支持")
         cos = torch.empty(length, p, dtype=dtype, device=device)
         sin = torch.empty(length, p, dtype=dtype, device=device)
         if omega is None:
@@ -2088,9 +2275,14 @@ if HAS_TORCH and HAS_TRITON:
                 om = torch.zeros(p, dtype=dtype, device=device)
                 _ZERO_OMEGA[key] = om
         else:
+            if omega.ndim != 1 or int(omega.numel()) != p:
+                raise ValueError(
+                    f"omega must be 1D with length {p}, got shape {tuple(omega.shape)}"
+                )
             om = omega.detach().to(dtype=dtype, device=device).contiguous()
         _rope_table_kernel[(triton.cdiv(length, 16),)](
-            inv.to(dtype), om, cos, sin, int(offset), length,
+            inv.detach().to(dtype=dtype, device=device).contiguous(),
+            om, cos, sin, int(offset), length,
             PAIR_DIM=p, P=p, BLOCK_P=16, FP64=(dtype == torch.float64),
         )
         return cos, sin
@@ -2154,11 +2346,25 @@ if HAS_TORCH and HAS_TRITON:
                 raise ValueError(f"triton_flash_attention requires power-of-2 head_dim >= 16, got {d}")
             rep = h // hk
             rope = invf is not None
+            if rope:
+                if invf.ndim != 1 or int(invf.numel()) != d // 2:
+                    raise ValueError(
+                        f"inv_freq must be 1D with length head_dim // 2 ({d // 2}), "
+                        f"got shape {tuple(invf.shape)}"
+                    )
+                if omega is not None and (omega.ndim != 1 or int(omega.numel()) != d // 2):
+                    raise ValueError(
+                        f"omega must be 1D with length head_dim // 2 ({d // 2}), "
+                        f"got shape {tuple(omega.shape)}"
+                    )
             out = torch.empty_like(q, memory_format=torch.contiguous_format)
             acc_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
             lse = torch.empty(b, h, l, dtype=acc_dtype, device=q.device)
             cos, sin = (
-                _rope_cos_sin(invf, l, acc_dtype, q.device, omega=omega, offset=offset)
+                _rope_cos_sin(
+                    invf, l, acc_dtype, q.device, omega=omega, offset=offset,
+                    expected_pair_dim=d // 2,
+                )
                 if rope
                 else (q, q)
             )
@@ -2174,8 +2380,21 @@ if HAS_TORCH and HAS_TRITON:
             ctx.save_for_backward(q, k, v, out, lse)
             ctx.rep = rep
             ctx.rope_cs = (cos, sin) if rope else None
-            ctx.invf = invf
-            ctx.omega = omega
+            if rope:
+                invf_snap = invf.detach().to(dtype=acc_dtype, device=q.device).clone()
+                if omega is not None:
+                    omega_snap = omega.detach().to(dtype=acc_dtype, device=q.device).clone()
+                    ctx.theta_snap = invf_snap * torch.exp(omega_snap)
+                    ctx.omega_dtype = omega.dtype
+                    ctx.has_omega = True
+                else:
+                    ctx.theta_snap = None
+                    ctx.omega_dtype = None
+                    ctx.has_omega = False
+            else:
+                ctx.theta_snap = None
+                ctx.omega_dtype = None
+                ctx.has_omega = False
             ctx.offset = int(offset)
             return out
 
@@ -2196,7 +2415,7 @@ if HAS_TORCH and HAS_TRITON:
             else:
                 q_r, k_r = q, k
             dq = torch.empty_like(q, memory_format=torch.contiguous_format)
-            need_omega_grad = rope and (ctx.omega is not None) and ctx.needs_input_grad[4]
+            need_omega_grad = rope and ctx.has_omega and ctx.needs_input_grad[4]
             # Full B*H parallel zero-atomic dK/dV buffer (when REP==1 writes directly to [B, HK, L, D])
             dk_dtype = acc_dtype if (need_omega_grad or rep > 1) else k.dtype
             dv_dtype = acc_dtype if rep > 1 else v.dtype
@@ -2246,9 +2465,9 @@ if HAS_TORCH and HAS_TRITON:
                     kr_f = k_r.to(acc_dtype)
                     dphi_q = (dq_f[..., 1::2] * qr_f[..., 0::2] - dq_f[..., 0::2] * qr_f[..., 1::2]).sum(dim=(0, 1))
                     dphi_k = (dk_f[..., 1::2] * kr_f[..., 0::2] - dk_f[..., 0::2] * kr_f[..., 1::2]).sum(dim=(0, 1))
-                    theta = ctx.invf.to(acc_dtype) * torch.exp(ctx.omega.detach().to(acc_dtype))
+                    theta = ctx.theta_snap
                     pos = torch.arange(l, dtype=acc_dtype, device=q.device) + float(ctx.offset)
-                    domega = ((dphi_q + dphi_k) * pos[:, None] * theta[None, :]).sum(dim=0).to(ctx.omega.dtype)
+                    domega = ((dphi_q + dphi_k) * pos[:, None] * theta[None, :]).sum(dim=0).to(ctx.omega_dtype)
                 dq = _rope_rotate(dq, cos, sin, l, inverse=True)
                 dk = _rope_rotate(dk, cos, sin, l, inverse=True)
             return dq, dk, dv, None, domega, None
@@ -2307,10 +2526,12 @@ def triton_norm_rope_forward(
     return _TritonNormRope.apply(x, gamma, omega, offset, cfg)
 
 
-def triton_swiglu_forward(gate: "torch.Tensor", up: "torch.Tensor") -> "torch.Tensor":
+def triton_swiglu_forward(
+    gate: "torch.Tensor", up: "torch.Tensor", block: int = 1024
+) -> "torch.Tensor":
     if not (HAS_TORCH and HAS_TRITON):
         raise RuntimeError("需要 torch + triton")
-    return _TritonSwiGLUAct.apply(gate, up)
+    return _TritonSwiGLUAct.apply(gate, up, int(block))
 
 
 

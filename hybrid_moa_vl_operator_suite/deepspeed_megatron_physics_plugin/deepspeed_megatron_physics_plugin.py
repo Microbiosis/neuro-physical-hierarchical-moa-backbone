@@ -626,6 +626,47 @@ def fused_stage6_dbi_membrane_bwd_kernel(
 # ==============================================================================
 # 2. CUDA Triton Execution Dispatchers (Forward + Native GPU Backward)
 # ==============================================================================
+def _validate_kernel_io_shapes(
+    x: Any,
+    q_init: Optional[Any],
+    p_init: Optional[Any],
+    s0_om: Any, s0_mg: Any, s0_al: Any,
+    s1_om: Any, s1_gm: Any, s1_dt: Any, s1_kp: Any,
+    s3_bm: Any,
+    s6_tu: Any, s6_bt: Any,
+) -> Tuple[int, int, int, int]:
+    """Validate input and parameter widths before launching GPU kernels or CPU engines."""
+    if x.ndim != 3:
+        raise ValueError(f"x must have shape (B, L, D), got {tuple(x.shape)}")
+    B, L, D = (int(v) for v in x.shape)
+    if D <= 0 or D % 2 != 0:
+        raise ValueError(f"D must be positive and even, got {D}")
+    Dh = D // 2
+    for pname, pval, expected in (
+        ("s0_omega_raw", s0_om, (D,)),
+        ("s0_m_gap_raw", s0_mg, (D,)),
+        ("s0_alpha_raw", s0_al, (D,)),
+        ("s1_omega_raw", s1_om, (Dh,)),
+        ("s1_gamma_raw", s1_gm, (Dh,)),
+        ("s1_dt_raw", s1_dt, (Dh,)),
+        ("s1_kappa_inh_raw", s1_kp, (Dh,)),
+        ("s3_branch_mix_raw", s3_bm, (D,)),
+        ("s6_tau_raw", s6_tu, (Dh,)),
+        ("s6_beta_raw", s6_bt, (Dh,)),
+    ):
+        if tuple(pval.shape) != expected:
+            raise ValueError(
+                f"Parameter {pname} shape {tuple(pval.shape)} does not match "
+                f"input width D={D} (expected {expected})"
+            )
+    for bname, bval in (("q_init", q_init), ("p_init", p_init)):
+        if bval is not None and tuple(bval.shape) != (B, Dh):
+            raise ValueError(
+                f"{bname} must have shape {(B, Dh)}, got {tuple(bval.shape)}"
+            )
+    return B, L, D, Dh
+
+
 def dispatch_triton_cuda_kernels(
     x: Any,
     q_init: Any, p_init: Any,
@@ -640,9 +681,13 @@ def dispatch_triton_cuda_kernels(
     Launches compiled Triton GPU kernels on CUDA in multi-precision ACC (fp64/fp32).
     When `save_traj=True`, also returns `(q_traj, p_traj)` on GPU for native Triton backward.
     """
-    B, L, D = x.shape
-    Dh = D // 2
-    Dg = D // 2
+    B, L, D, Dh = _validate_kernel_io_shapes(
+        x, q_init, p_init,
+        s0_om, s0_mg, s0_al,
+        s1_om, s1_gm, s1_dt, s1_kp,
+        s3_bm, s6_tu, s6_bt,
+    )
+    Dg = Dh
 
     is_fp64 = x.dtype == torch.float64
     acc_dtype = torch.float64 if is_fp64 else torch.float32
@@ -731,9 +776,21 @@ def dispatch_triton_cuda_backward(
     Returns `(dx_tot, dq_init, dp_init, d_s0_om, d_s0_mg, d_s0_al, d_s1_om, d_s1_gm, d_s1_dt,
     d_s1_kp, d_s3_bm, d_s6_tu, d_s6_bt, dg0, dg1, dg3, dg6)`.
     """
-    B, L, D = x.shape
-    Dh = D // 2
-    Dg = D // 2
+    B, L, D, Dh = _validate_kernel_io_shapes(
+        x, q_init, p_init,
+        s0_om, s0_mg, s0_al,
+        s1_om, s1_gm, s1_dt, s1_kp,
+        s3_bm, s6_tu, s6_bt,
+    )
+    Dg = Dh
+    if tuple(dy.shape) != (B, L, D):
+        raise ValueError(f"dy shape {tuple(dy.shape)} does not match x shape {(B, L, D)}")
+    for bname, bval in (("dq_term", dq_term), ("dp_term", dp_term)):
+        if bval is not None and tuple(bval.shape) != (B, Dh):
+            raise ValueError(f"{bname} must have shape {(B, Dh)}, got {tuple(bval.shape)}")
+    for tname, tval in (("q_traj", q_traj), ("p_traj", p_traj)):
+        if tuple(tval.shape) != (B, L, Dh):
+            raise ValueError(f"{tname} must have shape {(B, L, Dh)}, got {tuple(tval.shape)}")
     dev, dt = x.device, x.dtype
 
     is_fp64 = dt == torch.float64
@@ -1112,6 +1169,37 @@ def _to_np64(t: Any) -> np.ndarray:
     return np.asarray(t, dtype=np.float64)
 
 
+def _check_sp_dist_context(
+    sp_group: Any,
+    rank: int,
+    num_sp_ranks: int,
+    allow_dist_p2p: bool,
+) -> bool:
+    """Validate SP rank identity and process group size before enabling P2P."""
+    if rank < 0 or rank >= num_sp_ranks:
+        raise ValueError(f"rank must be in [0, {num_sp_ranks}), got {rank}")
+    if not (
+        allow_dist_p2p
+        and HAS_TORCH
+        and dist is not None
+        and dist.is_initialized()
+        and num_sp_ranks > 1
+    ):
+        return False
+    runtime_world_size = dist.get_world_size(group=sp_group)
+    if runtime_world_size != num_sp_ranks:
+        raise ValueError(
+            f"Configured num_sp_ranks {num_sp_ranks} does not match runtime "
+            f"world size {runtime_world_size}"
+        )
+    runtime_rank = dist.get_rank(group=sp_group)
+    if rank != runtime_rank:
+        raise ValueError(
+            f"Configured rank {rank} does not match runtime rank {runtime_rank}"
+        )
+    return True
+
+
 def _resolve_sp_peer_rank(sp_group: Any, local_rank: int) -> int:
     """Translate group-local rank to global rank required by dist.isend/dist.irecv."""
     if HAS_TORCH and dist is not None and sp_group is not None and hasattr(dist, "get_global_rank"):
@@ -1138,8 +1226,12 @@ class HybridPhysicalMoABlockFunction(torch.autograd.Function if HAS_TORCH else o
         s6_tu: Any, s6_bt: Any,
         g_s0: Any, g_s1: Any, g_s3: Any, g_s6: Any,
     ) -> Tuple[Any, Any, Any]:
-        B, L, D = x.shape
-        dh = D // 2
+        B, L, D, dh = _validate_kernel_io_shapes(
+            x, q_init, p_init,
+            s0_om, s0_mg, s0_al,
+            s1_om, s1_gm, s1_dt, s1_kp,
+            s3_bm, s6_tu, s6_bt,
+        )
         if B == 0 or L == 0:
             ctx.mode = "empty"
             ctx.param_shapes_dtypes = [
@@ -1403,36 +1495,66 @@ class HybridPhysicalMoABlock(nn.Module if HAS_TORCH else object):
         Executes all stages starting from phase-space boundary (q_init, p_init) and
         returns (y_out, q_term, p_term).
         """
+        if x.ndim != 3:
+            raise ValueError(f"x must have shape (B, L, D), got {tuple(x.shape)}")
         B, L, D = x.shape
+        if D != self.d_model:
+            raise ValueError(
+                f"Input width D={D} does not match block d_model={self.d_model}"
+            )
         dh = D // 2
+        for bname, bval in (("q_init", q_init), ("p_init", p_init)):
+            if bval is not None and tuple(bval.shape) != (B, dh):
+                raise ValueError(
+                    f"{bname} must have shape {(B, dh)}, got {tuple(bval.shape)}"
+                )
 
         if HAS_TORCH and isinstance(x, torch.Tensor):
             zw = getattr(self, "_zero_wrapper", None)
             if zw is not None:
                 zw.all_gather_parameters()
-            if q_init is None:
-                q_init = torch.zeros((B, dh), dtype=x.dtype, device=x.device)
-            if p_init is None:
-                p_init = torch.zeros((B, dh), dtype=x.dtype, device=x.device)
-            return HybridPhysicalMoABlockFunction.apply(
-                x,
-                q_init,
-                p_init,
-                self.s0_omega_raw,
-                self.s0_m_gap_raw,
-                self.s0_alpha_raw,
-                self.s1_omega_raw,
-                self.s1_gamma_raw,
-                self.s1_dt_raw,
-                self.s1_kappa_inh_raw,
-                self.s3_branch_mix_raw,
-                self.s6_tau_raw,
-                self.s6_beta_raw,
-                self.gate_stage0,
-                self.gate_stage1,
-                self.gate_stage3,
-                self.gate_stage6,
-            )
+            succeeded = False
+            out_requires_grad = False
+            try:
+                if q_init is None:
+                    q_init = torch.zeros((B, dh), dtype=x.dtype, device=x.device)
+                if p_init is None:
+                    p_init = torch.zeros((B, dh), dtype=x.dtype, device=x.device)
+                res = HybridPhysicalMoABlockFunction.apply(
+                    x,
+                    q_init,
+                    p_init,
+                    self.s0_omega_raw,
+                    self.s0_m_gap_raw,
+                    self.s0_alpha_raw,
+                    self.s1_omega_raw,
+                    self.s1_gamma_raw,
+                    self.s1_dt_raw,
+                    self.s1_kappa_inh_raw,
+                    self.s3_branch_mix_raw,
+                    self.s6_tau_raw,
+                    self.s6_beta_raw,
+                    self.gate_stage0,
+                    self.gate_stage1,
+                    self.gate_stage3,
+                    self.gate_stage6,
+                )
+                out_requires_grad = torch.is_grad_enabled() and any(
+                    isinstance(item, torch.Tensor) and item.requires_grad for item in res
+                )
+                if zw is not None and out_requires_grad:
+                    zw._register_output_gather_hooks(res)
+                succeeded = True
+                return res
+            finally:
+                if zw is not None and not out_requires_grad:
+                    if succeeded:
+                        zw.release_partitioned_parameters()
+                    else:
+                        try:
+                            zw.release_partitioned_parameters()
+                        except RuntimeError:
+                            pass
 
         x_np = np.asarray(x, dtype=np.float64)
         p = self._full_params
@@ -1545,6 +1667,8 @@ class DeepSpeedZeROCompatibleWrapper:
       `p.ds_tensor` (`ds_status = "PARTITIONED"`).
     - `reduce_scatter_gradients()` executes `dist.reduce_scatter_tensor` (or `dist.all_reduce`
       + local shard extraction) so each rank holds its reduced gradient shard `p.ds_grad_shard`.
+      For ZeRO-2, `p.ds_grad_shard` and the returned dict hold the local 1/N shard while
+      unsharded `p.grad` stays reduced and full-shaped for standard PyTorch optimizers.
     """
 
     def __init__(
@@ -1641,6 +1765,18 @@ class DeepSpeedZeROCompatibleWrapper:
         In real distributed mode (`dist.is_initialized()`), non-local shards are never
         retained in memory so peak parameter storage genuinely drops to 1/N.
         """
+        if num_ranks is not None:
+            if num_ranks < 1:
+                raise ValueError(f"num_ranks must be positive, got {num_ranks}")
+            if HAS_TORCH and dist is not None and dist.is_initialized():
+                runtime_world_size = dist.get_world_size(group=self.dp_group)
+                if num_ranks != runtime_world_size:
+                    raise ValueError(
+                        f"Configured world size {num_ranks} does not match runtime world size "
+                        f"{runtime_world_size}"
+                    )
+            if self.rank < 0 or self.rank >= num_ranks:
+                raise ValueError(f"rank must be in [0, {num_ranks}), got {self.rank}")
         if num_ranks is not None and num_ranks != self.world_size:
             # Always reconstruct full parameters first if currently partitioned so we never shard-of-a-shard
             if HAS_TORCH and isinstance(self.block, nn.Module):
@@ -1758,9 +1894,13 @@ class DeepSpeedZeROCompatibleWrapper:
                     p._pending_ds_grad_shard = p.grad
                 else:
                     p._pending_ds_grad_shard = None
+                    p._ds_reduced_grad_ref = None
+                    p._ds_reduced_grad_version = None
                 p.grad = None
             elif torch.is_grad_enabled():
                 p._pending_ds_grad_shard = None
+                p._ds_reduced_grad_ref = None
+                p._ds_reduced_grad_version = None
             p.data = full
             p.ds_status = "AVAILABLE"
 
@@ -1825,8 +1965,9 @@ class DeepSpeedZeROCompatibleWrapper:
 
         params = list(self.block.named_parameters())
         if any(
-            getattr(p, "ds_status", "AVAILABLE") == "PARTITIONED"
-            and p.grad is getattr(p, "ds_grad_shard", None)
+            p.grad is not None
+            and p.grad is getattr(p, "_ds_reduced_grad_ref", None)
+            and p.grad._version == getattr(p, "_ds_reduced_grad_version", -1)
             for _, p in params
         ):
             raise RuntimeError(
@@ -1873,8 +2014,17 @@ class DeepSpeedZeROCompatibleWrapper:
             if self.zero_stage < 3:
                 if use_dist:
                     dist.all_reduce(padded_g, group=self.dp_group)
-                p.grad = padded_g[:total].view(meta["shape"]).clone()
-                grad_shards[name] = p.grad
+                full_g = padded_g[:total].view(meta["shape"]).clone()
+                p.grad = full_g
+                if self.zero_stage == 2:
+                    local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
+                    p.ds_grad_shard = local_g
+                    grad_shards[name] = local_g
+                else:
+                    p.ds_grad_shard = full_g
+                    grad_shards[name] = full_g
+                p._ds_reduced_grad_ref = full_g
+                p._ds_reduced_grad_version = full_g._version
                 continue
 
             if use_dist and reduce_scatter is not None:
@@ -1887,14 +2037,31 @@ class DeepSpeedZeROCompatibleWrapper:
 
             p.ds_grad_shard = local_g
             grad_shards[name] = local_g
+            if not release_params and p.grad is not None:
+                p._ds_reduced_grad_ref = p.grad
+                p._ds_reduced_grad_version = p.grad._version
         if release_params and self.zero_stage >= 3:
             for _, p in params:
                 p.grad = None
+                p._ds_reduced_grad_ref = None
+                p._ds_reduced_grad_version = None
             self.release_partitioned_parameters()
             for name, p in params:
                 p._pending_ds_grad_shard = None
-                p.grad = grad_shards.get(name)
+                assigned = grad_shards.get(name)
+                p.grad = assigned
+                if assigned is not None:
+                    p._ds_reduced_grad_ref = assigned
+                    p._ds_reduced_grad_version = assigned._version
         return grad_shards
+
+    def _register_output_gather_hooks(self, outputs: Any) -> None:
+        if not (HAS_TORCH and isinstance(self.block, nn.Module)) or self.zero_stage < 3:
+            return
+        items = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
+        for item in items:
+            if isinstance(item, torch.Tensor) and item.requires_grad:
+                item.register_hook(lambda _grad: self.all_gather_parameters())
 
     def _register_deepspeed_zero_hooks(self) -> None:
         def _has_grad_tensor(obj: Any) -> bool:
@@ -1979,13 +2146,8 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
         B, L_local, D = x_local.shape
         dh = D // 2
 
-        use_dist_p2p = bool(
-            allow_dist_p2p
-            and HAS_TORCH
-            and dist is not None
-            and dist.is_initialized()
-            and num_sp_ranks > 1
-            and dist.get_world_size(group=sp_group) == num_sp_ranks
+        use_dist_p2p = _check_sp_dist_context(
+            sp_group, rank, num_sp_ranks, allow_dist_p2p
         )
 
         if use_dist_p2p and rank > 0:
@@ -2274,18 +2436,13 @@ class MegatronSequenceParallelPlugin:
         B, L_local, D = x_local.shape
         if D <= 0 or D % 2 != 0:
             raise ValueError(f"D must be positive and even, got {D}")
-        if rank < 0 or rank >= self.num_sp_ranks:
+        if D != self.block.d_model:
             raise ValueError(
-                f"rank must be in [0, {self.num_sp_ranks}), got {rank}"
+                f"Input width D={D} does not match block d_model={self.block.d_model}"
             )
         dh = D // 2
-        use_dist_p2p = bool(
-            allow_dist_p2p
-            and HAS_TORCH
-            and dist is not None
-            and dist.is_initialized()
-            and self.num_sp_ranks > 1
-            and dist.get_world_size(group=self.sp_group) == self.num_sp_ranks
+        use_dist_p2p = _check_sp_dist_context(
+            self.sp_group, rank, self.num_sp_ranks, allow_dist_p2p
         )
         if prev_boundary is not None:
             if use_dist_p2p:
@@ -2312,42 +2469,59 @@ class MegatronSequenceParallelPlugin:
             zw = getattr(self.block, "_zero_wrapper", None)
             if zw is not None:
                 zw.all_gather_parameters()
-            if prev_boundary is not None and "q_bound" in prev_boundary:
-                q_in = prev_boundary["q_bound"]
-                p_in = prev_boundary["p_bound"]
-                if not isinstance(q_in, torch.Tensor):
-                    q_in = torch.as_tensor(q_in, dtype=x_local.dtype, device=x_local.device)
-                    p_in = torch.as_tensor(p_in, dtype=x_local.dtype, device=x_local.device)
-            else:
-                q_in = torch.zeros((B, dh), dtype=x_local.dtype, device=x_local.device)
-                p_in = torch.zeros((B, dh), dtype=x_local.dtype, device=x_local.device)
+            succeeded = False
+            out_requires_grad = False
+            try:
+                if prev_boundary is not None and "q_bound" in prev_boundary:
+                    q_in = prev_boundary["q_bound"]
+                    p_in = prev_boundary["p_bound"]
+                    if not isinstance(q_in, torch.Tensor):
+                        q_in = torch.as_tensor(q_in, dtype=x_local.dtype, device=x_local.device)
+                        p_in = torch.as_tensor(p_in, dtype=x_local.dtype, device=x_local.device)
+                else:
+                    q_in = torch.zeros((B, dh), dtype=x_local.dtype, device=x_local.device)
+                    p_in = torch.zeros((B, dh), dtype=x_local.dtype, device=x_local.device)
 
-            y_local, q_term, p_term = _DistributedSequenceParallelAutogradFn.apply(
-                x_local,
-                q_in,
-                p_in,
-                rank,
-                self.num_sp_ranks,
-                self.sp_group,
-                allow_dist_p2p,
-                sync_param_grads,
-                self.block.s0_omega_raw,
-                self.block.s0_m_gap_raw,
-                self.block.s0_alpha_raw,
-                self.block.s1_omega_raw,
-                self.block.s1_gamma_raw,
-                self.block.s1_dt_raw,
-                self.block.s1_kappa_inh_raw,
-                self.block.s3_branch_mix_raw,
-                self.block.s6_tau_raw,
-                self.block.s6_beta_raw,
-                self.block.gate_stage0,
-                self.block.gate_stage1,
-                self.block.gate_stage3,
-                self.block.gate_stage6,
-            )
-            if zw is not None:
-                zw.release_partitioned_parameters()
+                y_local, q_term, p_term = _DistributedSequenceParallelAutogradFn.apply(
+                    x_local,
+                    q_in,
+                    p_in,
+                    rank,
+                    self.num_sp_ranks,
+                    self.sp_group,
+                    allow_dist_p2p,
+                    sync_param_grads,
+                    self.block.s0_omega_raw,
+                    self.block.s0_m_gap_raw,
+                    self.block.s0_alpha_raw,
+                    self.block.s1_omega_raw,
+                    self.block.s1_gamma_raw,
+                    self.block.s1_dt_raw,
+                    self.block.s1_kappa_inh_raw,
+                    self.block.s3_branch_mix_raw,
+                    self.block.s6_tau_raw,
+                    self.block.s6_beta_raw,
+                    self.block.gate_stage0,
+                    self.block.gate_stage1,
+                    self.block.gate_stage3,
+                    self.block.gate_stage6,
+                )
+                out_requires_grad = torch.is_grad_enabled() and any(
+                    isinstance(item, torch.Tensor) and item.requires_grad
+                    for item in (y_local, q_term, p_term)
+                )
+                if zw is not None and out_requires_grad:
+                    zw._register_output_gather_hooks((y_local, q_term, p_term))
+                succeeded = True
+            finally:
+                if zw is not None and not out_requires_grad:
+                    if succeeded:
+                        zw.release_partitioned_parameters()
+                    else:
+                        try:
+                            zw.release_partitioned_parameters()
+                        except RuntimeError:
+                            pass
             out_boundary = {"q_bound": q_term, "p_bound": p_term}
             return y_local, out_boundary
 
@@ -2372,12 +2546,36 @@ class MegatronSequenceParallelPlugin:
             and dist is not None
             and dist.is_initialized()
             and self.num_sp_ranks > 1
-            and dist.get_world_size(group=self.sp_group) == self.num_sp_ranks
         ):
             return
-        for param in self.block.parameters():
-            if param.grad is not None:
-                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=self.sp_group)
+        runtime_world_size = dist.get_world_size(group=self.sp_group)
+        if runtime_world_size != self.num_sp_ranks:
+            raise ValueError(
+                f"Configured num_sp_ranks {self.num_sp_ranks} does not match runtime "
+                f"world size {runtime_world_size}"
+            )
+        params = [p for _, p in sorted(self.block.named_parameters(), key=lambda kv: kv[0])]
+        if not params:
+            return
+        active_counts = torch.tensor(
+            [1 if p.grad is not None else 0 for p in params],
+            dtype=torch.int64,
+            device=params[0].device,
+        )
+        dist.all_reduce(active_counts, op=dist.ReduceOp.SUM, group=self.sp_group)
+        for p, count in zip(params, active_counts.tolist()):
+            if count == 0:
+                continue
+            if p.grad is None:
+                buf = torch.zeros_like(p)
+                dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=self.sp_group)
+                p.grad = buf
+            elif p.grad.is_contiguous():
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=self.sp_group)
+            else:
+                buf = p.grad.contiguous()
+                dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=self.sp_group)
+                p.grad.copy_(buf)
 
     def forward_sequence_parallel(
         self, x_global: Any
@@ -2413,7 +2611,9 @@ class MegatronSequenceParallelPlugin:
 
         for r in range(self.num_sp_ranks):
             x_chk = x_np[:, r * L_chunk : (r + 1) * L_chunk, :]
-            y_chk, curr_b = self.forward_distributed_step(x_chk, rank=r, prev_boundary=curr_b)
+            y_chk, curr_b = self.forward_distributed_step(
+                x_chk, rank=r, prev_boundary=curr_b, allow_dist_p2p=False
+            )
             y_chunks_np.append(y_chk)
             bounds_np.append(curr_b)
 

@@ -300,6 +300,88 @@ if HAS_TRITON:
                     mask=mask,
                 )
 
+    def _validate_vl_bilinear_inputs(
+        v_vis: torch.Tensor,
+        t_txt: torch.Tensor,
+        c_align: torch.Tensor,
+        alpha_vis: torch.Tensor,
+        alpha_txt: torch.Tensor,
+        beta_bilin: torch.Tensor,
+        grad_out: Optional[torch.Tensor] = None,
+    ) -> Tuple[int, int, int]:
+        if v_vis.ndim != 3:
+            raise ValueError(f"v_vis must be 3D (B, L, D), got shape {tuple(v_vis.shape)}")
+        B, L, D = v_vis.shape
+        expected_3d = (B, L, D)
+        for name, tensor in (("t_txt", t_txt), ("c_align", c_align)):
+            if tuple(tensor.shape) != expected_3d:
+                raise ValueError(
+                    f"{name} shape {tuple(tensor.shape)} must match v_vis shape {expected_3d}"
+                )
+        if grad_out is not None and tuple(grad_out.shape) != expected_3d:
+            raise ValueError(
+                f"grad_out shape {tuple(grad_out.shape)} must match v_vis shape {expected_3d}"
+            )
+        expected_1d = (D,)
+        for name, tensor in (
+            ("alpha_vis", alpha_vis),
+            ("alpha_txt", alpha_txt),
+            ("beta_bilin", beta_bilin),
+        ):
+            if tuple(tensor.shape) != expected_1d:
+                raise ValueError(
+                    f"{name} shape {tuple(tensor.shape)} must match ({D},)"
+                )
+        return B, L, D
+
+    def _validate_sparse_topk_inputs(
+        proposals: torch.Tensor,
+        gamma: torch.Tensor,
+        scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        grad_out: Optional[torch.Tensor] = None,
+    ) -> Tuple[int, int, int, int, int]:
+        if proposals.ndim != 4:
+            raise ValueError(
+                f"proposals must be 4D (B, N, L, D), got shape {tuple(proposals.shape)}"
+            )
+        B, N, L, D = proposals.shape
+        if tuple(gamma.shape) != (D,):
+            raise ValueError(f"gamma shape {tuple(gamma.shape)} must match ({D},)")
+        if tuple(scale.shape) != (N, D):
+            raise ValueError(f"scale shape {tuple(scale.shape)} must match ({N}, {D})")
+        if topk_idx.ndim != 3 or tuple(topk_idx.shape[:2]) != (B, L):
+            raise ValueError(
+                f"topk_idx must be 3D (B={B}, L={L}, K), got shape {tuple(topk_idx.shape)}"
+            )
+        if topk_idx.dtype not in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint8,
+        ):
+            raise ValueError(
+                f"topk_idx must have an integer dtype, got {topk_idx.dtype}"
+            )
+        if tuple(topk_weights.shape) != tuple(topk_idx.shape):
+            raise ValueError(
+                f"topk_weights shape {tuple(topk_weights.shape)} must match "
+                f"topk_idx shape {tuple(topk_idx.shape)}"
+            )
+        if grad_out is not None and tuple(grad_out.shape) != (B, L, D):
+            raise ValueError(
+                f"grad_out shape {tuple(grad_out.shape)} must match ({B}, {L}, {D})"
+            )
+        top_k = topk_idx.shape[-1]
+        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
+            raise ValueError(
+                f"topk_idx branch indices must be in [0, {N}), got "
+                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
+            )
+        return B, N, L, D, top_k
+
     def launch_fused_cross_modal_vl_bilinear_triton(
         v_vis: torch.Tensor,
         t_txt: torch.Tensor,
@@ -309,15 +391,19 @@ if HAS_TRITON:
         beta_bilin: torch.Tensor,
         lam_norm: float = 0.35,
     ) -> torch.Tensor:
-        B, L, D = v_vis.shape
+        B, L, D = _validate_vl_bilinear_inputs(
+            v_vis, t_txt, c_align, alpha_vis, alpha_txt, beta_bilin
+        )
         num_rows = B * L
+        out = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
+        if num_rows == 0 or D == 0:
+            return out
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(num_rows, 1),)
         acc_dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
         tl_acc = tl.float64 if v_vis.dtype == torch.float64 else tl.float32
         is_fp64 = bool(v_vis.dtype == torch.float64)
         lam_t = _get_moa_triton_const(lam_norm, acc_dtype, v_vis.device)
-        out = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
         fused_cross_modal_vl_bilinear_fwd_kernel[grid](
             v_vis.contiguous(),
             t_txt.contiguous(),
@@ -345,21 +431,31 @@ if HAS_TRITON:
         beta_bilin: torch.Tensor,
         lam_norm: float = 0.35,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, L, D = v_vis.shape
+        B, L, D = _validate_vl_bilinear_inputs(
+            v_vis, t_txt, c_align, alpha_vis, alpha_txt, beta_bilin, grad_out=grad_out
+        )
         num_rows = B * L
-        block_d = triton.next_power_of_2(D)
-        grid = (triton.cdiv(num_rows, 1),)
         acc_dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
-        tl_acc = tl.float64 if v_vis.dtype == torch.float64 else tl.float32
-        is_fp64 = bool(v_vis.dtype == torch.float64)
-        lam_t = _get_moa_triton_const(lam_norm, acc_dtype, v_vis.device)
-
         d_vvis = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
         d_ttxt = torch.empty_like(t_txt, memory_format=torch.contiguous_format)
         d_calign = torch.empty_like(c_align, memory_format=torch.contiguous_format)
         d_avis = torch.zeros_like(alpha_vis, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_atxt = torch.zeros_like(alpha_txt, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_bbilin = torch.zeros_like(beta_bilin, dtype=acc_dtype, memory_format=torch.contiguous_format)
+        if num_rows == 0 or D == 0:
+            return (
+                d_vvis.zero_(),
+                d_ttxt.zero_(),
+                d_calign.zero_(),
+                d_avis.to(alpha_vis.dtype),
+                d_atxt.to(alpha_txt.dtype),
+                d_bbilin.to(beta_bilin.dtype),
+            )
+        block_d = triton.next_power_of_2(D)
+        grid = (triton.cdiv(num_rows, 1),)
+        tl_acc = tl.float64 if v_vis.dtype == torch.float64 else tl.float32
+        is_fp64 = bool(v_vis.dtype == torch.float64)
+        lam_t = _get_moa_triton_const(lam_norm, acc_dtype, v_vis.device)
 
         fused_cross_modal_vl_bilinear_bwd_kernel[grid](
             grad_out.contiguous(),
@@ -400,20 +496,18 @@ if HAS_TRITON:
         eps: float = 1e-6,
         num_sms: int = 64,
     ) -> torch.Tensor:
-        B, N, L, D = proposals.shape
-        top_k = topk_idx.shape[-1]
-        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
-            raise ValueError(
-                f"topk_idx branch indices must be in [0, {N}), got "
-                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
-            )
+        B, N, L, D, top_k = _validate_sparse_topk_inputs(
+            proposals, gamma, scale, topk_idx, topk_weights
+        )
         num_tokens = B * L
+        out = torch.empty((B, L, D), device=proposals.device, dtype=proposals.dtype)
+        if num_tokens == 0 or D == 0 or top_k == 0:
+            return out.zero_()
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(min(num_tokens, num_sms), 1),)
         acc_dtype = torch.float64 if proposals.dtype == torch.float64 else torch.float32
         tl_acc = tl.float64 if proposals.dtype == torch.float64 else tl.float32
         eps_t = _get_moa_triton_const(eps, acc_dtype, proposals.device)
-        out = torch.empty((B, L, D), device=proposals.device, dtype=proposals.dtype)
         p_c = proposals.contiguous()
         idx_c = topk_idx.contiguous()
         w_c = topk_weights.contiguous()
@@ -448,20 +542,11 @@ if HAS_TRITON:
         eps: float = 1e-6,
         num_sms: int = 64,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, N, L, D = proposals.shape
-        top_k = topk_idx.shape[-1]
-        if topk_idx.numel() and (int(topk_idx.min()) < 0 or int(topk_idx.max()) >= N):
-            raise ValueError(
-                f"topk_idx branch indices must be in [0, {N}), got "
-                f"[{int(topk_idx.min())}, {int(topk_idx.max())}]"
-            )
+        B, N, L, D, top_k = _validate_sparse_topk_inputs(
+            proposals, gamma, scale, topk_idx, topk_weights, grad_out=grad_out
+        )
         num_tokens = B * L
-        block_d = triton.next_power_of_2(D)
-        grid = (triton.cdiv(min(num_tokens, num_sms), 1),)
         acc_dtype = torch.float64 if proposals.dtype == torch.float64 else torch.float32
-        tl_acc = tl.float64 if proposals.dtype == torch.float64 else tl.float32
-        eps_t = _get_moa_triton_const(eps, acc_dtype, proposals.device)
-
         p_c = proposals.contiguous()
         idx_c = topk_idx.contiguous()
         w_c = topk_weights.contiguous()
@@ -471,6 +556,17 @@ if HAS_TRITON:
         d_gamma = torch.zeros_like(gamma, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_scale = torch.zeros_like(scale, dtype=acc_dtype, memory_format=torch.contiguous_format)
         d_topk_w = torch.empty_like(w_c, memory_format=torch.contiguous_format)
+        if num_tokens == 0 or D == 0 or top_k == 0:
+            return (
+                d_proposals.to(p_c.dtype),
+                d_gamma.to(gamma.dtype),
+                d_scale.to(scale.dtype),
+                d_topk_w.zero_(),
+            )
+        block_d = triton.next_power_of_2(D)
+        grid = (triton.cdiv(min(num_tokens, num_sms), 1),)
+        tl_acc = tl.float64 if proposals.dtype == torch.float64 else tl.float32
+        eps_t = _get_moa_triton_const(eps, acc_dtype, proposals.device)
 
         _persistent_moa_norm_sparse_topk_bwd_kernel[grid](
             dout_c,

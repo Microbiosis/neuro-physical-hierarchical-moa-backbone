@@ -21,6 +21,7 @@ Fisher–Rao statistical manifold metric from Cayco-Gajic & Pellegrino
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -59,13 +60,13 @@ class MSADiagnosticConfig:
     dt_eps: float = 1e-5
 
     def __post_init__(self) -> None:
-        """Validate positive step sizes and non-negative ridge."""
-        if self.fd_eps <= 0.0:
-            raise ValueError("fd_eps must be strictly positive.")
-        if self.spd_ridge < 0.0:
-            raise ValueError("spd_ridge must be non-negative.")
-        if self.dt_eps <= 0.0:
-            raise ValueError("dt_eps must be strictly positive.")
+        """Validate finite positive step sizes and finite non-negative ridge."""
+        if not math.isfinite(self.fd_eps) or self.fd_eps <= 0.0:
+            raise ValueError("fd_eps must be finite and strictly positive.")
+        if not math.isfinite(self.spd_ridge) or self.spd_ridge < 0.0:
+            raise ValueError("spd_ridge must be finite and non-negative.")
+        if not math.isfinite(self.dt_eps) or self.dt_eps <= 0.0:
+            raise ValueError("dt_eps must be finite and strictly positive.")
 
 
 @dataclass
@@ -94,8 +95,8 @@ def pullback_metric_from_jacobian_np(
         Symmetric matrix ``G`` of shape ``(m, m)``.
 
     """
-    if ridge < 0.0:
-        raise ValueError("ridge must be non-negative.")
+    if not math.isfinite(ridge) or ridge < 0.0:
+        raise ValueError("ridge must be finite and non-negative.")
     j_arr = np.asarray(jacobian)
     if j_arr.ndim != 2:
         raise ValueError(f"Expected 2D Jacobian (N, m), got shape {j_arr.shape}.")
@@ -127,8 +128,8 @@ def numerical_jacobian_np(
         Jacobian array of shape ``(N, m)``.
 
     """
-    if eps <= 0.0:
-        raise ValueError("eps must be strictly positive.")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError("eps must be finite and strictly positive.")
     p = np.asarray(point, dtype=np.float64).reshape(-1)
     dim_m = p.shape[0]
     y0 = np.asarray(fn(p)).reshape(-1)
@@ -158,9 +159,10 @@ def input_time_pullback_metric_np(
     dyn_fn: Callable[[np.ndarray, float], np.ndarray],
     point: np.ndarray,
     time_t: float,
-    eps: float = 1e-5,
-    dt_eps: float = 1e-5,
-    ridge: float = 1e-9,
+    eps: float | None = None,
+    dt_eps: float | None = None,
+    ridge: float | None = None,
+    cfg: MSADiagnosticConfig | None = None,
 ) -> np.ndarray:
     """Compute ``(m+1) x (m+1)`` input-time pullback metric on ``M' = M x R_+``.
 
@@ -171,25 +173,38 @@ def input_time_pullback_metric_np(
         dyn_fn: Dynamical rollout mapping ``(p, t) -> state``.
         point: Spatial input coordinate ``p`` of shape ``(m,)``.
         time_t: Positive evaluation time ``t >= dt_eps``.
-        eps: Spatial finite-difference step.
-        dt_eps: Temporal finite-difference step.
-        ridge: Non-negative SPD ridge.
+        eps: Spatial finite-difference step (defaults to ``cfg.fd_eps`` or ``1e-5``).
+        dt_eps: Temporal finite-difference step (defaults to ``cfg.dt_eps`` or ``1e-5``).
+        ridge: Non-negative SPD ridge (defaults to ``cfg.spd_ridge`` or ``1e-9``).
+        cfg: Optional ``MSADiagnosticConfig`` supplying default tolerances.
 
     Returns:
         Symmetric ``(m + 1, m + 1)`` pullback metric matrix.
 
     """
-    if eps <= 0.0 or dt_eps <= 0.0:
-        raise ValueError("eps and dt_eps must be strictly positive.")
-    if time_t < dt_eps:
-        raise ValueError("time_t must be >= dt_eps for central time differences.")
+    eff_eps = (cfg.fd_eps if cfg is not None else 1e-5) if eps is None else float(eps)
+    eff_dt_eps = (
+        (cfg.dt_eps if cfg is not None else 1e-5) if dt_eps is None else float(dt_eps)
+    )
+    eff_ridge = (
+        (cfg.spd_ridge if cfg is not None else 1e-9) if ridge is None else float(ridge)
+    )
+    if (
+        not math.isfinite(eff_eps)
+        or eff_eps <= 0.0
+        or not math.isfinite(eff_dt_eps)
+        or eff_dt_eps <= 0.0
+    ):
+        raise ValueError("eps and dt_eps must be finite and strictly positive.")
+    if not math.isfinite(time_t) or time_t < eff_dt_eps:
+        raise ValueError("time_t must be finite and >= dt_eps for central time differences.")
     p = np.asarray(point, dtype=np.float64).reshape(-1)
-    j_space = numerical_jacobian_np(lambda x: dyn_fn(x, time_t), p, eps=eps)
-    y_plus = np.asarray(dyn_fn(p, time_t + dt_eps)).reshape(-1, 1)
-    y_minus = np.asarray(dyn_fn(p, time_t - dt_eps)).reshape(-1, 1)
-    j_time = (y_plus - y_minus) / (2.0 * dt_eps)
+    j_space = numerical_jacobian_np(lambda x: dyn_fn(x, time_t), p, eps=eff_eps)
+    y_plus = np.asarray(dyn_fn(p, time_t + eff_dt_eps)).reshape(-1, 1)
+    y_minus = np.asarray(dyn_fn(p, time_t - eff_dt_eps)).reshape(-1, 1)
+    j_time = (y_plus - y_minus) / (2.0 * eff_dt_eps)
     j_full = np.concatenate([j_space, j_time], axis=1)
-    return pullback_metric_from_jacobian_np(j_full, ridge=ridge)
+    return pullback_metric_from_jacobian_np(j_full, ridge=eff_ridge)
 
 
 def graph_input_time_pullback_metric_np(
@@ -197,8 +212,9 @@ def graph_input_time_pullback_metric_np(
     point: np.ndarray,
     time_t: float,
     time_anchor_alpha: float = 1.0,
-    eps: float = 1e-5,
-    dt_eps: float = 1e-5,
+    eps: float | None = None,
+    dt_eps: float | None = None,
+    cfg: MSADiagnosticConfig | None = None,
 ) -> np.ndarray:
     """Compute zero-ridge graph-embedded input-time pullback metric.
 
@@ -212,24 +228,34 @@ def graph_input_time_pullback_metric_np(
         point: Spatial input coordinate ``p`` of shape ``(m,)``.
         time_t: Positive evaluation time ``t >= dt_eps``.
         time_anchor_alpha: Strictly positive time-anchor scale ``alpha > 0``.
-        eps: Spatial finite-difference step.
-        dt_eps: Temporal finite-difference step.
+        eps: Spatial finite-difference step (defaults to ``cfg.fd_eps`` or ``1e-5``).
+        dt_eps: Temporal finite-difference step (defaults to ``cfg.dt_eps`` or ``1e-5``).
+        cfg: Optional ``MSADiagnosticConfig`` supplying default step sizes.
 
     Returns:
         Zero-ridge symmetric ``(m + 1, m + 1)`` SPD pullback metric matrix.
 
     """
-    if time_anchor_alpha <= 0.0:
-        raise ValueError("time_anchor_alpha must be strictly positive.")
-    if eps <= 0.0 or dt_eps <= 0.0:
-        raise ValueError("eps and dt_eps must be strictly positive.")
-    if time_t < dt_eps:
-        raise ValueError("time_t must be >= dt_eps for central time differences.")
+    eff_eps = (cfg.fd_eps if cfg is not None else 1e-5) if eps is None else float(eps)
+    eff_dt_eps = (
+        (cfg.dt_eps if cfg is not None else 1e-5) if dt_eps is None else float(dt_eps)
+    )
+    if not math.isfinite(time_anchor_alpha) or time_anchor_alpha <= 0.0:
+        raise ValueError("time_anchor_alpha must be finite and strictly positive.")
+    if (
+        not math.isfinite(eff_eps)
+        or eff_eps <= 0.0
+        or not math.isfinite(eff_dt_eps)
+        or eff_dt_eps <= 0.0
+    ):
+        raise ValueError("eps and dt_eps must be finite and strictly positive.")
+    if not math.isfinite(time_t) or time_t < eff_dt_eps:
+        raise ValueError("time_t must be finite and >= dt_eps for central time differences.")
     p = np.asarray(point, dtype=np.float64).reshape(-1)
-    j_space = numerical_jacobian_np(lambda x: dyn_fn(x, time_t), p, eps=eps)
-    y_plus = np.asarray(dyn_fn(p, time_t + dt_eps)).reshape(-1, 1)
-    y_minus = np.asarray(dyn_fn(p, time_t - dt_eps)).reshape(-1, 1)
-    j_time = (y_plus - y_minus) / (2.0 * dt_eps)
+    j_space = numerical_jacobian_np(lambda x: dyn_fn(x, time_t), p, eps=eff_eps)
+    y_plus = np.asarray(dyn_fn(p, time_t + eff_dt_eps)).reshape(-1, 1)
+    y_minus = np.asarray(dyn_fn(p, time_t - eff_dt_eps)).reshape(-1, 1)
+    j_time = (y_plus - y_minus) / (2.0 * eff_dt_eps)
     dim_m = j_space.shape[1]
     top = np.concatenate([j_space, j_time], axis=1)
     bottom = np.zeros((1, dim_m + 1), dtype=top.dtype)
@@ -256,8 +282,8 @@ def spectral_ratio_distance_np(
         Tuple ``(d_sr, lambda_min, lambda_max)``.
 
     """
-    if ridge < 0.0:
-        raise ValueError("ridge must be non-negative.")
+    if not math.isfinite(ridge) or ridge < 0.0:
+        raise ValueError("ridge must be finite and non-negative.")
     g1 = np.asarray(metric_g1, dtype=np.float64)
     g2 = np.asarray(metric_g2, dtype=np.float64)
     if g1.ndim != 2 or g1.shape != g2.shape or g1.shape[0] != g1.shape[1]:
@@ -305,8 +331,8 @@ def common_subspace_spectral_ratio_np(
         Tuple ``(d_sr, common_rank, rank_mismatch)``.
 
     """
-    if rank_tol <= 0.0:
-        raise ValueError("rank_tol must be strictly positive.")
+    if not math.isfinite(rank_tol) or rank_tol <= 0.0:
+        raise ValueError("rank_tol must be finite and strictly positive.")
     g1 = np.asarray(metric_g1, dtype=np.float64)
     g2 = np.asarray(metric_g2, dtype=np.float64)
     if g1.ndim != 2 or g1.shape != g2.shape or g1.shape[0] != g1.shape[1]:
@@ -345,8 +371,7 @@ def common_subspace_spectral_ratio_np(
     a1 = whitener.T @ g1 @ whitener
     a1 = 0.5 * (a1 + a1.T)
     mu = np.linalg.eigvalsh(a1)
-    pencil_tol = max(rank_tol, 1e-10)
-    shared_mask = (mu > pencil_tol) & (mu < 1.0 - pencil_tol)
+    shared_mask = (mu > rank_tol) & (mu < 1.0 - rank_tol)
     if not np.any(shared_mask):
         raise ValueError("Metrics share no common non-degenerate support subspace.")
     shared_mu = mu[shared_mask]
@@ -390,8 +415,12 @@ def snn_bernoulli_fisher_rao_metric_np(
         Symmetric ``(m, m)`` Fisher–Rao information matrix ``G_FR``.
 
     """
-    if eps <= 0.0 or not (0.0 < prob_clip < 0.5):
-        raise ValueError("eps must be positive and prob_clip must lie in (0, 0.5).")
+    if (
+        not math.isfinite(eps)
+        or eps <= 0.0
+        or not (math.isfinite(prob_clip) and 0.0 < prob_clip < 0.5)
+    ):
+        raise ValueError("eps must be finite positive and prob_clip must lie in (0, 0.5).")
     p = np.asarray(point, dtype=np.float64).reshape(-1)
     q = np.asarray(prob_fn(p), dtype=np.float64).reshape(-1)
     q_safe = np.clip(q, prob_clip, 1.0 - prob_clip)
@@ -399,6 +428,25 @@ def snn_bernoulli_fisher_rao_metric_np(
     inv_var = 1.0 / (q_safe * (1.0 - q_safe))
     fisher = (jac_p.T * inv_var[None, :]) @ jac_p
     return 0.5 * (fisher + fisher.T)
+
+
+def _normalize_msa_weights_np(
+    weights: np.ndarray | None, num_pts: int
+) -> np.ndarray:
+    """Validate and normalize non-negative weights via max-scaling to avoid overflow."""
+    if weights is None:
+        return np.full(num_pts, 1.0 / num_pts, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if w.shape[0] != num_pts or not np.isfinite(w).all() or np.any(w < 0.0):
+        raise ValueError("weights must be finite, non-negative with positive sum.")
+    w_max = float(np.max(w))
+    if not math.isfinite(w_max) or w_max <= 0.0:
+        raise ValueError("weights must be finite, non-negative with positive sum.")
+    w_scaled = w / w_max
+    total = float(np.sum(w_scaled))
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError("weights must be finite, non-negative with positive sum.")
+    return w_scaled / total
 
 
 def snn_fisher_rao_msa_np(
@@ -425,18 +473,7 @@ def snn_fisher_rao_msa_np(
     if pts.ndim != 2 or pts.shape[0] == 0:
         raise ValueError("points must be a non-empty 2D array of shape (K, m).")
     num_pts = pts.shape[0]
-    if weights is None:
-        w = np.full(num_pts, 1.0 / num_pts, dtype=np.float64)
-    else:
-        w = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if (
-            w.shape[0] != num_pts
-            or not np.isfinite(w).all()
-            or np.any(w < 0.0)
-            or float(np.sum(w)) <= 0.0
-        ):
-            raise ValueError("weights must be finite, non-negative with positive sum.")
-        w = w / float(np.sum(w))
+    w = _normalize_msa_weights_np(weights, num_pts)
 
     dists = np.empty(num_pts, dtype=np.float64)
     ratios = np.empty(num_pts, dtype=np.float64)
@@ -484,18 +521,7 @@ def metric_similarity_analysis_np(
     if pts.ndim != 2 or pts.shape[0] == 0:
         raise ValueError("points must be a non-empty 2D array of shape (K, m).")
     num_pts = pts.shape[0]
-    if weights is None:
-        w = np.full(num_pts, 1.0 / num_pts, dtype=np.float64)
-    else:
-        w = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if (
-            w.shape[0] != num_pts
-            or not np.isfinite(w).all()
-            or np.any(w < 0.0)
-            or float(np.sum(w)) <= 0.0
-        ):
-            raise ValueError("weights must be finite, non-negative with positive sum.")
-        w = w / float(np.sum(w))
+    w = _normalize_msa_weights_np(weights, num_pts)
 
     dists = np.empty(num_pts, dtype=np.float64)
     ratios = np.empty(num_pts, dtype=np.float64)
@@ -549,9 +575,16 @@ def compare_snn_lnn_geometry_np(
         Dictionary of MSA distances and similarities across regimes.
 
     """
-    if tau_uniform <= 0.0 or dt <= 0.0:
-        raise ValueError("tau_uniform and dt must be strictly positive.")
+    if (
+        not math.isfinite(tau_uniform)
+        or tau_uniform <= 0.0
+        or not math.isfinite(dt)
+        or dt <= 0.0
+    ):
+        raise ValueError("tau_uniform and dt must be finite and strictly positive.")
     conf = cfg or MSADiagnosticConfig(spd_ridge=0.0)
+    if dt < conf.dt_eps:
+        raise ValueError("dt must be >= cfg.dt_eps for input-time central differences.")
     dim = points.shape[1]
     tau_u = np.full(dim, tau_uniform, dtype=np.float64)
     tau_a = np.asarray(tau_aniso, dtype=np.float64)
@@ -611,11 +644,41 @@ def compare_snn_lnn_geometry_np(
         points,
         cfg=conf,
     )
+
+    def _pure_lnn_dyn(x: np.ndarray, t: float) -> np.ndarray:
+        u_b = box_radius * np.tanh(x)
+        f_c = np.logaddexp(0.0, u_b @ w_cond)
+        pot = box_radius * np.tanh(u_b @ w_pot)
+        return liquid_exact_step_np(x, tau_a, f_c, pot, dt=t)
+
+    def _soft_event_hybrid_dyn(x: np.ndarray, t: float) -> np.ndarray:
+        u_b = box_radius * np.tanh(x)
+        f_c = np.logaddexp(0.0, u_b @ w_cond)
+        pot = box_radius * np.tanh(u_b @ w_pot)
+        margin = u_b - 0.5 * box_radius
+        gate = 0.5 * (1.0 + (6.0 * margin) / (1.0 + 6.0 * np.abs(margin)))
+        return event_triggered_lnn_step_np(x, tau_a, f_c, pot, dt=t, gate=gate)
+
+    pts = np.asarray(points, dtype=np.float64)
+    it_dists = [
+        spectral_ratio_distance_np(
+            graph_input_time_pullback_metric_np(
+                _pure_lnn_dyn, pts[idx], time_t=dt, cfg=conf
+            ),
+            graph_input_time_pullback_metric_np(
+                _soft_event_hybrid_dyn, pts[idx], time_t=dt, cfg=conf
+            ),
+            ridge=0.0,
+        )[0]
+        for idx in range(pts.shape[0])
+    ]
+    it_dist = float(np.mean(it_dists))
     return {
         "silent_uniform_msa_dist": res_unif.msa_distance,
         "silent_aniso_msa_dist": res_aniso.msa_distance,
         "lnn_vs_hybrid_msa_dist": res_hybrid.msa_distance,
         "lnn_vs_hybrid_msa_sim": res_hybrid.msa_similarity,
+        "lnn_vs_hybrid_input_time_msa_dist": it_dist,
     }
 
 
@@ -627,8 +690,8 @@ if HAS_TORCH:
         def __init__(self, spd_ridge: float = 0.0) -> None:
             """Initialize optional SPD ridge stabilization (default 0.0)."""
             super().__init__()
-            if spd_ridge < 0.0:
-                raise ValueError("spd_ridge must be non-negative.")
+            if not math.isfinite(spd_ridge) or spd_ridge < 0.0:
+                raise ValueError("spd_ridge must be finite and non-negative.")
             self.spd_ridge = spd_ridge
 
         def pullback_metric(
@@ -667,8 +730,20 @@ if HAS_TORCH:
                 raise ValueError("points must be a non-empty 2D array of shape (K, m).")
             dists: list[float] = []
             for idx in range(points.shape[0]):
-                g1 = self.pullback_metric(fn1, points[idx]).detach().cpu().numpy()
-                g2 = self.pullback_metric(fn2, points[idx]).detach().cpu().numpy()
+                g1 = (
+                    self.pullback_metric(fn1, points[idx])
+                    .detach()
+                    .to(dtype=torch.float64)
+                    .cpu()
+                    .numpy()
+                )
+                g2 = (
+                    self.pullback_metric(fn2, points[idx])
+                    .detach()
+                    .to(dtype=torch.float64)
+                    .cpu()
+                    .numpy()
+                )
                 d_sr, _, _ = spectral_ratio_distance_np(g1, g2, ridge=0.0)
                 dists.append(d_sr)
             mean_d = float(np.mean(dists))

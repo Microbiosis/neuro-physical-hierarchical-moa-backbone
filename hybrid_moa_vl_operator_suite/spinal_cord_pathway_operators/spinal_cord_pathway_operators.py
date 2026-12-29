@@ -104,6 +104,8 @@ class SpinalCPGReflexODEConfig:
             self.num_pools = max(1, self.d_model // 2)
         if self.num_pools <= 0 or self.dt_step <= 0.0:
             raise ValueError("num_pools and dt_step must be positive.")
+        if not math.isfinite(self.phi_beta) or self.phi_beta <= 0.0:
+            raise ValueError(f"phi_beta must be finite and positive, got {self.phi_beta!r}.")
 
 
 # ==============================================================================
@@ -1266,6 +1268,8 @@ if HAS_TORCH:
         disable_cpg: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact differentiable PyTorch reference for 2nd-order ETD2-RK 5-State Spinal CPG+Renshaw ODE."""
+        if not math.isfinite(phi_beta) or phi_beta <= 0.0:
+            raise ValueError(f"phi_beta must be finite and positive, got {phi_beta!r}.")
         orig_dtype = iaf.dtype
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
         iaf_a, iae_a = iaf.to(acc_dtype), iae.to(acc_dtype)
@@ -1375,6 +1379,8 @@ if HAS_TORCH:
             phi_beta: float,
             disable_cpg: bool,
         ):
+            if not math.isfinite(phi_beta) or phi_beta <= 0.0:
+                raise ValueError(f"phi_beta must be finite and positive, got {phi_beta!r}.")
             iaf = iaf.contiguous()
             iae = iae.contiguous()
             icf = icf.contiguous()
@@ -1527,6 +1533,8 @@ if HAS_TORCH:
             self.num_pools = int(config.num_pools)
             self.dt_step = float(config.dt_step)
             self.beta_desc = float(config.beta_desc)
+            if not math.isfinite(config.phi_beta) or config.phi_beta <= 0.0:
+                raise ValueError(f"phi_beta must be finite and positive, got {config.phi_beta!r}.")
             self.phi_beta = float(config.phi_beta)
             self.disable_cpg = bool(config.disable_reciprocal_adaptation)
 
@@ -1584,6 +1592,8 @@ if HAS_TORCH:
         ) -> Tuple[torch.Tensor, Dict[str, float]]:
             if x.ndim != 3 or x.shape[-1] != self.d_model:
                 raise ValueError("x must have shape [B, L, d_model].")
+            if not math.isfinite(self.phi_beta) or self.phi_beta <= 0.0:
+                raise ValueError(f"phi_beta must be finite and positive, got {self.phi_beta!r}.")
             iaf, iae, icf, ice, idesc = self.in_proj(x).chunk(5, dim=-1)
             uf, ue, vf, ve, rc = self.evolve_spinal_ode(
                 iaf, iae, icf, ice, idesc, use_triton=use_triton

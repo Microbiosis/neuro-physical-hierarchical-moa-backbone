@@ -102,13 +102,19 @@ def check(name, fn):
         traceback.print_exc(limit=2)
 
 
+def _isolated_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+
+
 def has_torch() -> bool:
     try:
         import torch  # noqa: F401
 
         return True
-    except Exception:  # noqa: BLE001
-        return False
+    except ModuleNotFoundError as exc:
+        if exc.name == "torch":
+            return False
+        raise
 
 
 def kernels():
@@ -121,12 +127,13 @@ def kernels():
 # --------------------------------------------------------------------------- #
 def test_imports():
     pkg = importlib.import_module(PKG)
-    assert pkg.__all__, "package exports nothing"
+    _require(bool(pkg.__all__), "package exports nothing")
     pkg_dir = os.path.abspath(os.path.dirname(pkg.__file__))
     norm_sys_path = [os.path.abspath(p) for p in sys.path if p]
-    assert pkg_dir not in norm_sys_path, f"package polluted sys.path with {pkg_dir}"
-    assert hasattr(pkg, "ViralHostOperator") and hasattr(pkg, "Edge"), (
-        "ViralHostOperator/Edge not exported on package"
+    _require(pkg_dir not in norm_sys_path, f"package polluted sys.path with {pkg_dir}")
+    _require(
+        hasattr(pkg, "ViralHostOperator") and hasattr(pkg, "Edge"),
+        "ViralHostOperator/Edge not exported on package",
     )
     for sc_sym in (
         "SpinChiralityConfig",
@@ -140,8 +147,8 @@ def test_imports():
         "LLMHierarchyConfig",
         "triton_rmsnorm_forward",
     ):
-        assert hasattr(pkg, sc_sym), f"{sc_sym} not exported on package"
-    assert "main" not in pkg.__all__, "CLI entry 'main' leaked into package __all__"
+        _require(hasattr(pkg, sc_sym), f"{sc_sym} not exported on package")
+    _require("main" not in pkg.__all__, "CLI entry 'main' leaked into package __all__")
     bad = []
     for name in SUBMODULES:
         try:
@@ -164,7 +171,7 @@ def test_imports():
         "spin_chirality.ks_photon_mass",
         "spin_chirality.ks_omega",
     ):
-        assert not hasattr(pkg, legacy), f"legacy flat attribute leaked on package: {legacy}"
+        _require(not hasattr(pkg, legacy), f"legacy flat attribute leaked on package: {legacy}")
         try:
             importlib.import_module(f"{PKG}.{legacy}")
         except ModuleNotFoundError:
@@ -178,7 +185,25 @@ def test_imports():
 
 def _validate_self_check_result(name, result):
     if not isinstance(result, dict) or not result:
-        raise ValueError(f"{name} self-check returned no result.")
+        raise ValueError(f"{name} self-check returned empty result.")
+    error_keys = [
+        k for k in result
+        if not k.startswith("skipped") and not k.endswith("_magnitude")
+    ]
+    if not error_keys:
+        raise ValueError(
+            f"{name} self-check returned no effective error metrics (keys={sorted(result)})."
+        )
+    for key in error_keys:
+        value = result[key]
+        if isinstance(value, bool):
+            raise ValueError(f"{name} metric {key} must be numeric, got bool.")
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} metric {key} is not numeric: {value!r}") from exc
+        if not math.isfinite(numeric):
+            raise ValueError(f"{name} metric {key} is not finite: {value!r}")
 
 
 def _require(condition, message):
@@ -279,8 +304,9 @@ def test_module_isolation():
                         shutil.copy(src, sc_dst)
                 imp_stmt = "import " + ", ".join(fam)
                 r = subprocess.run(
-                    [sys.executable, "-c", imp_stmt],
+                    [sys.executable, "-B", "-c", imp_stmt],
                     cwd=td, capture_output=True, text=True, timeout=180,
+                    env=_isolated_env(),
                 )
                 if r.returncode != 0:
                     tail = r.stderr.strip().splitlines()[-1] if r.stderr else "fail"
@@ -292,8 +318,9 @@ def test_module_isolation():
                 if os.path.exists(src):
                     shutil.copy(src, td)
             r = subprocess.run(
-                [sys.executable, "-c", f"import {stem}"],
+                [sys.executable, "-B", "-c", f"import {stem}"],
                 cwd=td, capture_output=True, text=True, timeout=180,
+                env=_isolated_env(),
             )
             if r.returncode != 0:
                 tail = r.stderr.strip().splitlines()[-1] if r.stderr else "fail"
@@ -318,7 +345,7 @@ def test_numpy_rmsnorm():
     _require(err < 1e-12, f"forward mismatch {err}")
 
     dx, dgamma = k.branch_rmsnorm_backward(np.ones_like(out), x, gamma, inv_rms)
-    assert dx.shape == x.shape and dgamma.shape == gamma.shape
+    _require(dx.shape == x.shape and dgamma.shape == gamma.shape, "rmsnorm grad shape mismatch")
 
     eps = 1e-6
     worst = 0.0
@@ -343,7 +370,7 @@ def test_numpy_cross_modal_anchor_co_attention():
     anchors = rng.standard_normal((R, D))
 
     c_align, cache = k.cross_modal_anchor_co_attention_forward(v, t, anchors)
-    assert c_align.shape == (B, L, D), f"c_align {c_align.shape}"
+    _require(c_align.shape == (B, L, D), f"c_align {c_align.shape}")
 
     # 独立参考：pool 到 R 个锚点，再广播回每个 token
     scale = 1.0 / math.sqrt(D)
@@ -351,20 +378,20 @@ def test_numpy_cross_modal_anchor_co_attention():
     sp = np.einsum("rd,bld->brl", anchors, joint) * scale
     ap = np.exp(sp - sp.max(-1, keepdims=True))
     ap = ap / ap.sum(-1, keepdims=True)                       # [B, R, L]
-    assert np.allclose(ap.sum(axis=-1), 1.0, atol=1e-12), "pool attention must normalise over L"
+    _require(np.allclose(ap.sum(axis=-1), 1.0, atol=1e-12), "pool attention must normalise over L")
     z = np.einsum("brl,bld->brd", ap, v)                      # [B, R, D]
     sb = np.einsum("bld,brd->blr", t, z) * scale
     ab = np.exp(sb - sb.max(-1, keepdims=True))
     ab = ab / ab.sum(-1, keepdims=True)                       # [B, L, R]
-    assert np.allclose(ab.sum(axis=-1), 1.0, atol=1e-12), "broadcast attention must normalise over R"
+    _require(np.allclose(ab.sum(axis=-1), 1.0, atol=1e-12), "broadcast attention must normalise over R")
     ref = np.einsum("blr,brd->bld", ab, z)
     err = float(np.max(np.abs(c_align - ref)))
-    assert err < 1e-12, f"anchor co-attention mismatch {err}"
+    _require(err < 1e-12, f"anchor co-attention mismatch {err}")
 
     # 零距离衰减：序列两端的 token 拿到的锚点上下文分布应无系统性衰减
     head = np.linalg.norm(c_align[:, :2], axis=-1).mean()
     tail = np.linalg.norm(c_align[:, -2:], axis=-1).mean()
-    assert 0.5 < head / tail < 2.0, f"距离衰减异常 head/tail={head / tail:.3f}"
+    _require(0.5 < head / tail < 2.0, f"距离衰减异常 head/tail={head / tail:.3f}")
     return f"err={err:.1e}, 两端上下文比 head/tail={head / tail:.3f}"
 
 
@@ -383,7 +410,7 @@ def test_numpy_vl_bilinear_fusion():
     lam = 0.35
 
     out, cache = k.cross_modal_vl_bilinear_fusion_forward(v, t, c_align, av, at, bb, lam)
-    assert out.shape == (B, L, D) and np.isfinite(out).all()
+    _require(out.shape == (B, L, D) and bool(np.isfinite(out).all()), "bilinear fusion output invalid")
 
     # 公式复算
     g = 1.0 / (1.0 + np.exp(-np.clip(av * v + at * t, -500, 500)))
@@ -392,25 +419,25 @@ def test_numpy_vl_bilinear_fusion():
     inv_norm = 1.0 / np.sqrt(1.0 + lam * (v ** 2 + t ** 2))
     ref = y_interp + bb * b_num * inv_norm
     err = float(np.max(np.abs(out - ref)))
-    assert err < 1e-12, f"bilinear fusion mismatch {err}"
+    _require(err < 1e-12, f"bilinear fusion mismatch {err}")
 
     # 边界 1：beta=0 → 纯门控插值
     out_b0, _ = k.cross_modal_vl_bilinear_fusion_forward(v, t, c_align, av, at, np.zeros(D), lam)
-    assert float(np.max(np.abs(out_b0 - y_interp))) < 1e-12, "beta=0 时应退化为门控插值"
+    _require(float(np.max(np.abs(out_b0 - y_interp))) < 1e-12, "beta=0 时应退化为门控插值")
 
     # 边界 2：alpha 拉到 ±500 → 门应几乎二值化（混合区 < 1%），且仍满足闭式解
     out_v, _ = k.cross_modal_vl_bilinear_fusion_forward(
         v, t, c_align, np.full(D, 500.0), np.full(D, -500.0), bb, lam)
     g_sat = 1.0 / (1.0 + np.exp(-np.clip(500.0 * v - 500.0 * t, -500, 500)))
     mixed = float(np.mean((g_sat > 0.01) & (g_sat < 0.99)))
-    assert mixed < 0.01, f"饱和门下仍有 {mixed:.1%} 的混合区"
+    _require(mixed < 0.01, f"饱和门下仍有 {mixed:.1%} 的混合区")
     expected = g_sat * v + (1 - g_sat) * t + bb * b_num * inv_norm
     err_sat = float(np.max(np.abs(out_v - expected)))
-    assert err_sat < 1e-12, f"饱和门闭式解不符 {err_sat}"
+    _require(err_sat < 1e-12, f"饱和门闭式解不符 {err_sat}")
 
     # 反向：梯度字典 + 对 v_vis 做有限差分抽查
     grads = k.cross_modal_vl_bilinear_fusion_backward(np.ones_like(out), cache)
-    assert isinstance(grads, dict) and grads, "backward returned nothing"
+    _require(isinstance(grads, dict) and bool(grads), "backward returned nothing")
     dv = None
     for key in ("d_vvis", "dv_vis", "grad_v_vis"):
         if key in grads:
@@ -418,7 +445,7 @@ def test_numpy_vl_bilinear_fusion():
             break
     if dv is None:
         raise AssertionError(f"backward 缺少 v_vis 梯度，键：{list(grads)}")
-    assert dv.shape == v.shape
+    _require(dv.shape == v.shape, f"dv shape mismatch {dv.shape} vs {v.shape}")
     eps = 1e-6
     i = (0, 3, 7)
     vp, vm = v.copy(), v.copy()
@@ -427,7 +454,7 @@ def test_numpy_vl_bilinear_fusion():
     num = (k.cross_modal_vl_bilinear_fusion_forward(vp, t, c_align, av, at, bb, lam)[0].sum()
            - k.cross_modal_vl_bilinear_fusion_forward(vm, t, c_align, av, at, bb, lam)[0].sum()) / (2 * eps)
     rel = abs(num - float(dv[i])) / max(1.0, abs(num))
-    assert rel < 1e-4, f"dv_vis 梯度偏差 {rel:.2e}"
+    _require(rel < 1e-4, f"dv_vis 梯度偏差 {rel:.2e}")
     return f"fwd err={err:.1e}, 边界退化 ok, dv_vis 相对偏差={rel:.1e}"
 
 
@@ -438,17 +465,17 @@ def test_numpy_attention_mask():
         seq_len=32, n_heads=6, window_size=4, num_sinks=2, dilation=2)
     mask = np.asarray(mask)
     # v8 起返回 [n_heads, L, L]（不再带前导 batch 维）
-    assert mask.shape == (6, 32, 32), f"mask shape {mask.shape}"
-    assert mask.dtype == bool, f"mask dtype {mask.dtype}"
+    _require(mask.shape == (6, 32, 32), f"mask shape {mask.shape}")
+    _require(mask.dtype == bool, f"mask dtype {mask.dtype}")
     tril = np.tril(np.ones((32, 32), dtype=bool))
     for h in range(6):
-        assert np.all(mask[h] <= tril), f"head {h} violates causality"
+        _require(bool(np.all(mask[h] <= tril)), f"head {h} violates causality")
     dens = mask.reshape(6, -1).mean(axis=1)
     full_causal = 32 * 33 / 2 / (32 * 32)
-    assert dens.max() > full_causal - 1e-6, f"没有 full-causal 头（最大 {dens.max():.3f}）"
-    assert dens.min() < 0.2, f"没有稀疏头（最小 {dens.min():.3f}）"
-    assert len(set(np.round(dens, 6))) >= 2, "逐头掩码没有区分度"
-    assert "overall_moa_density" in stats, f"stats keys {list(stats)}"
+    _require(dens.max() > full_causal - 1e-6, f"没有 full-causal 头（最大 {dens.max():.3f}）")
+    _require(dens.min() < 0.2, f"没有稀疏头（最小 {dens.min():.3f}）")
+    _require(len(set(np.round(dens, 6))) >= 2, "逐头掩码没有区分度")
+    _require("overall_moa_density" in stats, f"stats keys {list(stats)}")
     return (f"per-head densities {[round(float(d), 3) for d in dens]} "
             f"(full-causal={full_causal:.3f}), overall={stats['overall_moa_density']:.3f}")
 
@@ -463,9 +490,9 @@ def test_numpy_router():
     w_rk = rng.standard_normal((D, E)) * 0.1
 
     out, aux, f_i = k.sparse_topk_router_forward(x, proposals, w_rq, w_rk, top_k=2)
-    assert out.shape == (B, L, D) and np.isfinite(out).all()
-    assert np.shape(f_i) == (N,), f"load stats {np.shape(f_i)}"
-    assert math.isfinite(aux)
+    _require(out.shape == (B, L, D) and bool(np.isfinite(out).all()), "router output invalid")
+    _require(np.shape(f_i) == (N,), f"load stats {np.shape(f_i)}")
+    _require(math.isfinite(aux), f"router aux not finite: {aux}")
     return f"aux={aux:.4f}, 负载统计 shape={np.shape(f_i)}"
 
 
@@ -480,11 +507,11 @@ def test_torch_vl_fusion():
     op = mo.CrossModalVisionLanguageFusionSubOp(d_model=64, num_anchors=8)
     x = torch.randn(2, 12, 64, requires_grad=True)
     out = op(x)
-    assert out.shape == x.shape, f"VL fusion out {tuple(out.shape)}"
-    assert torch.isfinite(out).all()
+    _require(out.shape == x.shape, f"VL fusion out {tuple(out.shape)}")
+    _require(bool(torch.isfinite(out).all()), "VL fusion output not finite")
     out.float().pow(2).mean().backward()
     gnorm = float(x.grad.norm())
-    assert gnorm > 0.0, "no gradient reached the input"
+    _require(math.isfinite(gnorm) and gnorm > 0.0, "no gradient reached the input")
     n = sum(p.numel() for p in op.parameters())
     return f"[B,L,D]={tuple(out.shape)}, {n / 1e3:.1f}K params, |grad|={gnorm:.4f}"
 
@@ -501,21 +528,21 @@ def test_torch_moa_stack():
 
     prop = mo.HeterogeneousProposerOp(cfg)
     out = prop(x)
-    assert out.shape == (2, cfg.num_proposers, 12, cfg.d_model), f"proposer out {tuple(out.shape)}"
+    _require(out.shape == (2, cfg.num_proposers, 12, cfg.d_model), f"proposer out {tuple(out.shape)}")
     out.float().pow(2).mean().backward()
 
     attn_out, density = mo.MixtureOfAttentionOp(cfg)(x)
-    assert attn_out.shape == x.shape and torch.isfinite(attn_out).all()
-    assert 0.0 <= float(density) <= 1.0, f"density {density} out of range"
+    _require(attn_out.shape == x.shape and bool(torch.isfinite(attn_out).all()), "MoA attn output invalid")
+    _require(0.0 <= float(density) <= 1.0, f"density {density} out of range")
 
     for mode in ("cross_attention", "sparse_router"):
         cfg_m = mo.MoAOperatorConfig(d_model=64, n_heads=4, num_proposers=4,
                                      top_k_proposers=2, d_ffn=128,
                                      num_cross_modal_anchors=8, aggregator_mode=mode)
         synth, aux, metrics = mo.CrossProposalAggregatorOp(cfg_m)(x, proposals)
-        assert synth.shape == x.shape, f"{mode} synth {tuple(synth.shape)}"
-        assert torch.isfinite(synth).all()
-        assert isinstance(metrics, dict) and metrics, f"{mode} returned no metrics"
+        _require(synth.shape == x.shape, f"{mode} synth {tuple(synth.shape)}")
+        _require(bool(torch.isfinite(synth).all()), f"{mode} synth not finite")
+        _require(isinstance(metrics, dict) and bool(metrics), f"{mode} returned no metrics")
     return f"proposer [B,N,L,D] ok, MoA density={float(density):.3f}, 2 aggregator modes ok"
 
 
@@ -543,10 +570,10 @@ def test_new_domain_ops():
         op = op_cls(cfg_cls(**kw))
         xin = x.clone().requires_grad_(True)
         out, diag = op(xin)
-        assert out.shape == x.shape and torch.isfinite(out).all(), f"{name} 输出异常"
+        _require(out.shape == x.shape and bool(torch.isfinite(out).all()), f"{name} 输出异常")
         out.float().pow(2).mean().backward()
-        assert float(xin.grad.norm()) > 0.0, f"{name} 无梯度"
-        assert isinstance(diag, dict) and diag, f"{name} 无诊断"
+        _require(xin.grad is not None and bool(torch.isfinite(xin.grad).all()) and float(xin.grad.norm()) > 0.0, f"{name} 无梯度")
+        _require(isinstance(diag, dict) and bool(diag), f"{name} 无诊断")
         n = sum(p.numel() for p in op.parameters())
         print(f"        · {name}: {n / 1e3:.1f}K params, diag keys={sorted(diag)[:4]}")
     return "sleep + vacuum_zpe + cpu_gpu_bootstrap + quantum_resource 前向/反向/诊断 ok"
@@ -562,9 +589,9 @@ def test_upstream_dissociative_suite():
         dt.run_dissociative_trauma_verification_suite()
     out = buf.getvalue()
     n_pass = out.count("[PASS")
-    assert "FAIL" not in out, "上游验证套件出现 FAIL"
-    assert n_pass >= 7, f"只看到 {n_pass} 个 PASS（预期 ≥7）"
-    assert "Bounded" in out, "缺少极端冲击有界性检查"
+    _require("FAIL" not in out, "上游验证套件出现 FAIL")
+    _require(n_pass >= 7, f"只看到 {n_pass} 个 PASS（预期 ≥7）")
+    _require("Bounded" in out, "缺少极端冲击有界性检查")
     return f"上游套件 {n_pass} 项 PASS，冲击输出有界"
 
 
@@ -580,9 +607,9 @@ def test_domain_ops():
         ("neuro", nn_mod.NonlinearDendriticNeuroOp(nn_mod.NeuroNonlinearConfig(d_model=64, n_heads=4))),
     ]:
         out, diag = op(x)
-        assert out.shape == x.shape, f"{name} out {tuple(out.shape)}"
-        assert torch.isfinite(out).all(), f"{name} output not finite"
-        assert isinstance(diag, dict) and diag, f"{name} returned no diagnostics"
+        _require(out.shape == x.shape, f"{name} out {tuple(out.shape)}")
+        _require(bool(torch.isfinite(out).all()), f"{name} output not finite")
+        _require(isinstance(diag, dict) and bool(diag), f"{name} returned no diagnostics")
     return "quantum_tidal + neuro forward ok, both return (out, diagnostics)"
 
 
@@ -603,9 +630,9 @@ def test_first_principles_domain_blocks():
     x2 = torch.randn(4, D, requires_grad=True)
     w2 = torch.randn(4, D)
     y2 = ws(x2)
-    assert y2.shape == (4, D) and torch.isfinite(y2).all(), "WakeSleepConsolidationOp 输出异常"
+    _require(y2.shape == (4, D) and bool(torch.isfinite(y2).all()), "WakeSleepConsolidationOp 输出异常")
     (y2.float() * w2).mean().backward()
-    assert float(x2.grad.norm()) > 0.0 and torch.isfinite(x2.grad).all(), "WakeSleepConsolidationOp 梯度异常"
+    _require(x2.grad is not None and float(x2.grad.norm()) > 0.0 and bool(torch.isfinite(x2.grad).all()), "WakeSleepConsolidationOp 梯度异常")
 
     # 2..12) 11 个序列 [B, L, D] -> ([B, L, D], diag) 第一性原理算子块
     x = torch.randn(B, L, D)
@@ -627,10 +654,10 @@ def test_first_principles_domain_blocks():
         op = cls(cfg)
         xin = x.clone().requires_grad_(True)
         out, diag = op(xin)
-        assert out.shape == (B, L, D) and torch.isfinite(out).all(), f"{name} 输出异常"
-        assert isinstance(diag, dict) and diag, f"{name} 无诊断输出"
+        _require(out.shape == (B, L, D) and bool(torch.isfinite(out).all()), f"{name} 输出异常")
+        _require(isinstance(diag, dict) and bool(diag), f"{name} 无诊断输出")
         (out.float() * w).mean().backward()
-        assert float(xin.grad.norm()) > 0.0 and torch.isfinite(xin.grad).all(), f"{name} 梯度异常"
+        _require(xin.grad is not None and float(xin.grad.norm()) > 0.0 and bool(torch.isfinite(xin.grad).all()), f"{name} 梯度异常")
     return "12/12 第一性原理领域算子块前向/反向/诊断 ok"
 
 
@@ -654,9 +681,9 @@ def test_upgraded_infrastructure_modules():
         xin = x.clone().requires_grad_(True)
         res = op(xin)
         out = res[0] if isinstance(res, tuple) else res
-        assert out.shape == (B, L, D) and torch.isfinite(out).all(), f"{name} 输出异常"
+        _require(out.shape == (B, L, D) and bool(torch.isfinite(out).all()), f"{name} 输出异常")
         (out.float() * w).mean().backward()
-        assert float(xin.grad.norm()) > 0.0 and torch.isfinite(xin.grad).all(), f"{name} 梯度异常"
+        _require(xin.grad is not None and float(xin.grad.norm()) > 0.0 and bool(torch.isfinite(xin.grad).all()), f"{name} 梯度异常")
     return "5/5 升级基础设施 nn.Module 前向/反向 ok"
 
 
@@ -679,7 +706,7 @@ def test_triton_simulators():
     y_sim, rep_b = sim.simulate_fused_cross_modal_vl_bilinear(v, t, c, av, at, bb)
     y_ref, _ = k.cross_modal_vl_bilinear_fusion_forward(v, t, c, av, at, bb)
     err_b = float(np.max(np.abs(y_sim - y_ref)))
-    assert err_b < 1e-10, f"VL bilinear simulator mismatch {err_b}"
+    _require(math.isfinite(err_b) and err_b < 1e-10, f"VL bilinear simulator mismatch {err_b}")
 
     proposals = rng.standard_normal((B, N, L, D))
     gamma = rng.standard_normal(D)
@@ -687,7 +714,7 @@ def test_triton_simulators():
     logits = rng.standard_normal((B, L, N))
     out_sim, rep_m = sim.simulate_persistent_norm_sparse_topk_megakernel(
         proposals, gamma, scale, logits, top_k=2)
-    assert out_sim.shape == (B, L, D) and np.isfinite(out_sim).all()
+    _require(out_sim.shape == (B, L, D) and bool(np.isfinite(out_sim).all()), "megakernel simulator output invalid")
 
     idx = np.argpartition(logits, -2, axis=-1)[..., -2:]
     vals = np.take_along_axis(logits, idx, axis=-1)
@@ -701,18 +728,20 @@ def test_triton_simulators():
         ref += w[:, :, kk:kk + 1] * np.take_along_axis(
             np.transpose(normed, (0, 2, 1, 3)), sel[:, :, None, None], axis=2)[:, :, 0]
     err_m = float(np.max(np.abs(out_sim - ref)))
-    assert err_m < 1e-10, f"megakernel simulator mismatch {err_m}"
+    _require(math.isfinite(err_m) and err_m < 1e-10, f"megakernel simulator mismatch {err_m}")
 
     for tag, rep in [("vl_bilinear", rep_b), ("megakernel", rep_m)]:
         d = getattr(rep, "max_abs_diff_vs_ref", None)
-        assert d is not None and d < 1e-10, f"{tag} self-reported diff {d}"
+        _require(d is not None and math.isfinite(float(d)) and float(d) < 1e-10, f"{tag} self-reported diff {d}")
     bw_b = getattr(rep_b, "bandwidth_reduction_pct", None)
     return (f"bilinear err={err_b:.1e}, megakernel err={err_m:.1e}, "
             f"自报带宽节省={bw_b:.1f}%" if bw_b is not None else f"errs {err_b:.1e}/{err_m:.1e}")
 
 
-def main() -> int:
-    quick = "--quick" in sys.argv
+def main(argv: list[str] | None = None) -> int:
+    RESULTS.clear()
+    args = sys.argv[1:] if argv is None else list(argv)
+    quick = "--quick" in args
     torch_ok = has_torch()
     print("Hybrid MoA Vision-Language Operator Suite — smoke test")
     print(f"package: {PKG} | numpy {np.__version__}"

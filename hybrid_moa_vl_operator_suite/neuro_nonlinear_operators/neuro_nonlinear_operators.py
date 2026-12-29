@@ -72,6 +72,20 @@ class NeuroNonlinearConfig:
     stp_tau_rec: float = 6.0              # Short-term vesicle recovery time constant
     rms_norm_eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if self.d_model <= 0 or self.n_heads <= 0:
+            raise ValueError("d_model and n_heads must be positive.")
+        if self.d_model % self.n_heads != 0:
+            raise ValueError("d_model must be divisible by n_heads.")
+        if not math.isfinite(self.stp_tau_facil) or self.stp_tau_facil <= 0.0:
+            raise ValueError(
+                f"stp_tau_facil must be finite and positive, got {self.stp_tau_facil!r}."
+            )
+        if not math.isfinite(self.stp_tau_rec) or self.stp_tau_rec <= 0.0:
+            raise ValueError(
+                f"stp_tau_rec must be finite and positive, got {self.stp_tau_rec!r}."
+            )
+
 
 @dataclass
 class TwoCompartmentDendriticFHNConfig:
@@ -1192,6 +1206,14 @@ if HAS_TORCH:
             q_post, k_pre, v_ves = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]  # [B, H, L, D_head]
             drive_rate = torch.sigmoid(self.presynaptic_rate_proj(x)).transpose(1, 2)  # [B, H, L]
 
+            if not math.isfinite(self.config.stp_tau_facil) or self.config.stp_tau_facil <= 0.0:
+                raise ValueError(
+                    f"stp_tau_facil must be finite and positive, got {self.config.stp_tau_facil!r}."
+                )
+            if not math.isfinite(self.config.stp_tau_rec) or self.config.stp_tau_rec <= 0.0:
+                raise ValueError(
+                    f"stp_tau_rec must be finite and positive, got {self.config.stp_tau_rec!r}."
+                )
             decay_f = math.exp(-1.0 / self.config.stp_tau_facil)
             decay_r = math.exp(-1.0 / self.config.stp_tau_rec)
             u_prev = torch.full((B, self.n_heads), self.config.stp_u0, device=x.device, dtype=x.dtype)

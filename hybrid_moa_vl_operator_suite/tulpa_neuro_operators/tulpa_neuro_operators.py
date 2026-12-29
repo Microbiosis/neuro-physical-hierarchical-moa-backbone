@@ -1098,6 +1098,9 @@ if HAS_TORCH:
         schur_sub = c1 * c1 * inv_d1 + c2 * c2 * inv_d2 + c3 * c3 * inv_d3
 
         B, L, M = obs_a.shape
+        if L == 0:
+            empty = torch.empty((B, 0, M), device=obs.device, dtype=orig_dtype)
+            return empty, empty.clone(), empty.clone(), empty.clone()
         mu_h = torch.zeros((B, M), device=obs.device, dtype=acc_dtype)
         mu_1 = a10.unsqueeze(0).expand(B, M).clone()
         mu_2 = a20.unsqueeze(0).expand(B, M).clone()
@@ -1161,6 +1164,13 @@ if HAS_TORCH:
             ))
 
             B, L, M = obs.shape
+            if L == 0 or B == 0:
+                ctx.is_empty = True
+                ctx.is_fp64 = obs.dtype == torch.float64
+                ctx.save_for_backward(obs, pi_obs_raw, u1, u2, u3, *params)
+                empty = torch.empty((B, L, M), device=obs.device, dtype=obs.dtype)
+                return empty, empty.clone(), empty.clone(), empty.clone()
+            ctx.is_empty = False
             is_fp64 = obs.dtype == torch.float64
             acc_dtype = torch.float64 if is_fp64 else torch.float32
             tl_acc = tl.float64 if is_fp64 else tl.float32
@@ -1196,6 +1206,8 @@ if HAS_TORCH:
 
         @staticmethod
         def backward(ctx, gmh, gm1, gm2, gm3):
+            if getattr(ctx, "is_empty", False):
+                return tuple(torch.zeros_like(t) for t in ctx.saved_tensors) + (None, None)
             saved = ctx.saved_tensors
             mh, m1, m2, m3 = saved[0:4]
             obs, pi_obs_raw, u1, u2, u3 = saved[4:9]

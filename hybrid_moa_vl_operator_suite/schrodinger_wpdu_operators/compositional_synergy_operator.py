@@ -557,18 +557,30 @@ def mcwf_single_step_np(
 
     """
     psi_arr = np.asarray(psi, dtype=np.complex128)
-    norm_sq = float(np.real(np.vdot(psi_arr, psi_arr)))
-    if norm_sq == 0.0:
+    peak = float(np.max(np.abs(psi_arr))) if psi_arr.size else 0.0
+    if peak == 0.0:
         r_k = kraus_ops.shape[0]
         return np.zeros_like(psi_arr), 0, np.full(r_k, 1.0 / r_k, dtype=np.float64)
+    if not math.isfinite(peak):
+        raise ValueError("psi must contain only finite values.")
 
-    branches = np.einsum("kab,b->ka", kraus_ops, psi_arr)
-    branch_norms_sq = np.real(np.sum(branches * branches.conj(), axis=-1))
-    probs = branch_norms_sq / np.sum(branch_norms_sq)
+    psi_unit = psi_arr / peak
+    psi_norm_scaled = float(np.linalg.norm(psi_unit))
+    branches_scaled = np.einsum("kab,b->ka", kraus_ops, psi_unit)
+    branch_norms_scaled = np.linalg.norm(branches_scaled, axis=-1)
+    branch_peak = float(np.max(branch_norms_scaled)) if branch_norms_scaled.size else 0.0
+    if branch_peak == 0.0:
+        r_k = kraus_ops.shape[0]
+        return np.zeros_like(psi_arr), 0, np.full(r_k, 1.0 / r_k, dtype=np.float64)
+    branch_rel = branch_norms_scaled / branch_peak
+    weights = branch_rel * branch_rel
+    probs = weights / float(np.sum(weights))
     idx = int(rng.choice(len(probs), p=probs))
-    branch_norm_sq = float(branch_norms_sq[idx])
-    scale = math.sqrt(norm_sq / branch_norm_sq) if branch_norm_sq > 0.0 else 0.0
-    return branches[idx] * scale, idx, probs
+    chosen_norm_scaled = float(branch_norms_scaled[idx])
+    if chosen_norm_scaled == 0.0:
+        return np.zeros_like(psi_arr), idx, probs
+    unit_out = branches_scaled[idx] / chosen_norm_scaled
+    return (unit_out * psi_norm_scaled) * peak, idx, probs
 
 
 def lindblad_dephasing_np(
@@ -727,6 +739,19 @@ def disarm_antithetic_grad_np(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_mean_state_np(vec: np.ndarray) -> np.ndarray:
+    """Scale-invariant normalization preserving exact-zero vectors (contract 060)."""
+    vec_arr = np.asarray(vec, dtype=np.complex128)
+    peak = float(np.max(np.abs(vec_arr))) if vec_arr.size else 0.0
+    if peak == 0.0:
+        return np.zeros_like(vec_arr)
+    if not math.isfinite(peak):
+        raise ValueError("Mean wave state must contain only finite values.")
+    scaled = vec_arr / peak
+    v_norm = float(np.linalg.norm(scaled))
+    return scaled / v_norm if v_norm > 0.0 else np.zeros_like(vec_arr)
+
+
 def compositional_synergy_step_np(
     psi: np.ndarray,
     k_kinetic: np.ndarray,
@@ -796,9 +821,7 @@ def compositional_synergy_step_np(
             )
     elif cfg.dissipation_mode == "kraus":
         # Mean token pure density matrix evolved by exact Stiefel Kraus CPTP.
-        vec = psi_mixed.mean(axis=0)
-        v_norm = float(np.linalg.norm(vec))
-        vec_unit = vec / max(v_norm, 1e-30)
+        vec_unit = _normalize_mean_state_np(psi_mixed.mean(axis=0))
         rho_in = np.outer(vec_unit, vec_unit.conj())
         rho_out = kraus_channel_apply_np(rho_in, kraus_ops)
         rho_trace = float(np.real(np.trace(rho_out)))
@@ -807,9 +830,7 @@ def compositional_synergy_step_np(
         # Coherent Kraus-contracted wave branch (||K_0 psi|| <= ||psi||).
         psi_open = np.einsum("ab,lb->la", kraus_ops[0], psi_mixed)
     elif cfg.dissipation_mode == "lindblad":
-        vec = psi_mixed.mean(axis=0)
-        v_norm = float(np.linalg.norm(vec))
-        vec_unit = vec / max(v_norm, 1e-30)
+        vec_unit = _normalize_mean_state_np(psi_mixed.mean(axis=0))
         rho_in = np.outer(vec_unit, vec_unit.conj())
         rho_out = lindblad_dephasing_np(rho_in, cfg.dephasing_gamma, cfg.dt)
         rho_trace = float(np.real(np.trace(rho_out)))
@@ -819,9 +840,7 @@ def compositional_synergy_step_np(
         psi_open = decay * psi_mixed
     else:
         # Stinespring lossless unitary CNOT dilation on mean state.
-        vec = psi_mixed.mean(axis=0)
-        v_norm = float(np.linalg.norm(vec))
-        vec_unit = vec / max(v_norm, 1e-30)
+        vec_unit = _normalize_mean_state_np(psi_mixed.mean(axis=0))
         _, rho_out = stinespring_cnot_apply_np(vec_unit)
         rho_trace = float(np.real(np.trace(rho_out)))
         rho_h = 0.5 * (rho_out + rho_out.conj().T)
@@ -1110,6 +1129,15 @@ if HAS_TORCH:
             )
             self.stage4_gate = MollifierDisARMGate(beta=cfg.mollifier_beta)
 
+        @staticmethod
+        def _safe_complex_norm(
+            z: torch.Tensor, dim: int = -1, keepdim: bool = False
+        ) -> torch.Tensor:
+            sq = (z.real.square() + z.imag.square()).sum(dim=dim, keepdim=keepdim)
+            pos = sq > 0
+            safe_sq = torch.where(pos, sq, torch.ones_like(sq))
+            return torch.where(pos, torch.sqrt(safe_sq), torch.zeros_like(sq))
+
         def _open_channel(self, psi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
             """开放量子通道分支与密度矩阵诊断（对齐 NumPy 参考实现）。
 
@@ -1120,23 +1148,53 @@ if HAS_TORCH:
             mode = self.cfg.dissipation_mode
             if mode == "mcwf":
                 ops = self.stage3_kraus.kraus_operators()
-                branches = torch.einsum("kij,...j->...ki", ops, psi)
-                sizes = torch.linalg.vector_norm(branches, dim=-1)
-                # 按 Born 权重抽一条轨迹。离散抽样本身不参与反向传播。
                 with torch.no_grad():
-                    weights = sizes.square()
-                    weights = torch.where(weights.sum(-1, keepdim=True) > 0, weights, 1.0)
+                    psi_peak = torch.maximum(psi.real.abs(), psi.imag.abs()).amax(
+                        dim=-1, keepdim=True
+                    )
+                    safe_peak = torch.where(
+                        psi_peak > 0, psi_peak, torch.ones_like(psi_peak)
+                    )
+                psi_scaled = psi / safe_peak
+                branches_scaled = torch.einsum("kij,...j->...ki", ops, psi_scaled)
+                sizes_scaled = self._safe_complex_norm(branches_scaled, dim=-1)
+                # 按 Born 权重抽一条轨迹（先按分支最大值缩放防极小态下溢）。离散抽样不参与反向传播。
+                with torch.no_grad():
+                    branch_peak = sizes_scaled.amax(dim=-1, keepdim=True)
+                    rel = sizes_scaled / torch.where(
+                        branch_peak > 0, branch_peak, torch.ones_like(branch_peak)
+                    )
+                    weights = rel.square()
+                    weights = torch.where(
+                        weights.sum(-1, keepdim=True) > 0,
+                        weights,
+                        torch.ones_like(weights),
+                    )
                     idx = torch.multinomial(weights.reshape(-1, ops.shape[0]), 1)
                     idx = idx.reshape(*psi.shape[:-1], 1)
-                chosen = branches.gather(-2, idx.unsqueeze(-1).expand(*idx.shape, psi.shape[-1]))
-                norm = sizes.gather(-1, idx)
-                scale = torch.linalg.vector_norm(psi, dim=-1, keepdim=True)
-                return chosen.squeeze(-2) * (scale / torch.where(norm > 0, norm, 1.0)), None
+                chosen_scaled = branches_scaled.gather(
+                    -2, idx.unsqueeze(-1).expand(*idx.shape, psi.shape[-1])
+                ).squeeze(-2)
+                norm_scaled = sizes_scaled.gather(-1, idx)
+                scale_scaled = self._safe_complex_norm(psi_scaled, dim=-1, keepdim=True)
+                out = (
+                    chosen_scaled
+                    / torch.where(
+                        norm_scaled > 0, norm_scaled, torch.ones_like(norm_scaled)
+                    )
+                ) * (scale_scaled * psi_peak)
+                return out, None
 
-            # 每个样本以各位置的平均波函数构造密度矩阵。均值为零时保留零矩阵。
+            # 每个样本以各位置的平均波函数构造密度矩阵（按峰值缩放防下溢）。均值为零时保留零矩阵。
             vec = psi.mean(dim=-2)
-            norm = torch.linalg.vector_norm(vec, dim=-1, keepdim=True)
-            vec = vec / torch.where(norm > 0, norm, 1.0)
+            with torch.no_grad():
+                peak = torch.maximum(vec.real.abs(), vec.imag.abs()).amax(
+                    dim=-1, keepdim=True
+                )
+                safe_peak = torch.where(peak > 0, peak, torch.ones_like(peak))
+            vec_scaled = vec / safe_peak
+            norm = self._safe_complex_norm(vec_scaled, dim=-1, keepdim=True)
+            vec = vec_scaled / torch.where(norm > 0, norm, torch.ones_like(norm))
             if mode == "kraus":
                 ops = self.stage3_kraus.kraus_operators()
                 evolved = torch.einsum("kij,...j->...ki", ops, vec)

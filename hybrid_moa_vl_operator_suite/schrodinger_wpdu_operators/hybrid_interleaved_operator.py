@@ -264,8 +264,13 @@ def hybrid_interleaved_forward_np(
         ``HybridInterleavedOutput`` containing branches and energy ratio.
 
     """
-    if np.any(gamma < 0.0) or np.any(gamma > 1.0):
-        raise ValueError("Convex gate gamma must lie in [0, 1].")
+    gamma_arr = np.asarray(gamma, dtype=np.float64)
+    if (
+        not np.all(np.isfinite(gamma_arr))
+        or np.any(gamma_arr < 0.0)
+        or np.any(gamma_arr > 1.0)
+    ):
+        raise ValueError("Convex gate gamma must be finite and lie in [0, 1].")
     u_branch = block_diag_woodbury_cayley_np(psi, v_factors, cfg.alpha)
     r_branch = causal_born_sparse_kv_np(
         psi=psi,
@@ -276,7 +281,7 @@ def hybrid_interleaved_forward_np(
         born_bias_scale=cfg.born_bias_scale,
         eps=cfg.eps,
     )
-    out = (1.0 - gamma) * u_branch + gamma * r_branch
+    out = (1.0 - gamma_arr) * u_branch + gamma_arr * r_branch
     shape = (*v_factors.shape[:2], psi.shape[-1])
     limit = np.linalg.norm(psi.reshape(shape), axis=(-2, -1), keepdims=True)
     actual = np.linalg.norm(out.reshape(shape), axis=(-2, -1), keepdims=True)

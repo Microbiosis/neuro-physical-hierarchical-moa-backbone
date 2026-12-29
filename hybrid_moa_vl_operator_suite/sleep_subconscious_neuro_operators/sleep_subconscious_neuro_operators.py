@@ -386,7 +386,10 @@ if HAS_TRITON:
         m = tl.load(M_ptr + offs, mask=mask, other=0.0).to(ACC)
         m_sq = m * m
         inv_shy = 1.0 / tl.sqrt(1.0 + lam_v * g_v * m_sq)
-        w_glymph = 1.0 - (g_v * eps_v) / (m_sq + eps_v)
+        dg_denom = m_sq + eps_v
+        has_denom = dg_denom > 0.0
+        safe_denom = tl.where(has_denom, dg_denom, 1.0)
+        w_glymph = tl.where(has_denom, 1.0 - g_v * (eps_v / safe_denom), 1.0)
         m_new = m * inv_shy * w_glymph * rk_v
 
         tl.store(M_ptr + offs, m_new.to(M_ptr.dtype.element_ty), mask=mask)
@@ -1225,19 +1228,31 @@ if HAS_TORCH:
     class HippocampalCA3Engram(nn.Module):
         """
         Bounded, Fixed-Capacity Online CA3 Episodic Attractor Summary.
-        NEVER retains raw training samples: maintains only `n_slots` streaming
-        competitive Hebbian Chan/Welford statistics `(means, m2, counts)` for the
-        CURRENT Wake episode (vectorized on GPU with zero per-token Python loops),
-        and is explicitly cleared (`reset()`) by SHY + Glymphatic clearance after Sleep.
+        Maintains `n_slots` streaming competitive Hebbian Chan/Welford statistics
+        `(means, m2, counts)` for the CURRENT Wake episode (vectorized on GPU with
+        zero per-token Python loops), and is cleared (`reset()`) by SHY + Glymphatic
+        clearance after Sleep.
+
+        Per Contract 074, singleton slots (`count == 1`) store exact input vectors
+        in `means` until merged with additional samples or cleared via `reset()`.
+        By default (`persist_buffers=False`), `means`, `m2`, and `counts` are
+        non-persistent buffers so transient wake samples are excluded from
+        `state_dict()` checkpoints; pass `persist_buffers=True` only when
+        intentionally checkpointing mid-wake state.
         """
 
-        def __init__(self, d_in: int, n_slots: int = 16):
+        def __init__(self, d_in: int, n_slots: int = 16, persist_buffers: bool = False):
             super().__init__()
+            if d_in <= 0:
+                raise ValueError(f"d_in must be positive, got {d_in}")
+            if n_slots <= 0:
+                raise ValueError(f"n_slots must be positive, got {n_slots}")
             self.d_in = d_in
             self.n_slots = n_slots
-            self.register_buffer("means", torch.zeros(n_slots, d_in))
-            self.register_buffer("m2", torch.zeros(n_slots, d_in))
-            self.register_buffer("counts", torch.zeros(n_slots))
+            self.persist_buffers = bool(persist_buffers)
+            self.register_buffer("means", torch.zeros(n_slots, d_in), persistent=self.persist_buffers)
+            self.register_buffer("m2", torch.zeros(n_slots, d_in), persistent=self.persist_buffers)
+            self.register_buffer("counts", torch.zeros(n_slots), persistent=self.persist_buffers)
 
         @torch.no_grad()
         def reset(self) -> None:
@@ -1277,39 +1292,45 @@ if HAS_TORCH:
                 return
 
             # 2. Chunked vectorized GPU nearest-slot assignment + exact Chan parallel variance merge
+            acc_dtype = torch.float64 if self.means.dtype == torch.float64 else torch.float32
             active_idx = (self.counts > 0).nonzero(as_tuple=False).squeeze(-1)
-            active_means = self.means[active_idx]
+            active_means = self.means[active_idx].to(dtype=acc_dtype)
             n_slots = self.n_slots
             for s in range(0, x_rem.size(0), 4096):
                 xc = x_rem[s : s + 4096]
-                local_assign = torch.cdist(xc, active_means).argmin(dim=-1)
+                xc_acc = xc.to(dtype=acc_dtype)
+                local_assign = torch.cdist(xc_acc, active_means).argmin(dim=-1)
                 assign = active_idx[local_assign]
 
-                c_b = torch.zeros(n_slots, device=xc.device, dtype=self.counts.dtype)
-                c_b.index_add_(0, assign, torch.ones(xc.size(0), device=xc.device, dtype=self.counts.dtype))
+                c_b = torch.zeros(n_slots, device=xc.device, dtype=acc_dtype)
+                c_b.index_add_(0, assign, torch.ones(xc.size(0), device=xc.device, dtype=acc_dtype))
                 hit = c_b > 0
                 if not hit.any():
                     continue
-                sum_x = torch.zeros(n_slots, self.d_in, device=xc.device, dtype=self.means.dtype)
-                sum_x.index_add_(0, assign, xc)
+                sum_x = torch.zeros(n_slots, self.d_in, device=xc.device, dtype=acc_dtype)
+                sum_x.index_add_(0, assign, xc_acc)
                 mu_b = sum_x / c_b.clamp_min(1.0).unsqueeze(-1)
 
-                diff_b = xc - mu_b[assign]
-                m2_b = torch.zeros(n_slots, self.d_in, device=xc.device, dtype=self.m2.dtype)
+                diff_b = xc_acc - mu_b[assign]
+                m2_b = torch.zeros(n_slots, self.d_in, device=xc.device, dtype=acc_dtype)
                 m2_b.index_add_(0, assign, diff_b * diff_b)
 
-                c_old = self.counts[hit]
+                c_old = self.counts[hit].to(dtype=acc_dtype)
                 c_add = c_b[hit]
                 c_new = c_old + c_add
-                delta = mu_b[hit] - self.means[hit]
-                self.means[hit] = self.means[hit] + delta * (c_add / c_new).unsqueeze(-1)
-                self.m2[hit] = (
-                    self.m2[hit]
+                means_old = self.means[hit].to(dtype=acc_dtype)
+                m2_old = self.m2[hit].to(dtype=acc_dtype)
+                delta = mu_b[hit] - means_old
+                means_new = means_old + delta * (c_add / c_new).unsqueeze(-1)
+                m2_new = (
+                    m2_old
                     + m2_b[hit]
-                    + (delta * delta) * ((c_old * c_add) / c_new).unsqueeze(-1)
+                    + (delta * delta) * (c_old * (c_add / c_new)).unsqueeze(-1)
                 )
-                self.counts[hit] = c_new
-                active_means = self.means[active_idx]
+                self.means[hit] = means_new.to(dtype=self.means.dtype)
+                self.m2[hit] = m2_new.to(dtype=self.m2.dtype)
+                self.counts[hit] = c_new.to(dtype=self.counts.dtype)
+                active_means = self.means[active_idx].to(dtype=acc_dtype)
 
         @torch.no_grad()
         def sample_swr_bursts(self, n: int, noise_scale: float = 0.85) -> torch.Tensor:
@@ -1500,6 +1521,8 @@ if HAS_TORCH:
             eta_shy_reset: float,
         ) -> Tuple[float, float, bool]:
             """Applies Tononi SHY + Glymphatic downscaling via Triton GPU kernel on CUDA."""
+            if not math.isfinite(eps_glymph) or eps_glymph < 0.0:
+                raise ValueError(f"eps_glymph must be finite and non-negative, got {eps_glymph}")
             residual_keep = max(0.0, 1.0 - eta_shy_reset * g_sleep)
             n_elems = self.M_fast.numel()
             if HAS_TRITON and self.M_fast.is_cuda:
@@ -1525,14 +1548,88 @@ if HAS_TORCH:
                 self.b_fast.mul_(residual_keep)
                 return float(pre_e.item()), float(post_e.item()), True
 
-            m_sq = self.M_fast.pow(2)
+            acc_dtype = torch.float64 if self.M_fast.dtype == torch.float64 else torch.float32
+            m_acc = self.M_fast.to(dtype=acc_dtype)
+            m_sq = m_acc.pow(2)
             pre_e = float(m_sq.sum().item())
             inv_shy = torch.rsqrt(1.0 + lambda_shy * g_sleep * m_sq)
-            w_glymph = 1.0 - (g_sleep * eps_glymph) / (m_sq + eps_glymph)
-            self.M_fast.mul_(inv_shy * w_glymph * residual_keep)
+            eps_t = torch.tensor(float(eps_glymph), device=m_sq.device, dtype=acc_dtype)
+            dg_denom = m_sq + eps_t
+            has_denom = dg_denom > 0.0
+            safe_denom = torch.where(has_denom, dg_denom, torch.ones_like(dg_denom))
+            # Use tensor/tensor division (eps_t / safe_denom) to avoid PyTorch scalar*(1/x)
+            # reciprocal overflow on subnormal float32 denominators.
+            w_glymph = torch.where(
+                has_denom,
+                1.0 - g_sleep * (eps_t / safe_denom),
+                torch.ones_like(dg_denom),
+            )
+            m_new = m_acc * inv_shy * w_glymph * residual_keep
+            self.M_fast.copy_(m_new.to(dtype=self.M_fast.dtype))
             self.b_fast.mul_(residual_keep)
-            post_e = float(self.M_fast.pow(2).sum().item())
+            post_e = float(m_new.pow(2).sum().item())
             return pre_e, post_e, False
+
+        def _validate_wake_batch(
+            self, x: torch.Tensor, target: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            if x.numel() % self.d_in != 0:
+                raise ValueError(
+                    f"wake input numel ({x.numel()}) must be divisible by d_in ({self.d_in})"
+                )
+            x_2d = x.reshape(-1, self.d_in)
+            n_samples = x_2d.size(0)
+            if n_samples == 0:
+                raise ValueError("wake_step requires a non-empty batch.")
+            if self.task_mode == "classification":
+                t_raw = target.reshape(-1)
+                if t_raw.numel() != n_samples:
+                    raise ValueError(
+                        f"classification target must contain one label per sample, got "
+                        f"{t_raw.numel()} labels for {n_samples} samples"
+                    )
+                if t_raw.is_complex() or t_raw.dtype == torch.bool:
+                    raise ValueError(
+                        f"classification labels must be integer class indices, got dtype {t_raw.dtype}"
+                    )
+                if t_raw.is_floating_point():
+                    t_chk = t_raw.to(dtype=torch.float64)
+                    if not bool(torch.isfinite(t_chk).all()):
+                        raise ValueError("classification labels must be finite integer class indices")
+                    if not bool((t_chk == torch.trunc(t_chk)).all()):
+                        raise ValueError("classification labels must be integer-valued without fractional parts")
+                    if bool((t_chk < 0).any()) or bool((t_chk >= self.d_out).any()):
+                        raise ValueError(
+                            f"classification labels must be in [0, {self.d_out}), got "
+                            f"range [{t_chk.min().item()}, {t_chk.max().item()}]"
+                        )
+                    t_validated = t_chk.long()
+                else:
+                    if bool((t_raw < 0).any()) or bool((t_raw >= self.d_out).any()):
+                        raise ValueError(
+                            f"classification labels must be in [0, {self.d_out}), got "
+                            f"range [{int(t_raw.min())}, {int(t_raw.max())}]"
+                        )
+                    t_validated = t_raw.long()
+            else:
+                if target.numel() != n_samples * self.d_out:
+                    raise ValueError(
+                        f"regression target must contain {self.d_out} values per sample, got "
+                        f"{target.numel()} values for {n_samples} samples"
+                    )
+                if target.is_complex() or target.dtype == torch.bool:
+                    raise ValueError(
+                        f"regression target must be a real numeric tensor, got dtype {target.dtype}"
+                    )
+                t_raw = target.reshape(n_samples, self.d_out)
+                if not bool(torch.isfinite(t_raw).all()):
+                    raise ValueError("regression target must contain only finite values")
+                t_validated = t_raw.to(dtype=x_2d.dtype)
+                if not bool(torch.isfinite(t_validated).all()) or not bool(
+                    torch.isfinite(t_validated.to(dtype=self.M_fast.dtype)).all()
+                ):
+                    raise ValueError("regression target must remain finite in model dtype")
+            return x_2d, t_validated
 
         @torch.no_grad()
         def wake_step(
@@ -1550,27 +1647,7 @@ if HAS_TORCH:
             """
             eta = self.config.eta_wake_fast if eta_fast is None else eta_fast
             lam = self.config.lambda_oja if lambda_oja is None else lambda_oja
-            x_2d = x.reshape(-1, self.d_in)
-            if x_2d.size(0) == 0:
-                raise ValueError("wake_step requires a non-empty batch.")
-            if self.task_mode == "classification":
-                t_1d = target.reshape(-1).long()
-                if t_1d.numel() != x_2d.size(0):
-                    raise ValueError(
-                        f"classification target must contain one label per sample, got "
-                        f"{t_1d.numel()} labels for {x_2d.size(0)} samples"
-                    )
-                if bool((t_1d < 0).any()) or bool((t_1d >= self.d_out).any()):
-                    raise ValueError(
-                        f"classification labels must be in [0, {self.d_out}), got "
-                        f"range [{int(t_1d.min())}, {int(t_1d.max())}]"
-                    )
-            else:
-                t_2d = target.reshape(-1, self.d_out).to(dtype=x_2d.dtype)
-                if t_2d.size(0) != x_2d.size(0):
-                    raise ValueError(
-                        f"regression target must contain {self.d_out} values per sample"
-                    )
+            x_2d, t_validated = self._validate_wake_batch(x, target)
             if observe_ca3:
                 self.ca3.observe_wake_batch(x_2d)
 
@@ -1580,12 +1657,11 @@ if HAS_TORCH:
             pred_tot = pred_neo + pred_fast
 
             if self.task_mode == "classification":
-                t_1d = target.reshape(-1).long()
                 probs = F.softmax(pred_tot, dim=-1)
-                onehot = F.one_hot(t_1d, num_classes=self.d_out).to(probs.dtype)
+                onehot = F.one_hot(t_validated, num_classes=self.d_out).to(probs.dtype)
                 err = (onehot - probs) / float(x_2d.size(0))
             else:
-                t_2d = target.reshape(-1, self.d_out).to(pred_tot.dtype)
+                t_2d = t_validated.to(pred_tot.dtype)
                 err = (t_2d - pred_tot) / float(x_2d.size(0))
 
             hebb_grad = phi.T @ err
@@ -1622,8 +1698,11 @@ if HAS_TORCH:
             CA3 observes each sample once in streaming order; Hippocampal fast weights
             `M_fast` adapt via Delta-Oja plasticity while Slow Neocortex remains frozen.
             """
-            x_2d = X.reshape(-1, self.d_in)
-            y_flat = Y.reshape(-1) if self.task_mode == "classification" else Y.reshape(-1, self.d_out)
+            if n_epochs < 0:
+                raise ValueError(f"n_epochs must be non-negative, got {n_epochs}")
+            if batch_size <= 0:
+                raise ValueError(f"batch_size must be positive, got {batch_size}")
+            x_2d, y_validated = self._validate_wake_batch(X, Y)
             N = x_2d.size(0)
             if observe_ca3:
                 self.ca3.observe_wake_batch(x_2d)
@@ -1635,7 +1714,7 @@ if HAS_TORCH:
                 for s in range(0, N, batch_size):
                     idx = perm[s : s + batch_size]
                     st = self.wake_step(
-                        x_2d[idx], y_flat[idx],
+                        x_2d[idx], y_validated[idx],
                         eta_fast=eta_fast, lambda_oja=lambda_oja,
                         observe_ca3=False,
                     )
@@ -1681,9 +1760,15 @@ if HAS_TORCH:
             lr_d = cfg.lr_dream_sleep if lr_dream is None else lr_dream
             do_reset_ca3 = enable_shy_downscaling if reset_ca3_after_sleep is None else reset_ca3_after_sleep
 
+            if n_nrem_steps < 0:
+                raise ValueError(f"n_nrem_steps must be non-negative, got {n_nrem_steps}")
             pressure_before = float(self.sleep_pressure.item())
             g_sleep = self.vlpo_sleep_gate()
-            has_old = (self.sleep_cycles > 0) and enable_old_dream_replay
+            has_old = (
+                (self.sleep_cycles > 0)
+                and enable_old_dream_replay
+                and bool((self.dream_gen.anchor_mass > 0).any())
+            )
             has_swr = enable_swr_replay and bool((self.ca3.counts > 0).any())
 
             # Snapshot frozen pre-sleep Neocortex & Dream Generator teachers
@@ -1727,9 +1812,11 @@ if HAS_TORCH:
                 n_new, n_old = 0, 0
 
             distill_temp = max(0.1, float(cfg.replay_distill_temp))
+            has_both_streams = (n_new > 0) and (n_old > 0)
+            did_nrem = (n_nrem_steps > 0) and (has_swr or has_old)
             last_neo_loss = 0.0
             last_rem_orth = 0.0
-            if has_swr or has_old:
+            if did_nrem:
                 for _ in range(n_nrem_steps):
                     xs_parts, tgt_parts = [], []
                     if has_swr and n_new > 0:
@@ -1765,7 +1852,7 @@ if HAS_TORCH:
                     else:
                         per_sample = (y_pred - t_batch).pow(2).mean(dim=-1)
 
-                    if has_swr and has_old:
+                    if has_both_streams:
                         # Exact CLS importance weighting with floor so new tasks still consolidate crisply at T=20+
                         w_old = min(0.88, old_weight)
                         w_new = 1.0 - w_old
@@ -1774,7 +1861,7 @@ if HAS_TORCH:
                         loss_neo = per_sample.mean()
 
                     rem_pen = 0.0
-                    if enable_rem_orth and cfg.beta_rem_orth > 0.0 and has_swr and has_old:
+                    if enable_rem_orth and cfg.beta_rem_orth > 0.0 and has_both_streams:
                         h_new_n = F.normalize(h_all[:n_new], dim=-1)
                         h_old_n = F.normalize(h_all[n_new:], dim=-1)
                         orth_loss = (h_new_n @ h_old_n.T).pow(2).mean()
@@ -1788,7 +1875,7 @@ if HAS_TORCH:
 
                     # 2. Neocortical Dream Generator Consolidation (Generative Replay)
                     opt_dream.zero_grad()
-                    if has_swr and has_old:
+                    if has_both_streams:
                         l_d_new, _ = self.dream_gen.vae_loss(x_batch[:n_new], beta_kl=cfg.beta_dream_kl)
                         l_d_old, _ = self.dream_gen.vae_loss(x_batch[n_new:], beta_kl=cfg.beta_dream_kl)
                         loss_dream = w_new * l_d_new + w_old * l_d_old
@@ -1830,12 +1917,9 @@ if HAS_TORCH:
             if do_reset_ca3:
                 self.ca3.reset()
 
-            did_work = (
-                (n_nrem_steps > 0 and (has_swr or has_old))
-                or enable_shy_downscaling
-                or do_reset_ca3
-            )
-            if did_work:
+            # Increment consolidation cycles only when real memory underwent NREM consolidation.
+            # Clearance-only passes (SHY/CA3 reset) on empty memory must not enable untrained dream replay.
+            if did_nrem:
                 self.sleep_cycles += 1
             energy_reduction_ratio = (
                 0.0 if pre_energy <= 0.0 else 1.0 - post_energy / pre_energy
@@ -1937,7 +2021,7 @@ if HAS_TORCH:
         """
         Runs the 6-way causal ablation benchmark on sequential Class-Incremental Learning
         (ZERO raw historical training examples stored across tasks):
-          1. Wake-Only Slow SGD (No Sleep)
+          1. Wake-Only Slow Adam (No Sleep)
           2. Wake Fast-Weights Only (No Sleep, No SHY)
           3. Sleep SHY Only (No SWR Replay)
           4. Sleep SWR New-Only (No Old Neocortical Dreams)
@@ -1959,7 +2043,7 @@ if HAS_TORCH:
             return out
 
         specs = [
-            ("wake_only_sgd", "1. Wake-Only Slow SGD (No Sleep)"),
+            ("wake_only_sgd", "1. Wake-Only Slow Adam (No Sleep)"),
             ("wake_fast_only", "2. Wake Fast-Weights Only (No Sleep)"),
             ("shy_only_no_replay", "3. Sleep SHY Only (No SWR Replay)"),
             ("swr_new_only", "4. Sleep SWR New-Only (No Old Dreams)"),
@@ -1977,6 +2061,7 @@ if HAS_TORCH:
             for t in range(T):
                 Xtr, Ytr, _, _ = tasks[t]
                 Xtr, Ytr = Xtr.to(dev), Ytr.to(dev)
+                # Key "wake_only_sgd" retained for backward compatibility; uses Adam.
                 if key == "wake_only_sgd":
                     opt = torch.optim.Adam(
                         list(m.neo_enc.parameters()) + list(m.neo_head.parameters()), lr=3e-3
@@ -2016,12 +2101,15 @@ if HAS_TORCH:
                             enable_swr_replay=True, enable_old_dream_replay=True,
                             enable_shy_downscaling=True, enable_rem_orth=True,
                         )
-                peak[t] = _eval(m, t, use_fast=True)[t]
+                cur_accs = _eval(m, t, use_fast=True)
+                for k, acc_k in enumerate(cur_accs):
+                    if acc_k > peak[k]:
+                        peak[k] = acc_k
 
-            fa = _eval(m, T - 1, use_fast=True)
-            fn = _eval(m, T - 1, use_fast=False)
-            avg_acc = sum(fa) / T
-            avg_neo = sum(fn) / T
+            fa = cur_accs if T > 0 else []
+            fn = _eval(m, T - 1, use_fast=False) if T > 0 else []
+            avg_acc = sum(fa) / max(1, T)
+            avg_neo = sum(fn) / max(1, T)
             forgetting = sum(max(0.0, peak[k] - fa[k]) for k in range(T - 1)) / max(1, T - 1)
             m_norm = float(m.M_fast.norm().item())
             ca3_rem = float(m.ca3.counts.sum().item())

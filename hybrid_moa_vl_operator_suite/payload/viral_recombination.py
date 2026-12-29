@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 
 import numpy as np
 
@@ -61,8 +62,8 @@ class Pool:
         self.rng = rng
         fast = np.array([0.9] * 4 + [0.9] * 4)
         stealthy = np.array([0.2] * 4 + [0.1] * 4)
-        self._add(fast, parents=(0,))
-        self._add(stealthy, parents=(1,))
+        self._add(fast, parents=(-1,))
+        self._add(stealthy, parents=(-1,))
 
     def _add(self, alleles, parents, recombinant=False):
         free = np.nonzero(~self.alive)[0]
@@ -110,14 +111,17 @@ def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_streng
     rep = 0.9 * p * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
     rep = np.where(pool.alive[None, :], rep, 0.0)
     delta = (gain[None, :] - 1.0) * rep - 0.15 * p - 0.10 * p
-    world["output"] += 0.30 * p - 0.50 * world["output"]
+    world["output"] = np.maximum(
+        world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
+    )
 
-    # 点突变：换掉一个位点
+    # 点突变：换掉一个位点（事件率按 dt 缩放为 1 - exp(-rate * dt)）
     events = rep.sum(axis=0)
     for slot in range(SLOTS):
         if not pool.alive[slot]:
             continue
-        if world["rng"].random() < min(1.0, events[slot] * MUTATION):
+        p_mut = -math.expm1(-max(0.0, float(events[slot]) * MUTATION * dt_val))
+        if world["rng"].random() < p_mut:
             child = pool._add(pool.alleles[slot].copy(), parents=(slot,))
             if child is not None:
                 locus = world["rng"].integers(LOCI)
@@ -127,13 +131,14 @@ def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_streng
                 p[:, slot] -= moved
                 p[:, child] += moved
 
-    # 重组：同一宿主里两条谱系同时存在，交换一段
+    # 重组：同一宿主里两条谱系同时存在，交换一段（速率按 dt 缩放）
     if allow_recombination:
+        p_rec = -math.expm1(-RECOMBINATION * dt_val)
         for host in range(HOSTS):
             present = np.nonzero(p[host] > 0.02)[0]
             if present.size < 2:
                 continue
-            if world["rng"].random() > RECOMBINATION:
+            if world["rng"].random() >= p_rec:
                 continue
             a, b = world["rng"].choice(present, 2, replace=False)
             cut = world["rng"].integers(1, LOCI)
@@ -146,7 +151,7 @@ def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_streng
 
     delta += 0.06 * (world["neighbours"] @ world["output"])
 
-    world["payload"] = np.maximum(p + dt * delta, 0.0)
+    world["payload"] = np.maximum(p + dt_val * delta, 0.0)
     if guard_floor is not None:
         world["guard"] = np.maximum(world["guard"], guard_floor)
 
@@ -205,9 +210,39 @@ def run(name, steps, allow_recombination, guard=0.20):
 
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--steps", type=int, default=400)
+    args = parser.parse_args()
+
+    rows = [run("① 允许重组", args.steps, True),
+            run("② 禁止重组（只靠点突变）", args.steps, False)]
+
+    print(f"{'情形':30s} {'谱系':>4s} {'平均增益':>8s} {'平均隐蔽':>8s} {'最优组合占比':>10s} {'首次出现':>8s} {'重组子':>6s}")
+    for row in rows:
+        first = row["first_winner_time"] if row["first_winner_time"] is not None else "—"
+        print(f"{row['scenario']:30s} {row['lineages']:4d} {row['gain']:8.2f} {row['stealth']:8.3f} "
+              f"{row['winner_share']:10.1%} {str(first):>8s} {row['recombinants']:6d}")
+
+    if args.check:
+        with_recomb, without = rows
+        checks = [
+            ("重组造出父母都不具备的组合", with_recomb["winner_share"] > 0.2),
+            ("重组比纯点突变更快拿到这个组合",
+             (with_recomb["first_winner_time"] or 10 ** 9) < (without["first_winner_time"] or 10 ** 9)),
+            ("产生的重组子确实活着", with_recomb["recombinants"] >= 1),
+        ]
+        raise SystemExit(core._report(checks))
+
+
 __all__ = [
     "traits",
     "RECOMBINATION",
     "GAIN_LOCI",
     "STEALTH_LOCI",
 ]
+
+
+if __name__ == "__main__":
+    main()

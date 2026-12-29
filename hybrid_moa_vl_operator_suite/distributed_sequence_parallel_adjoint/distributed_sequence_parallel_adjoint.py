@@ -1083,7 +1083,7 @@ if HAS_TORCH:
         batch, _, d_model = x.shape
         groups = int(num_groups)
         group_dim = d_model // groups
-        if x.is_cuda:
+        if x.is_cuda and HAS_TRITON and batch > 0 and int(local_seq_len) > 0:
             element_size = 8 if x.dtype == torch.float64 else 4
             history_steps = int(local_seq_len)
         else:
@@ -1664,7 +1664,7 @@ if HAS_TORCH:
                 G, ctx.x_dtype, ctx.param_dtypes,
             )
 
-            if ctx.use_dist and ctx.sync_param_grads:
+            if ctx.use_dist:
                 if ctx.rank > 0:
                     dst = dist.get_global_rank(ctx.process_group, ctx.rank - 1)
                     send_reqs = [
@@ -1675,8 +1675,9 @@ if HAS_TORCH:
                     if ctx.sync_param_grads:
                         for req in send_reqs:
                             req.wait()
-                for pg in (d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be):
-                    dist.all_reduce(pg, op=dist.ReduceOp.SUM, group=ctx.process_group)
+                if ctx.sync_param_grads:
+                    for pg in (d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be):
+                        dist.all_reduce(pg, op=dist.ReduceOp.SUM, group=ctx.process_group)
 
             return dx_local, d_om, d_ga, d_dt, d_la, d_ka, d_et, d_de, d_be, None, None, None
 
@@ -1763,8 +1764,6 @@ if HAS_TORCH:
             y_chunks = []
             boundaries = []
             for r in range(n_chunks):
-                if return_boundaries:
-                    boundaries.append((q_cur, p_cur, w_cur))
                 x_chk = x[:, r * L_chunk : (r + 1) * L_chunk, :]
                 y_chk, q_cur, p_cur, w_cur = RingSequenceParallelChunkAutogradFn.apply(
                     x_chk, q_cur, p_cur, w_cur,
@@ -1773,6 +1772,8 @@ if HAS_TORCH:
                     self.num_groups,
                 )
                 y_chunks.append(y_chk)
+                if return_boundaries:
+                    boundaries.append((q_cur, p_cur, w_cur))
 
             y_global = y_chunks[0] if n_chunks == 1 else torch.cat(y_chunks, dim=1)
             if return_boundaries:
@@ -1783,9 +1784,28 @@ if HAS_TORCH:
             pg = self.process_group if process_group is None else process_group
             if dist is None or not dist.is_initialized() or pg is None:
                 return
-            for param in self.parameters():
-                if param.grad is not None:
-                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=pg)
+            params = [p for _, p in sorted(self.named_parameters(), key=lambda kv: kv[0])]
+            if not params:
+                return
+            active_counts = torch.tensor(
+                [1 if p.grad is not None else 0 for p in params],
+                dtype=torch.int64,
+                device=params[0].device,
+            )
+            dist.all_reduce(active_counts, op=dist.ReduceOp.SUM, group=pg)
+            for p, count in zip(params, active_counts.tolist()):
+                if count == 0:
+                    continue
+                if p.grad is None:
+                    buf = torch.zeros_like(p)
+                    dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=pg)
+                    p.grad = buf
+                elif p.grad.is_contiguous():
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=pg)
+                else:
+                    buf = p.grad.contiguous()
+                    dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=pg)
+                    p.grad.copy_(buf)
 else:
     class RingSequenceParallelChunkAutogradFn:
         pass

@@ -36,7 +36,8 @@
 | 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin --archive docs/operator_independence_2026-12-28.log` | **4 组 0 反例**（2026-12-28，含 CPU/CUDA/Triton 光学路径、45 项 / 298 残差严格自检、隔离方式与子进程结论） |
 | P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
 | 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分（`4+4`、`3+4`、`0+7`、`7+0`）均通过，最大差 `8.882e-16`，多卡待测 |
-| 五维独立性审计 | `python -B -m tests.audit.operator_independence_verification` | [当前五维审计](operator_independence_2026-12-28.log)通过（`-W error::RuntimeWarning` 零警告），归档 SHA256 `fb1fbed6…`（源码摘要 `c906e573…`）与 38 个实现路径核对；`check_wpdu_archive.py` 拒绝 **37/37** 错误归档 |
+| 五维独立性审计 | `python -B -m tests.audit.operator_independence_verification` | [当前五维审计](operator_independence_2026-12-28.log)通过（2026-12-29 重跑），归档 SHA256 `d7b1ecce…`（源码摘要 `c647810e…`）与 38 个实现路径核对；`check_wpdu_archive.py` 拒绝 **37/37** 错误归档 |
+| 2026-12-29 123 项静态搜查修复回归 | `pytest` + `check_operator_coverage.py --archive` + `verify_operator_goals.py --archive` + `python -O viz/check_gpu_launch.py` | 归档刷新前全量 `pytest`：`640 passed, 1 skipped, 244 subtests passed`（仅 2 项旧摘要校验失败）；刷新后 `test_issue_114`/113 定向复核 `4/4 passed`，`check_operator_coverage.py --archive` **4 组 0 反例**（未加 `--full-spin`），`verify_operator_goals.py --coverage --half --gates --scores --archive` **95 条定理 + 5 组实测断言通过**（未加 `--spin`），`python -O viz/check_gpu_launch.py` **14/14 PASS** |
 | 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，`REDUCE_SCATTER worst=0.000e+00`，`SUM diff=1.332e-15`，连续两次更新最大绝对差 `1.735e-18` |
 | 自旋手性严格自检 | `python -B -m tests.physics_checks.spin_chirality --require-full` | **45 项通过，跳过 0 项，最大残差 `9.58e-07`**（2026-12-28） |
 | NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | **8/8 通过**（2026-12-28） |

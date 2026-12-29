@@ -78,10 +78,16 @@ class QuantumResourcePhasingConfig:
             raise ValueError("d_model must be divisible by n_heads.")
         if not 0.0 < self.failure_epsilon_max < 1.0 / 16.0:
             raise ValueError("failure_epsilon_max must lie in (0, 1/16).")
-        if self.distance_delta <= 0.0 or self.pair_distance_delta <= 0.0:
-            raise ValueError("Distance softening constants must be positive.")
-        if self.energy_eps <= 0.0:
-            raise ValueError("energy_eps must be positive.")
+        if not math.isfinite(self.distance_delta) or self.distance_delta <= 0.0:
+            raise ValueError("Distance softening constants must be finite and positive.")
+        if not math.isfinite(self.pair_distance_delta) or self.pair_distance_delta <= 0.0:
+            raise ValueError("Distance softening constants must be finite and positive.")
+        if not math.isfinite(self.energy_eps) or self.energy_eps <= 0.0:
+            raise ValueError("energy_eps must be finite and positive.")
+        if not math.isfinite(self.reliability_eps) or self.reliability_eps <= 0.0:
+            raise ValueError(
+                f"reliability_eps must be finite and positive, got {self.reliability_eps}."
+            )
         if self.mixing_mode not in ("causal", "full"):
             raise ValueError(
                 f"mixing_mode must be 'causal' or 'full', got {self.mixing_mode!r}"
@@ -318,8 +324,8 @@ if HAS_TRITON:
 
             d_block_gate = d_reliability_gate * reliability
             block_gate_cubed = block_gate * block_gate * block_gate
-            d_lambda = d_block_gate * (-lambda_eff * block_gate_cubed)
-            d_radicand = d_lambda / (2.0 * lambda_eff)
+            # Algebraically cancel lambda_eff to avoid 0/0 when gap^2 underflows.
+            d_radicand = -0.5 * d_block_gate * block_gate_cubed
             d_u = d_radicand * (2.0 * spectral_norm) * sig_u
             d_v = d_radicand * (2.0 * gap) * sig_v
 
@@ -812,6 +818,8 @@ class QuantumResourcePhasingAnalyticalKernels:
         token_reliability: [B, L]
         pair_lambda, pair_gamma: [H]
         """
+        if not math.isfinite(reliability_eps) or reliability_eps <= 0.0:
+            raise ValueError(f"reliability_eps must be finite and positive, got {reliability_eps}.")
         _, _, seq_len, d_head = q.shape
         indices = np.arange(seq_len, dtype=np.float64)
         dt = indices[:, None] - indices[None, :]
@@ -855,6 +863,8 @@ class QuantumResourcePhasingAnalyticalKernels:
         Returns gradients with respect to q, k, v, token_reliability,
         pair_lambda, and pair_gamma.
         """
+        if not math.isfinite(reliability_eps) or reliability_eps <= 0.0:
+            raise ValueError(f"reliability_eps must be finite and positive, got {reliability_eps}.")
         _, _, seq_len, d_head = q.shape
         scale = 1.0 / math.sqrt(d_head)
 
@@ -983,21 +993,29 @@ if HAS_TORCH:
                 )
                 return out_real, out_imag, out_reliability
 
-            sp_a = F.softplus(distance_raw)
+            orig_dtype = distance_raw.dtype
+            acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+            a = distance_raw.to(acc_dtype)
+            p = phase0.to(acc_dtype)
+            s = syndrome.to(acc_dtype)
+            u = gap_raw.to(acc_dtype)
+            v = norm_raw.to(acc_dtype)
+
+            sp_a = F.softplus(a)
             radius = sp_a + distance_delta
             inv_sqrt = torch.rsqrt(radius)
-            phase = phase0 + inv_sqrt
+            phase = p + inv_sqrt
             cos_phase = torch.cos(phase)
             sin_phase = torch.sin(phase)
 
-            sig_s = torch.sigmoid(syndrome)
+            sig_s = torch.sigmoid(s)
             failure = failure_epsilon_max * sig_s
             sqrt_failure = torch.sqrt(failure)
             reliability_argument = 0.5 + 2.0 * sqrt_failure
             reliability = -torch.log(reliability_argument) / LN2
 
-            gap = F.softplus(gap_raw) + energy_eps
-            positive_norm = F.softplus(norm_raw) + energy_eps
+            gap = F.softplus(u) + energy_eps
+            positive_norm = F.softplus(v) + energy_eps
             spectral_norm = gap + positive_norm
             lambda_eff = torch.sqrt(gap * (2.0 * spectral_norm - gap))
             block_gate = torch.rsqrt(1.0 + lambda_eff * lambda_eff)
@@ -1006,7 +1024,7 @@ if HAS_TORCH:
             out_real = envelope * cos_phase
             out_imag = envelope * sin_phase
 
-            return out_real, out_imag, reliability
+            return out_real.to(orig_dtype), out_imag.to(orig_dtype), reliability.to(orig_dtype)
 
         @staticmethod
         def backward(
@@ -1055,7 +1073,17 @@ if HAS_TORCH:
                     None, None, None,
                 )
 
-            a, p, s, u, v = distance_raw, phase0, syndrome, gap_raw, norm_raw
+            orig_a, orig_p, orig_s, orig_u, orig_v = distance_raw, phase0, syndrome, gap_raw, norm_raw
+            acc_dtype = torch.float64 if orig_a.dtype == torch.float64 else torch.float32
+            a = orig_a.to(acc_dtype)
+            p = orig_p.to(acc_dtype)
+            s = orig_s.to(acc_dtype)
+            u = orig_u.to(acc_dtype)
+            v = orig_v.to(acc_dtype)
+            gr = grad_real.to(acc_dtype)
+            gi = grad_imag.to(acc_dtype)
+            grel = grad_reliability.to(acc_dtype)
+
             radius = F.softplus(a) + ctx.distance_delta
             z = torch.rsqrt(radius)
             phase = p + z
@@ -1074,8 +1102,8 @@ if HAS_TORCH:
             block_gate = torch.rsqrt(1.0 + lambda_eff * lambda_eff)
             envelope = z * reliability * block_gate
 
-            d_envelope = grad_real * cos_phase + grad_imag * sin_phase
-            d_phase = envelope * (-grad_real * sin_phase + grad_imag * cos_phase)
+            d_envelope = gr * cos_phase + gi * sin_phase
+            d_phase = envelope * (-gr * sin_phase + gi * cos_phase)
             d_inv_sqrt = d_envelope * reliability * block_gate + d_phase
             d_reliability_gate = d_envelope * z
 
@@ -1083,7 +1111,7 @@ if HAS_TORCH:
             d_p = d_phase
 
             # Singularity-free cancelled derivative:
-            d_reliability = d_reliability_gate * block_gate + grad_reliability
+            d_reliability = d_reliability_gate * block_gate + grel
             d_s = (
                 -d_reliability
                 * sqrt_failure
@@ -1093,12 +1121,19 @@ if HAS_TORCH:
 
             d_block_gate = d_reliability_gate * reliability
             block_gate_cubed = block_gate * block_gate * block_gate
-            d_lambda = d_block_gate * (-lambda_eff * block_gate_cubed)
-            d_radicand = d_lambda / (2.0 * lambda_eff)
+            # Algebraically cancel lambda_eff to avoid 0/0 when gap^2 underflows.
+            d_radicand = -0.5 * d_block_gate * block_gate_cubed
             d_u = d_radicand * (2.0 * spectral_norm) * torch.sigmoid(u)
             d_v = d_radicand * (2.0 * gap) * torch.sigmoid(v)
 
-            return d_a, d_p, d_s, d_u, d_v, None, None, None
+            return (
+                d_a.to(orig_a.dtype),
+                d_p.to(orig_p.dtype),
+                d_s.to(orig_s.dtype),
+                d_u.to(orig_u.dtype),
+                d_v.to(orig_v.dtype),
+                None, None, None,
+            )
 
 
     class QuantumResourcePhasingOp(nn.Module):
@@ -1129,6 +1164,10 @@ if HAS_TORCH:
             if x.ndim != 3 or x.shape[-1] != self.d_model:
                 raise ValueError("x must have shape [B, L, d_model].")
             batch, seq_len, d_model = x.shape
+            if batch <= 0 or seq_len <= 0:
+                raise ValueError(
+                    f"Empty sequence or batch is not supported; got shape {(batch, seq_len, d_model)}."
+                )
             raw = self.state_proj(x)
             distance_raw, phase0, syndrome, gap_raw, norm_raw = raw.chunk(5, dim=-1)
 
@@ -1200,10 +1239,10 @@ if HAS_TORCH:
             out = self.out_norm(self.collapse_proj(combined))
 
             with torch.no_grad():
-                inv_sqrt = torch.rsqrt(F.softplus(distance_raw) + self.config.distance_delta)
-                failure = self.config.failure_epsilon_max * torch.sigmoid(syndrome)
-                gap = F.softplus(gap_raw) + self.config.energy_eps
-                spectral_norm = gap + F.softplus(norm_raw) + self.config.energy_eps
+                inv_sqrt = torch.rsqrt(F.softplus(distance_raw.to(acc_dtype)) + self.config.distance_delta)
+                failure = self.config.failure_epsilon_max * torch.sigmoid(syndrome.to(acc_dtype))
+                gap = F.softplus(gap_raw.to(acc_dtype)) + self.config.energy_eps
+                spectral_norm = gap + F.softplus(norm_raw.to(acc_dtype)) + self.config.energy_eps
                 lambda_eff = torch.sqrt(gap * (2.0 * spectral_norm - gap))
                 diagnostics = {
                     "mean_inverse_sqrt": float(inv_sqrt.mean().item()),
@@ -1244,6 +1283,10 @@ if HAS_TORCH:
 
             scores = torch.matmul(q_chunk, k.transpose(-2, -1)) * (self.d_head ** -0.5)
             scores = scores + pair_bias
+            if not math.isfinite(self.config.reliability_eps) or self.config.reliability_eps <= 0.0:
+                raise ValueError(
+                    f"reliability_eps must be finite and positive, got {self.config.reliability_eps}."
+                )
             scores = scores + torch.log(
                 token_reliability.clamp_min(0.0) + self.config.reliability_eps
             )[:, None, None, :]

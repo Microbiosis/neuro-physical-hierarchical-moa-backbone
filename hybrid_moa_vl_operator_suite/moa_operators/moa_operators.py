@@ -63,6 +63,17 @@ except ImportError:
 # 1. Unified Operator Configuration
 # ==============================================================================
 
+def _validate_d_model_n_heads(d_model: int, n_heads: int) -> None:
+    if d_model <= 0 or n_heads <= 0:
+        raise ValueError(
+            f"d_model ({d_model}) and n_heads ({n_heads}) must be positive"
+        )
+    if d_model % n_heads != 0:
+        raise ValueError(
+            f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
+        )
+
+
 @dataclass
 class MoAOperatorConfig:
     """Configuration for Vision-Language Optimized System-to-Operator MoA modules."""
@@ -93,6 +104,7 @@ class MoAOperatorConfig:
     dilation_stride: int = 2
 
     def __post_init__(self) -> None:
+        _validate_d_model_n_heads(self.d_model, self.n_heads)
         if self.proposer_mode not in ("homogeneous", "heterogeneous"):
             raise ValueError(
                 f"proposer_mode must be 'homogeneous' or 'heterogeneous', got {self.proposer_mode!r}"
@@ -1142,22 +1154,38 @@ if HAS_TORCH:
                 return out
 
             ctx.used_triton = False
-            av_b = alpha_vis.view(1, 1, -1)
-            at_b = alpha_txt.view(1, 1, -1)
-            bb_b = beta_bilin.view(1, 1, -1)
+            acc_dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
+            v_a = v_vis.to(acc_dtype)
+            t_a = t_txt.to(acc_dtype)
+            c_a = c_align.to(acc_dtype)
+            av_a = alpha_vis.to(acc_dtype)
+            at_a = alpha_txt.to(acc_dtype)
+            bb_a = beta_bilin.to(acc_dtype)
+            av_b = av_a.view(1, 1, -1)
+            at_b = at_a.view(1, 1, -1)
+            bb_b = bb_a.view(1, 1, -1)
 
-            g_cm = torch.sigmoid(av_b * v_vis + at_b * t_txt)
+            g_cm = torch.sigmoid(av_b * v_a + at_b * t_a)
             one_m_g = 1.0 - g_cm
-            y_interp = g_cm * v_vis + one_m_g * t_txt
+            y_interp = g_cm * v_a + one_m_g * t_a
 
-            b_num = v_vis * t_txt + c_align
-            norm_arg = 1.0 + lam_norm * (v_vis.pow(2) + t_txt.pow(2))
+            b_num = v_a * t_a + c_a
+            norm_arg = 1.0 + lam_norm * (v_a.pow(2) + t_a.pow(2))
             inv_norm = torch.rsqrt(norm_arg)
             b_unit = b_num * inv_norm
-            out = y_interp + bb_b * b_unit
+            out = (y_interp + bb_b * b_unit).to(v_vis.dtype)
 
+            ctx.input_dtypes = (
+                v_vis.dtype,
+                t_txt.dtype,
+                c_align.dtype,
+                alpha_vis.dtype,
+                alpha_txt.dtype,
+                beta_bilin.dtype,
+            )
+            ctx.acc_dtype = acc_dtype
             ctx.save_for_backward(
-                v_vis, t_txt, alpha_vis, alpha_txt, beta_bilin,
+                v_a, t_a, av_a, at_a, bb_a,
                 g_cm, one_m_g, b_num, norm_arg, inv_norm, b_unit
             )
             return out
@@ -1218,34 +1246,44 @@ if HAS_TORCH:
                 g_cm, one_m_g, b_num, norm_arg, inv_norm, b_unit
             ) = ctx.saved_tensors
             lam_norm = ctx.lam_norm
+            grad_out_a = grad_out.to(ctx.acc_dtype)
             av_b = alpha_vis.view(1, 1, -1)
             at_b = alpha_txt.view(1, 1, -1)
             bb_b = beta_bilin.view(1, 1, -1)
 
-            d_betabilin = (grad_out * b_unit).sum(dim=(0, 1))
-            d_bunit = grad_out * bb_b
+            d_betabilin = (grad_out_a * b_unit).sum(dim=(0, 1))
+            d_bunit = grad_out_a * bb_b
             d_bnum = d_bunit * inv_norm
             d_calign = d_bnum
             d_normarg = d_bunit * b_num * (-0.5 * inv_norm / norm_arg)
 
-            d_gcm = grad_out * (v_vis - t_txt)
+            d_gcm = grad_out_a * (v_vis - t_txt)
             d_glogit = d_gcm * g_cm * one_m_g
             d_alphavis = (d_glogit * v_vis).sum(dim=(0, 1))
             d_alphatxt = (d_glogit * t_txt).sum(dim=(0, 1))
 
             d_vvis = (
-                grad_out * g_cm
+                grad_out_a * g_cm
                 + d_glogit * av_b
                 + d_bnum * t_txt
                 + d_normarg * (2.0 * lam_norm * v_vis)
             )
             d_ttxt = (
-                grad_out * one_m_g
+                grad_out_a * one_m_g
                 + d_glogit * at_b
                 + d_bnum * v_vis
                 + d_normarg * (2.0 * lam_norm * t_txt)
             )
-            return d_vvis, d_ttxt, d_calign, d_alphavis, d_alphatxt, d_betabilin, None
+            dt_v, dt_t, dt_c, dt_av, dt_at, dt_bb = ctx.input_dtypes
+            return (
+                d_vvis.to(dt_v),
+                d_ttxt.to(dt_t),
+                d_calign.to(dt_c),
+                d_alphavis.to(dt_av),
+                d_alphatxt.to(dt_at),
+                d_betabilin.to(dt_bb),
+                None,
+            )
 
 
     class CrossModalVisionLanguageFusionSubOp(nn.Module):
@@ -1274,6 +1312,7 @@ if HAS_TORCH:
             spatial_conv_kernel: int = 5,
             dropout: float = 0.0,
             causal: bool = False,
+            has_in_proj: bool = True,
             **kwargs,
         ):
             super().__init__()
@@ -1284,7 +1323,9 @@ if HAS_TORCH:
             self.causal = bool(causal)
             pad = self.spatial_conv_kernel // 2
 
-            self.in_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+            self.in_proj: Optional[nn.Linear] = (
+                nn.Linear(d_model, 2 * d_model, bias=False) if has_in_proj else None
+            )
             # True 2D Spatial Grid Depthwise Convolution over 2D image patch grid (H_grid, W_grid)
             self.spatial_dw_conv2d = nn.Conv2d(
                 d_model,
@@ -1361,10 +1402,12 @@ if HAS_TORCH:
 
             scale = self.d_model ** -0.5
             acc_dt = torch.float64 if v_raw.dtype == torch.float64 else torch.float32
-            joint_kv = 0.5 * (v_vis + t_txt)
-            # Scores: [B, R, L] in acc_dt so fp16 online softmax never hits (-inf)-(-inf)=NaN
-            scores_pool = torch.einsum("rd,bld->brl", self.cross_modal_anchors, joint_kv).to(acc_dt) * scale
             v_vis_a = v_vis.to(acc_dt)
+            t_txt_a = t_txt.to(acc_dt)
+            anchors_a = self.cross_modal_anchors.to(acc_dt)
+            joint_kv_a = 0.5 * (v_vis_a + t_txt_a)
+            # Scores: [B, R, L] computed directly in acc_dt so fp16 dot products never overflow before promotion
+            scores_pool = torch.einsum("rd,bld->brl", anchors_a, joint_kv_a) * scale
 
             m_curr = state["anchor_max"].to(acc_dt)
             d_curr = state["anchor_den"].to(acc_dt)
@@ -1385,7 +1428,7 @@ if HAS_TORCH:
             # z_seq: [B, L, R, D]
             z_seq = torch.stack(z_seq_list, dim=1)
             attn_bc = F.softmax(
-                torch.einsum("bld,blrd->blr", t_txt.to(acc_dt), z_seq) * scale,
+                torch.einsum("bld,blrd->blr", t_txt_a, z_seq) * scale,
                 dim=-1,
             )
             c_align = torch.einsum("blr,blrd->bld", attn_bc, z_seq).to(v_raw.dtype)
@@ -1456,17 +1499,21 @@ if HAS_TORCH:
             t_txt = F.silu(t_raw)
 
             scale = self.d_model ** -0.5
-            joint_kv = 0.5 * (v_vis + t_txt)
+            acc_dt = torch.float64 if v_raw.dtype == torch.float64 else torch.float32
+            v_vis_a = v_vis.to(acc_dt)
+            t_txt_a = t_txt.to(acc_dt)
+            anchors_a = self.cross_modal_anchors.to(acc_dt)
+            joint_kv_a = 0.5 * (v_vis_a + t_txt_a)
             attn_pool = F.softmax(
-                torch.einsum("rd,bld->brl", self.cross_modal_anchors, joint_kv) * scale,
+                torch.einsum("rd,bld->brl", anchors_a, joint_kv_a) * scale,
                 dim=-1,
             )
-            z_anchors = torch.einsum("brl,bld->brd", attn_pool, v_vis)
+            z_anchors = torch.einsum("brl,bld->brd", attn_pool, v_vis_a)
             attn_bc = F.softmax(
-                torch.einsum("bld,brd->blr", t_txt, z_anchors) * scale,
+                torch.einsum("bld,brd->blr", t_txt_a, z_anchors) * scale,
                 dim=-1,
             )
-            c_align = torch.einsum("blr,brd->bld", attn_bc, z_anchors)
+            c_align = torch.einsum("blr,brd->bld", attn_bc, z_anchors).to(v_raw.dtype)
 
             fused = FusedCrossModalBilinearGateFunction.apply(
                 v_vis, t_txt, c_align,
@@ -1483,6 +1530,11 @@ if HAS_TORCH:
             return_state: bool = False,
             causal: Optional[bool] = None,
         ):
+            if self.in_proj is None:
+                raise RuntimeError(
+                    "CrossModalVisionLanguageFusionSubOp was constructed with has_in_proj=False; "
+                    "call forward_from_projected(v_raw, t_raw) instead."
+                )
             vt_proj = self.in_proj(x)
             v_raw, t_raw = vt_proj.chunk(2, dim=-1)
             return self.forward_from_projected(
@@ -1524,6 +1576,7 @@ if HAS_TORCH:
 
         def __init__(self, config: MoAOperatorConfig):
             super().__init__()
+            _validate_d_model_n_heads(config.d_model, config.n_heads)
             self.config = config
             self.num_proposers = config.num_proposers
             self.d_model = config.d_model
@@ -1573,6 +1626,7 @@ if HAS_TORCH:
                         lam_norm=config.lam_cm_norm,
                         spatial_conv_kernel=config.spatial_conv_kernel,
                         dropout=config.dropout,
+                        has_in_proj=False,
                     )
                 elif kind == 2:
                     self.conv_dw[key] = nn.Conv1d(
@@ -1688,6 +1742,7 @@ if HAS_TORCH:
     class CrossProposalAggregatorOp(nn.Module):
         def __init__(self, config: MoAOperatorConfig):
             super().__init__()
+            _validate_d_model_n_heads(config.d_model, config.n_heads)
             self.config = config
             self.d_model = config.d_model
             self.n_heads = config.n_heads
@@ -1982,8 +2037,7 @@ if HAS_TORCH:
     class MixtureOfAttentionOp(nn.Module):
         def __init__(self, config: MoAOperatorConfig):
             super().__init__()
-            if config.d_model % config.n_heads != 0:
-                raise ValueError
+            _validate_d_model_n_heads(config.d_model, config.n_heads)
             self.d_model = config.d_model
             self.n_heads = config.n_heads
             self.d_head = config.d_model // config.n_heads
@@ -2011,7 +2065,28 @@ if HAS_TORCH:
             truncating to ``window_size``. Set ``max_cache_len`` to enforce an explicit hard
             memory budget.
             """
-            cache: Dict[str, Any] = {"k": None, "v": None, "offset": 0, "batch_size": batch_size}
+            cache_dev = torch.device(device) if device is not None else None
+            cache_dt = dtype
+            if cache_dev is not None or cache_dt is not None:
+                eff_dev = self.qkv_proj.weight.device if cache_dev is None else cache_dev
+                eff_dt = self.qkv_proj.weight.dtype if cache_dt is None else cache_dt
+                k_init: Optional[torch.Tensor] = torch.empty(
+                    (batch_size, self.n_heads, 0, self.d_head), device=eff_dev, dtype=eff_dt
+                )
+                v_init: Optional[torch.Tensor] = torch.empty(
+                    (batch_size, self.n_heads, 0, self.d_head), device=eff_dev, dtype=eff_dt
+                )
+            else:
+                k_init = None
+                v_init = None
+            cache: Dict[str, Any] = {
+                "k": k_init,
+                "v": v_init,
+                "offset": 0,
+                "batch_size": batch_size,
+                "device": cache_dev,
+                "dtype": cache_dt,
+            }
             if max_cache_len is not None:
                 if int(max_cache_len) <= 0:
                     raise ValueError(f"max_cache_len must be positive (got {max_cache_len}).")
@@ -2029,29 +2104,73 @@ if HAS_TORCH:
             q, k_new, v_new = [t.transpose(1, 2).contiguous() for t in qkv.unbind(dim=2)]
 
             max_cache_len = None if kv_cache is None else kv_cache.get("max_cache_len")
+            cache_dev = (
+                None
+                if kv_cache is None or kv_cache.get("device") is None
+                else torch.device(kv_cache["device"])
+            )
+            cache_dt = None if kv_cache is None else kv_cache.get("dtype")
+
             if kv_cache is not None and kv_cache.get("k") is not None:
-                offset = int(kv_cache.get("offset", kv_cache["k"].shape[2]))
-                L_total = offset + L
+                k_prev = kv_cache["k"]
+                v_prev = kv_cache.get("v")
+                if k_prev.ndim != 4 or v_prev is None or v_prev.shape != k_prev.shape:
+                    raise ValueError(
+                        "MoA KV cache 'k' and 'v' must be matching 4D tensors."
+                    )
+                if (
+                    k_prev.shape[0] != B
+                    or k_prev.shape[1] != self.n_heads
+                    or k_prev.shape[3] != self.d_head
+                ):
+                    raise ValueError(
+                        f"MoA KV cache shape {tuple(k_prev.shape)} incompatible with "
+                        f"(B={B}, H={self.n_heads}, D_h={self.d_head})."
+                    )
+                if cache_dev is None:
+                    cache_dev = k_prev.device
+                if cache_dt is None:
+                    cache_dt = k_prev.dtype
+                cached_len = int(k_prev.shape[2])
+                if "offset" in kv_cache and kv_cache["offset"] is not None:
+                    raw_offset = int(kv_cache["offset"])
+                    if raw_offset != cached_len:
+                        raise ValueError(
+                            f"MoA KV cache offset ({raw_offset}) does not match "
+                            f"cached length ({cached_len})."
+                        )
+                offset = cached_len
+                L_total = cached_len + L
                 if max_cache_len is not None and L_total > int(max_cache_len):
                     raise ValueError(
                         f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"
                     )
-                k = torch.cat([kv_cache["k"], k_new], dim=2)
-                v = torch.cat([kv_cache["v"], v_new], dim=2)
+                k_store = k_new.to(device=cache_dev, dtype=cache_dt)
+                v_store = v_new.to(device=cache_dev, dtype=cache_dt)
+                if cached_len > 0:
+                    k = torch.cat([k_prev.to(device=cache_dev, dtype=cache_dt), k_store], dim=2)
+                    v = torch.cat([v_prev.to(device=cache_dev, dtype=cache_dt), v_store], dim=2)
+                else:
+                    k, v = k_store, v_store
             else:
                 offset = 0
-                k, v = k_new, v_new
                 L_total = L
+                if max_cache_len is not None and L_total > int(max_cache_len):
+                    raise ValueError(
+                        f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"
+                    )
+                target_dev = k_new.device if cache_dev is None else cache_dev
+                target_dt = k_new.dtype if cache_dt is None else cache_dt
+                k = k_new.to(device=target_dev, dtype=target_dt)
+                v = v_new.to(device=target_dev, dtype=target_dt)
 
-            if max_cache_len is not None and L_total > int(max_cache_len):
-                raise ValueError(
-                    f"MoA KV cache overflow: length={L_total} exceeds max_cache_len={max_cache_len}"
-                )
             density = _compute_moa_density_fast(
                 L_total, self.n_heads, self.window_size, self.num_sinks, self.dilation
             )
+            k_attn = k.to(device=q.device, dtype=q.dtype)
+            v_attn = v.to(device=q.device, dtype=q.dtype)
             out = _FusedMixtureOfAttentionFunction.apply(
-                q, k, v, offset, self.window_size, self.num_sinks, self.dilation
+                q, k_attn, v_attn, offset, self.window_size, self.num_sinks, self.dilation
             )
 
             gate_logits = self.head_gate(x)
@@ -2060,7 +2179,14 @@ if HAS_TORCH:
             out_proj = self.out_dropout(self.out_proj(out))
 
             if return_state or kv_cache is not None:
-                new_cache: Dict[str, Any] = {"k": k, "v": v, "offset": L_total, "batch_size": B}
+                new_cache: Dict[str, Any] = {
+                    "k": k,
+                    "v": v,
+                    "offset": L_total,
+                    "batch_size": B,
+                    "device": cache_dev,
+                    "dtype": cache_dt,
+                }
                 if max_cache_len is not None:
                     new_cache["max_cache_len"] = int(max_cache_len)
                 if return_state:

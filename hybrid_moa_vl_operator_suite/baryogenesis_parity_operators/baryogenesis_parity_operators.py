@@ -1753,6 +1753,24 @@ if HAS_TORCH:
                 )
             elif len(state) == 7:
                 lr0, li0, rr0, ri0, yx0, yb0, step_tensor = state
+                for name, s_tensor in zip(
+                    ("lr0", "li0", "rr0", "ri0", "yx0", "yb0"),
+                    (lr0, li0, rr0, ri0, yx0, yb0),
+                ):
+                    if not isinstance(s_tensor, torch.Tensor) or tuple(s_tensor.shape) != (B, M):
+                        got = (
+                            tuple(s_tensor.shape)
+                            if isinstance(s_tensor, torch.Tensor)
+                            else type(s_tensor).__name__
+                        )
+                        raise ValueError(
+                            f"ChiralBoltzmann state '{name}' must have shape {(B, M)}, got {got}."
+                        )
+                    if s_tensor.device != x.device or s_tensor.dtype != x.dtype:
+                        raise ValueError(
+                            f"ChiralBoltzmann state '{name}' must match input device/dtype "
+                            f"({x.device}, {x.dtype}), got ({s_tensor.device}, {s_tensor.dtype})."
+                        )
                 if not isinstance(step_tensor, torch.Tensor) or step_tensor.numel() != 1:
                     raise ValueError(
                         "ChiralBoltzmann step_tensor must be a single-element integer tensor."
@@ -2002,30 +2020,44 @@ if HAS_TORCH:
                 h, _ = self.op(x)
                 return self.head(h.mean(dim=1))
 
-        class _ChiralBoltzNet(nn.Module):
-            """Strict U(1) x CP-clean probe in diagonal chiral basis (`mass_m = 0`):
-            early-time CP phase interference can ONLY survive to late time via the
-            frozen-out Sakharov-Boltzmann baryon asymmetry `Y_B(T)` when `phi_cp != 0`."""
-            def __init__(self, cp_enabled: bool = True):
+        backend_label = (
+            "Triton/CUDA"
+            if (HAS_TRITON and dev.type == "cuda")
+            else f"PyTorch-Ref/{dev.type}"
+        )
+        base_cfg = ChiralBoltzmannConfig(d_model=D)
+
+        class _ChiralBoltzProbeNet(nn.Module):
+            """Controlled diagonal-basis ablation (`mass_m = 0`, `phi_cp = 0`, no proj):
+            uses `ChiralBoltzmannConfig` constants and isolates CP-off freeze-out behavior."""
+            def __init__(self, cp_enabled: bool = False):
                 super().__init__()
-                self.om_bar = nn.Parameter(torch.full((M,), 0.35))
-                self.delta_p = nn.Parameter(torch.full((M,), 0.55))
+                self.cfg = base_cfg
+                self.gamma_spin = math.exp(-base_cfg.eta_spin_damp * base_cfg.dt_step)
+                self.om_bar = nn.Parameter(torch.full((M,), base_cfg.omega_bar_init))
+                self.delta_p = nn.Parameter(torch.full((M,), base_cfg.delta_p_init))
                 self.register_buffer("mass_m_zero", torch.zeros((M,)))
                 self.phi_cp = nn.Parameter(
-                    torch.full((M,), 1.05 if cp_enabled else 0.0),
+                    torch.full((M,), base_cfg.phi_cp_init if cp_enabled else 0.0),
                     requires_grad=cp_enabled,
                 )
-                self.r_loop_raw = nn.Parameter(torch.zeros((M,)))
-                self.k_decay_raw = nn.Parameter(torch.full((M,), 0.5))
-                self.dz_rate_raw = nn.Parameter(torch.full((M,), 0.3))
-                self.alpha_src = nn.Parameter(torch.full((M,), 0.6))
+                r0 = min(max(base_cfg.r_loop_init / 0.85, 1e-3), 1.0 - 1e-3)
+                self.r_loop_raw = nn.Parameter(torch.full((M,), math.log(r0 / (1.0 - r0))))
+                self.k_decay_raw = nn.Parameter(
+                    torch.full((M,), math.log(math.expm1(max(base_cfg.k_decay_init, 1e-3))))
+                )
+                self.dz_rate_raw = nn.Parameter(
+                    torch.full((M,), math.log(math.expm1(max(base_cfg.dz_rate_init, 1e-3))))
+                )
+                self.alpha_src = nn.Parameter(torch.full((M,), base_cfg.alpha_src_init))
                 self.head = nn.Linear(3 * M, 4)
 
             def forward(self, x):
                 B_i, L_i, _ = x.shape
                 ilr, ili, irr, iri = x.view(B_i, L_i, M, 4).unbind(dim=-1)
                 z_bm = torch.zeros((B_i, M), device=x.device, dtype=x.dtype)
-                yeq0 = ((1.0 + 0.2) ** 1.5) * math.exp(-0.2)
+                z0 = self.cfg.z0_init
+                yeq0 = ((1.0 + z0) ** 1.5) * math.exp(-z0)
                 yx0 = torch.full((B_i, M), yeq0, device=x.device, dtype=x.dtype)
                 r_l = 0.85 * torch.sigmoid(self.r_loop_raw)
                 k_d = F.softplus(self.k_decay_raw)
@@ -2035,17 +2067,43 @@ if HAS_TORCH:
                     z_bm, z_bm, z_bm, z_bm, yx0, z_bm,
                     self.om_bar, self.delta_p, self.mass_m_zero, self.phi_cp,
                     r_l, k_d, dz_r, self.alpha_src,
-                    0.12, 0.20, math.exp(-0.12 * 0.12), 1e-4, 0.50,
+                    self.cfg.dt_step, z0, self.gamma_spin,
+                    self.cfg.eps_phase, self.cfg.beta_chem, 0,
                 )
                 nl = lrt.pow(2) + lit.pow(2)
                 nr = rrt.pow(2) + rit.pow(2)
                 return self.head(torch.cat([nl, nr, ybt], dim=-1))
 
+        class _FullChiralBoltzBlockNet(nn.Module):
+            """Full `ChiralBoltzmannBaryogenesisBlock` with all trainable physics parameters."""
+            def __init__(self):
+                super().__init__()
+                self.block = ChiralBoltzmannBaryogenesisBlock(ChiralBoltzmannConfig(d_model=D))
+                with torch.no_grad():
+                    self.block.in_proj.weight.copy_(torch.eye(D))
+                    self.block.in_proj.bias.zero_()
+                self.head = nn.Linear(3 * M + D, 4)
+
+            def forward(self, x):
+                out, state, _ = self.block(x, return_state=True)
+                lrt, lit, rrt, rit, _, ybt, _ = state
+                nl = lrt.pow(2) + lit.pow(2)
+                nr = rrt.pow(2) + rit.pow(2)
+                return self.head(torch.cat([nl, nr, ybt, out.mean(dim=1)], dim=-1))
+
         results: Dict[str, float] = {}
         for key, label, factory in [
             ("legacy_stateless", "1. Legacy 1-Step Pointwise ParityBaryogenesisOp", _LegacyNet),
-            ("chiral_no_cp", "2. Chiral-Boltzmann WITHOUT CP (phi_CP=0)", lambda: _ChiralBoltzNet(False)),
-            ("full_chiral_boltzmann", "3. FULL ChiralBoltzmannBaryogenesisBlock (Triton)", lambda: _ChiralBoltzNet(True)),
+            (
+                "chiral_no_cp",
+                f"2. Diagonal Chiral-Boltzmann Probe (mass=0, phi_CP=0, {backend_label})",
+                lambda: _ChiralBoltzProbeNet(False),
+            ),
+            (
+                "full_chiral_boltzmann",
+                f"3. FULL ChiralBoltzmannBaryogenesisBlock ({backend_label})",
+                _FullChiralBoltzBlockNet,
+            ),
         ]:
             torch.manual_seed(seed)
             net = factory().to(dev)

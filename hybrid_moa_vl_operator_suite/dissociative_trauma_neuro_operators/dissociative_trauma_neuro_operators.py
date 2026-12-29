@@ -1125,6 +1125,9 @@ if HAS_TORCH:
         aa, ac, as_ = aa_h * aa_h, ac_h * ac_h, as_h * as_h
 
         B, L, M = ith_a.shape
+        if L == 0:
+            empty = torch.empty((B, 0, M), device=i_threat.device, dtype=orig_dtype)
+            return empty, empty.clone(), empty.clone(), empty.clone()
         a = torch.full((B, M), 0.05, device=i_threat.device, dtype=acc_dtype)
         c = torch.full((B, M), 0.05, device=i_threat.device, dtype=acc_dtype)
         s = torch.full((B, M), 0.05, device=i_threat.device, dtype=acc_dtype)
@@ -1202,6 +1205,18 @@ if HAS_TORCH:
             beta_bar_raw, lam_mem_raw = beta_bar_raw.contiguous(), lam_mem_raw.contiguous()
 
             B, L, M = i_threat.shape
+            if L == 0 or B == 0:
+                ctx.is_empty = True
+                ctx.is_fp64 = i_threat.dtype == torch.float64
+                ctx.save_for_backward(
+                    i_threat, i_ctx, v_mem, q0, q1, q2, q3,
+                    tau_a_raw, tau_c_raw, tau_s_raw,
+                    w_aa_raw, w_cc_raw, w_ac_raw, w_ca_raw,
+                    theta_a, theta_c, beta_bar_raw, lam_mem_raw,
+                )
+                empty = torch.empty((B, L, M), device=i_threat.device, dtype=i_threat.dtype)
+                return empty, empty.clone(), empty.clone(), empty.clone()
+            ctx.is_empty = False
             is_fp64 = i_threat.dtype == torch.float64
             tl_acc = tl.float64 if is_fp64 else tl.float32
             block_m = min(max(16, triton.next_power_of_2(M)), 128)
@@ -1247,6 +1262,8 @@ if HAS_TORCH:
 
         @staticmethod
         def backward(ctx, ga, gc, gs, gr):
+            if getattr(ctx, "is_empty", False):
+                return tuple(torch.zeros_like(t) for t in ctx.saved_tensors) + (None, None, None)
             (
                 a_out, c_out, s_out, m0_out, m1_out, m2_out, m3_out,
                 i_threat, i_ctx, v_mem, q0, q1, q2, q3,

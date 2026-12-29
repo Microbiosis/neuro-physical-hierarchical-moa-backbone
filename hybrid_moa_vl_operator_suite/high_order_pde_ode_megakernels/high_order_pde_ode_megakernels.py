@@ -86,11 +86,11 @@ EPS_ZPE: float = 1e-4
 
 
 def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
-    """NumPy 不直接接收 BF16，先提升到 FP32。"""
+    """NumPy 不直接接收 BF16，先提升到 FP32，并拷贝以避免与调用方共享存储。"""
     value = tensor.detach().cpu()
     if value.dtype == torch.bfloat16:
         value = value.float()
-    return value.numpy()
+    return value.numpy().copy()
 
 
 __all__ = [
@@ -1350,6 +1350,7 @@ def crank_nicolson_imex_2d_forward_numpy(
     b_raw: np.ndarray,
     kappa_raw: np.ndarray,
     grid_shape: Optional[Tuple[int, int]] = None,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     2nd-Order Unconditionally A-Stable Crank-Nicolson IMEX 2D Reaction-Diffusion Forward Pass.
@@ -1373,10 +1374,10 @@ def crank_nicolson_imex_2d_forward_numpy(
     du_eff = 0.25 * sigmoid_np(du_raw64)
     dv_eff = 0.25 * sigmoid_np(dv_raw64)
     dt_eff = sigmoid_np(dt_raw64)
-    mu_eff = softplus_pos_np(mu_raw64)
+    mu_eff = softplus_pos_np(mu_raw64, eps=eps_zpe)
     eps_eff = sigmoid_np(eps_raw64)
-    b_eff = softplus_pos_np(b_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    b_eff = softplus_pos_np(b_raw64, eps=eps_zpe)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
 
     r_cn = 1.0 / (1.0 + 0.5 * dt_eff * mu_eff)
     eff_step = dt_eff * r_cn
@@ -1609,6 +1610,7 @@ def rk2_midpoint_zpe_wave_forward_numpy(
     m_gap_raw: np.ndarray,
     alpha_raw: np.ndarray,
     h_rk_raw: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """
     2nd-Order Explicit Midpoint Runge-Kutta (RK2) Wave-Packet Integrator Forward Pass:
@@ -1622,14 +1624,18 @@ def rk2_midpoint_zpe_wave_forward_numpy(
     alpha_raw64 = np.asarray(alpha_raw, dtype=np.float64)
     h_raw64 = np.asarray(h_rk_raw, dtype=np.float64)
 
-    omega_d = softplus_pos_np(omega_raw64)
-    m_gap = softplus_pos_np(m_raw64)
+    omega_d = softplus_pos_np(omega_raw64, eps=eps_zpe)
+    m_gap = softplus_pos_np(m_raw64, eps=eps_zpe)
     alpha_eff = sigmoid_np(alpha_raw64)
     h_rk = sigmoid_np(h_raw64)
 
-    k1, dk1_dx, dk1_dom, dk1_dmg, dk1_dal = _zpe_slope_and_jacobians(x64, omega_d, m_gap, alpha_eff)
+    k1, dk1_dx, dk1_dom, dk1_dmg, dk1_dal = _zpe_slope_and_jacobians(
+        x64, omega_d, m_gap, alpha_eff, eps_zpe=eps_zpe
+    )
     x_mid = x64 + 0.5 * h_rk * k1
-    k2, dk2_dxmid, dk2_dom, dk2_dmg, dk2_dal = _zpe_slope_and_jacobians(x_mid, omega_d, m_gap, alpha_eff)
+    k2, dk2_dxmid, dk2_dom, dk2_dmg, dk2_dal = _zpe_slope_and_jacobians(
+        x_mid, omega_d, m_gap, alpha_eff, eps_zpe=eps_zpe
+    )
     y = h_rk * k2
 
     cache = {
@@ -1740,6 +1746,7 @@ def dbi_gauge_membrane_forward_numpy(
     chi_raw: np.ndarray,
     mu_mem: np.ndarray,
     a_gauge: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     x64 = np.asarray(x, dtype=np.float64)
     B, L, D = x64.shape
@@ -1753,8 +1760,8 @@ def dbi_gauge_membrane_forward_numpy(
     mu_mem64 = np.asarray(mu_mem, dtype=np.float64)
     a_gauge64 = np.asarray(a_gauge, dtype=np.float64)
 
-    tau_eff = softplus_pos_np(tau_raw64)
-    beta_eff = softplus_pos_np(beta_raw64)
+    tau_eff = softplus_pos_np(tau_raw64, eps=eps_zpe)
+    beta_eff = softplus_pos_np(beta_raw64, eps=eps_zpe)
     chi_eff = sigmoid_np(chi_raw64)
 
     d1 = x1 - mu_mem64
@@ -2094,6 +2101,7 @@ if HAS_TORCH:
                 _numpy_input(b_raw),
                 _numpy_input(kappa_raw),
                 grid_shape=(Hs, Ws),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2217,6 +2225,7 @@ if HAS_TORCH:
                 _numpy_input(m_gap_raw),
                 _numpy_input(alpha_raw),
                 _numpy_input(h_rk_raw),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2333,6 +2342,7 @@ if HAS_TORCH:
                 _numpy_input(chi_raw),
                 _numpy_input(mu_mem),
                 _numpy_input(a_gauge),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2893,6 +2903,7 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
         self.gate_rk2 = np.array(0.50, dtype=np.float64)
         self.gate_dbi = np.array(0.45, dtype=np.float64)
         self._outs: Dict[str, np.ndarray] = {}
+        self._backward_cache: Optional[Dict[str, Any]] = None
 
     def to_torch(self, device: Optional[Any] = None, dtype: Optional[Any] = None) -> "UnifiedHighOrderPhysicsMegakernelModule":
         if not HAS_TORCH:
@@ -2914,31 +2925,63 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
         if HAS_TORCH and isinstance(x, torch.Tensor):
             return self.to_torch(device=x.device, dtype=x.dtype)(x)
         x64 = np.asarray(x, dtype=np.float64)
-        y_verlet = self.op_verlet.forward(x64)
-        y_cn = self.op_cn.forward(x64)
-        y_rk2 = self.op_rk2.forward(x64)
-        y_dbi = self.op_dbi.forward(x64)
+        y_verlet, ctx_v = self.op_verlet.forward_with_context(x64)
+        y_cn, ctx_c = self.op_cn.forward_with_context(x64)
+        y_rk2, ctx_r = self.op_rk2.forward_with_context(x64)
+        y_dbi, ctx_d = self.op_dbi.forward_with_context(x64)
 
-        gv = sigmoid_np(self.gate_verlet)
-        gc = sigmoid_np(self.gate_cn)
-        gr = sigmoid_np(self.gate_rk2)
-        gd = sigmoid_np(self.gate_dbi)
+        gate_verlet_raw = self.gate_verlet.copy()
+        gate_cn_raw = self.gate_cn.copy()
+        gate_rk2_raw = self.gate_rk2.copy()
+        gate_dbi_raw = self.gate_dbi.copy()
+
+        gv = sigmoid_np(gate_verlet_raw)
+        gc = sigmoid_np(gate_cn_raw)
+        gr = sigmoid_np(gate_rk2_raw)
+        gd = sigmoid_np(gate_dbi_raw)
 
         y_total = x64 + gv * y_verlet + gc * y_cn + gr * y_rk2 + gd * y_dbi
-        self._outs = {"verlet": y_verlet, "cn": y_cn, "rk2": y_rk2, "dbi": y_dbi}
-        return y_total, self._outs
+        self._backward_cache = {
+            "verlet": y_verlet.copy(),
+            "cn": y_cn.copy(),
+            "rk2": y_rk2.copy(),
+            "dbi": y_dbi.copy(),
+            "gate_verlet": gate_verlet_raw,
+            "gate_cn": gate_cn_raw,
+            "gate_rk2": gate_rk2_raw,
+            "gate_dbi": gate_dbi_raw,
+            "gv": gv,
+            "gc": gc,
+            "gr": gr,
+            "gd": gd,
+            "ctx_v": ctx_v,
+            "ctx_c": ctx_c,
+            "ctx_r": ctx_r,
+            "ctx_d": ctx_d,
+        }
+        public_outs = {
+            "verlet": y_verlet.copy(),
+            "cn": y_cn.copy(),
+            "rk2": y_rk2.copy(),
+            "dbi": y_dbi.copy(),
+        }
+        self._outs = {k: v.copy() for k, v in public_outs.items()}
+        return y_total, public_outs
 
     def backward(self, dy: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
+        cache = self._backward_cache
+        if cache is None:
+            raise RuntimeError("Must call forward() before backward().")
         dy64 = np.asarray(dy, dtype=np.float64)
-        gv = sigmoid_np(self.gate_verlet)
-        gc = sigmoid_np(self.gate_cn)
-        gr = sigmoid_np(self.gate_rk2)
-        gd = sigmoid_np(self.gate_dbi)
+        gv = cache["gv"]
+        gc = cache["gc"]
+        gr = cache["gr"]
+        gd = cache["gd"]
 
-        dx_v, grads_v = self.op_verlet.backward(dy64 * gv)
-        dx_c, grads_c = self.op_cn.backward(dy64 * gc)
-        dx_r, grads_r = self.op_rk2.backward(dy64 * gr)
-        dx_d, grads_d = self.op_dbi.backward(dy64 * gd)
+        dx_v, grads_v = self.op_verlet.backward(dy64 * gv, ctx=cache["ctx_v"])
+        dx_c, grads_c = self.op_cn.backward(dy64 * gc, ctx=cache["ctx_c"])
+        dx_r, grads_r = self.op_rk2.backward(dy64 * gr, ctx=cache["ctx_r"])
+        dx_d, grads_d = self.op_dbi.backward(dy64 * gd, ctx=cache["ctx_d"])
 
         dx_total = dy64 + dx_v + dx_c + dx_r + dx_d
         return dx_total, {
@@ -2946,10 +2989,10 @@ class UnifiedHighOrderPhysicsMegakernelLayer:
             "cn": grads_c,
             "rk2": grads_r,
             "dbi": grads_d,
-            "gate_verlet": np.sum(dy64 * self._outs["verlet"]) * d_sigmoid_np(self.gate_verlet),
-            "gate_cn": np.sum(dy64 * self._outs["cn"]) * d_sigmoid_np(self.gate_cn),
-            "gate_rk2": np.sum(dy64 * self._outs["rk2"]) * d_sigmoid_np(self.gate_rk2),
-            "gate_dbi": np.sum(dy64 * self._outs["dbi"]) * d_sigmoid_np(self.gate_dbi),
+            "gate_verlet": np.sum(dy64 * cache["verlet"]) * d_sigmoid_np(cache["gate_verlet"]),
+            "gate_cn": np.sum(dy64 * cache["cn"]) * d_sigmoid_np(cache["gate_cn"]),
+            "gate_rk2": np.sum(dy64 * cache["rk2"]) * d_sigmoid_np(cache["gate_rk2"]),
+            "gate_dbi": np.sum(dy64 * cache["dbi"]) * d_sigmoid_np(cache["gate_dbi"]),
         }
 
 

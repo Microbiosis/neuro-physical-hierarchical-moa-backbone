@@ -91,6 +91,17 @@ DEFAULT_INH_STRENGTH = {"activation": 15.0, "replication": 15.0, "backfire": 15.
 _SAT_HALF = 0.5
 
 
+def _validate_coupling(coupling, count: int) -> np.ndarray:
+    arr = np.asarray(coupling, dtype=float)
+    if arr.ndim != 2 or arr.shape != (count, count):
+        raise ValueError(
+            f"coupling must have shape ({count}, {count}), got {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("coupling must contain only finite values")
+    return arr
+
+
 class ViralHostOperator:
     """13 状态宿主侵入算子——计算图节点。
 
@@ -218,6 +229,8 @@ class ViralHostOperator:
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)
+        else:
+            coupling = _validate_coupling(coupling, count)
         if isolated is None:
             isolated = np.zeros(count, dtype=bool)
         else:
@@ -240,11 +253,17 @@ class ViralHostOperator:
                 if dt != 1.0:
                     residual *= dt
                 implicit_res = float(np.max(np.abs(np.maximum(state + residual, 0.0) - gq)))
-                self._last_unprojected_residual = float(np.max(np.abs(residual)))
-                self._last_projection_residual = proj_res
-                self._last_implicit_residual = implicit_res
-                self._last_converged = True
-                return gq, True
+                converged = bool(
+                    np.all(np.isfinite(gq))
+                    and np.isfinite(implicit_res)
+                    and implicit_res < self.tolerance
+                )
+                if converged:
+                    self._last_unprojected_residual = float(np.max(np.abs(residual)))
+                    self._last_projection_residual = proj_res
+                    self._last_implicit_residual = implicit_res
+                    self._last_converged = True
+                    return gq, True
             np.add(q, self.damping * delta, out=q)
         delta = self._flux(q, rates, coupling, self.propagation, isolated)
         if dt != 1.0:
@@ -256,11 +275,16 @@ class ViralHostOperator:
         if dt != 1.0:
             residual *= dt
         implicit_res = float(np.max(np.abs(np.maximum(state + residual, 0.0) - gq)))
+        converged = bool(
+            np.all(np.isfinite(gq))
+            and np.isfinite(implicit_res)
+            and implicit_res < self.tolerance
+        )
         self._last_unprojected_residual = float(np.max(np.abs(residual)))
         self._last_projection_residual = proj_res
         self._last_implicit_residual = implicit_res
-        self._last_converged = False
-        return gq, False
+        self._last_converged = converged
+        return gq, converged
 
     __call__ = forward
 
@@ -285,6 +309,8 @@ class ViralHostOperator:
         count = state.shape[0]
         if coupling is None:
             coupling = self.delivery_matrix(count)
+        else:
+            coupling = _validate_coupling(coupling, count)
         isolated = np.zeros(count, dtype=bool)
         trajectory = np.empty((steps + 1, count, STATE_COUNT))
         trajectory[0] = state

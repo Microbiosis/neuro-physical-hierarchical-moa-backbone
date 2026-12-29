@@ -1,6 +1,6 @@
 {
   "baseline": "9aaf0aa83c6adbbe0481dae9031247790ebaf5e4",
-  "updated_at": "2026-12-28",
+  "updated_at": "2026-12-29",
   "issues": [
     {
       "id": "001",
@@ -1482,7 +1482,7 @@
       "finding": "两份现有归档都无法通过隔离方式校验 / 12 月 20 日和 21 日的归档文件均存在。两条检查路径分别以 2 和 1 退出，均指出自旋模块隔离方式与分组不符。现有证据不能把失败归因于日期。",
       "source": "审查入口 16–23 / 归档 16",
       "regression_test": "tests/test_b9_acceptance_regressions.py",
-      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 c906e5737b363520576cd0393ae9e123f26eaf8a9424eb77b341217a6828bbfe，文件 SHA256 fb1fbed6794432e752ed113237413cc72975d92462defd03d39d0ab0020e9ee5）；B9/B11 回归、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、check_operator_coverage --archive（0 反例）与 Lean verify_operator_goals --archive（通过）均通过"
+      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 c647810e880a497686c83adb892ee319f184556fa5eaadc37c3a670803fdfd2e，文件 SHA256 d7b1ecce58a42010ca178b2cf3e21687d3293271bd4a459a68cbaccceac85f17）；check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、operator_independence_verification --check-log（38 项一致）、check_operator_coverage --archive（4 组 0 反例，未加 --full-spin）、Lean verify_operator_goals --coverage --half --gates --scores --archive（95 条定理 + 5 组实测断言，未加 --spin）与 test_issue_114 回归均通过"
     },
     {
       "id": "115",
@@ -1562,5 +1562,53 @@
       "regression_test": "tests/test_b9_acceptance_regressions.py",
       "verification_note": "B9 回归与生产/GPU/冒烟验收通过"
     }
-  ]
+  ],
+  "audit_2026_12_29_remediation": {
+    "total_items": 123,
+    "status": "fixed",
+    "archive": "docs/operator_independence_2026-12-28.log",
+    "archive_source_sha256": "c647810e880a497686c83adb892ee319f184556fa5eaadc37c3a670803fdfd2e",
+    "archive_file_sha256": "d7b1ecce58a42010ca178b2cf3e21687d3293271bd4a459a68cbaccceac85f17",
+    "categories": {
+      "distributed_and_sharding": 13,
+      "gpu_kernels_and_memory_access": 10,
+      "llm_and_multimodal": 16,
+      "sleep_and_memory": 10,
+      "physics_and_numerical_stability": 18,
+      "wavefunction_and_cross_modal_math": 17,
+      "payload_simulation": 14,
+      "bootstrap_benchmark_and_acceptance": 25
+    },
+    "regression_tests": [
+      "tests/test_audit123_group_a.py",
+      "tests/test_audit123_group_b.py",
+      "tests/test_audit123_group_c.py",
+      "tests/test_audit123_group_d1.py",
+      "tests/test_audit123_group_d2.py",
+      "tests/test_audit123_group_e.py",
+      "tests/test_audit123_group_f.py",
+      "tests/test_audit123_group_g.py",
+      "tests/test_b6_sleep_regressions.py",
+      "tests/physics_checks/payload/viral_ecology.py"
+    ],
+    "contract_compatible_notes": {
+      "012": "ZeRO-2 路径下 p.ds_grad_shard 与 grad_shards[name] 保存 1/N 分片；p.grad 按既有标准 SGD 回归测试要求保留完整归约梯度并已写入类文档。",
+      "041": "保留契约 074 内存逐值写入语义（误差 0）；CA3 缓冲 means/m2/counts 默认改为 persist_buffers=False（不随 state_dict() 导出），支持显式开启。",
+      "097": "保留默认 equal_degree=False 基线平均度断言并更正模块说明；新增 equal_degree=True 等密度对比模式（含保边重连 _rewired_ring）。",
+      "110": "基准显示标签与文档更正为 Wake-Only Slow Adam (No Sleep)，字典键 wake_only_sgd 为兼容既有物理检查脚本保留。"
+    },
+    "verification": {
+      "pytest_full_pre_archive_refresh": "640 passed, 1 skipped, 2 failed (仅旧 SOURCE SHA256 归档校验), 244 subtests passed",
+      "pytest_post_refresh_targeted": "test_b9_acceptance_regressions + test_audit123_group_d1 -k 'test_issue_114 or 113 or baryogenesis': 4 passed",
+      "smoke_test_pre_in_proj_init": "16/16 checks passed",
+      "baryogenesis_physics_check": "exit 0 (full_chiral_boltzmann=95.0%, legacy_stateless=78.8%, chiral_no_cp=51.2%)",
+      "operator_independence_verification": "exit 0 (38/38 isolated pass, 5/5 dimensions pass)",
+      "check_wpdu_archive": "38 passed, 37/37 invalid archives rejected",
+      "check_operator_coverage_archive": "4 groups, 0 counterexamples (without --full-spin)",
+      "verify_operator_goals_archive": "95 theorems + 5 empirical assertions passed (without --spin)",
+      "check_gpu_launch_opt": "python -O viz/check_gpu_launch.py: 14/14 PASS",
+      "viral_ecology_physics_check": "5/5 PASS",
+      "c99_quine_clang_check": "exit 0 (118007 == 118007 bytes, exact_match=True, ast_match=True)"
+    }
+  }
 }

@@ -94,6 +94,25 @@ class InfoState:
                 raise ValueError(msg)
             if not np.isfinite(metric_arr).all():
                 raise ValueError("InfoState.metric must contain only finite values.")
+            is_complex_m = np.iscomplexobj(metric_arr)
+            metric_check = metric_arr.astype(
+                np.complex128 if is_complex_m else np.float64, copy=False
+            )
+            scale = float(np.max(np.abs(metric_check))) if metric_check.size else 0.0
+            rel_tol = 1e-5 if metric_arr.dtype in (np.float32, np.complex64) else 1e-12
+            tol = rel_tol * scale
+            if not np.allclose(
+                metric_check, metric_check.conj().T, rtol=rel_tol, atol=tol
+            ):
+                raise ValueError("InfoState.metric must be symmetric/Hermitian.")
+            herm = 0.5 * (metric_check + metric_check.conj().T)
+            min_eig = float(np.min(np.linalg.eigvalsh(herm))) if d > 0 else 0.0
+            if min_eig < -tol:
+                msg = (
+                    "InfoState.metric must be positive semi-definite "
+                    f"(min eigenvalue {min_eig:.3e} < -{tol:.3e})."
+                )
+                raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -424,45 +443,74 @@ def cross_modal_align_loss_np(
     metric_b: np.ndarray,
     fiber_a: np.ndarray | None = None,
     fiber_b: np.ndarray | None = None,
-    rank_tol: float = 1e-12,
-    fiber_floor: float = 1e-6,
+    rank_tol: float | None = None,
+    fiber_floor: float | None = None,
+    config: CrossModalSemigroupConfig | None = None,
 ) -> dict[str, float]:
     """Compute zero-ridge common-support alignment loss and fiber guard metrics.
 
     Uses ``common_subspace_spectral_ratio_np`` so alignment on the shared base
     space is strictly invariant under independent positive metric scalings.
+    When ``config`` is provided, its ``rank_tol`` and ``fiber_floor`` supply
+    defaults for omitted arguments.
     Note: ``fiber_collapse_penalty`` only guards total squared energy against
     ``fiber_floor`` (non-zero norm); inspect ``fiber_var_a`` / ``fiber_var_b``
     separately when checking variance across samples.
     """
+    eff_rank_tol = (
+        (config.rank_tol if config is not None else 1e-12)
+        if rank_tol is None
+        else float(rank_tol)
+    )
+    eff_fiber_floor = (
+        (config.fiber_floor if config is not None else 1e-6)
+        if fiber_floor is None
+        else float(fiber_floor)
+    )
+    if not math.isfinite(eff_rank_tol) or eff_rank_tol <= 0.0:
+        raise ValueError(f"rank_tol must be finite and strictly positive (got {eff_rank_tol}).")
+    if not math.isfinite(eff_fiber_floor) or eff_fiber_floor < 0.0:
+        raise ValueError(f"fiber_floor must be finite and non-negative (got {eff_fiber_floor}).")
+
+    fa_arr = np.asarray(fiber_a) if fiber_a is not None else None
+    fb_arr = np.asarray(fiber_b) if fiber_b is not None else None
+    if fa_arr is not None and not np.isfinite(fa_arr).all():
+        raise ValueError("fiber_a must contain only finite values.")
+    if fb_arr is not None and not np.isfinite(fb_arr).all():
+        raise ValueError("fiber_b must contain only finite values.")
+
     d_sr, common_rank, rank_mismatch = common_subspace_spectral_ratio_np(
         metric_a,
         metric_b,
-        rank_tol=rank_tol,
+        rank_tol=eff_rank_tol,
     )
     g1 = np.asarray(metric_a, dtype=np.float64)
     g2 = np.asarray(metric_b, dtype=np.float64)
     evals1 = np.linalg.eigvalsh(0.5 * (g1 + g1.T))
     evals2 = np.linalg.eigvalsh(0.5 * (g2 + g2.T))
-    rank_a = int(np.sum(evals1 > rank_tol * float(np.max(evals1))))
-    rank_b = int(np.sum(evals2 > rank_tol * float(np.max(evals2))))
-    fiber_energy_a = float(np.sum(np.abs(fiber_a) ** 2)) if fiber_a is not None else 0.0
-    fiber_energy_b = float(np.sum(np.abs(fiber_b) ** 2)) if fiber_b is not None else 0.0
+    rank_a = int(np.sum(evals1 > eff_rank_tol * float(np.max(evals1))))
+    rank_b = int(np.sum(evals2 > eff_rank_tol * float(np.max(evals2))))
+    fiber_energy_a = float(np.sum(np.abs(fa_arr) ** 2)) if fa_arr is not None else 0.0
+    fiber_energy_b = float(np.sum(np.abs(fb_arr) ** 2)) if fb_arr is not None else 0.0
     fiber_var_a = (
-        float(np.mean(np.var(fiber_a, axis=0)))
-        if fiber_a is not None and np.asarray(fiber_a).ndim >= 2
-        else (float(np.var(fiber_a)) if fiber_a is not None else 0.0)
+        float(np.mean(np.var(fa_arr, axis=0)))
+        if fa_arr is not None and fa_arr.ndim >= 2
+        else (float(np.var(fa_arr)) if fa_arr is not None else 0.0)
     )
     fiber_var_b = (
-        float(np.mean(np.var(fiber_b, axis=0)))
-        if fiber_b is not None and np.asarray(fiber_b).ndim >= 2
-        else (float(np.var(fiber_b)) if fiber_b is not None else 0.0)
+        float(np.mean(np.var(fb_arr, axis=0)))
+        if fb_arr is not None and fb_arr.ndim >= 2
+        else (float(np.var(fb_arr)) if fb_arr is not None else 0.0)
     )
     penalty_a = (
-        float(max(0.0, fiber_floor - fiber_energy_a)) if fiber_a is not None else 0.0
+        float(np.maximum(0.0, eff_fiber_floor - fiber_energy_a))
+        if fa_arr is not None
+        else 0.0
     )
     penalty_b = (
-        float(max(0.0, fiber_floor - fiber_energy_b)) if fiber_b is not None else 0.0
+        float(np.maximum(0.0, eff_fiber_floor - fiber_energy_b))
+        if fb_arr is not None
+        else 0.0
     )
     return {
         "d_sr_shared": float(d_sr),
@@ -499,6 +547,22 @@ if HAS_TORCH:
             self.mix_logit = nn.Parameter(torch.full((1,), math.log(3.0)))
             self.skew_a = nn.Parameter(torch.zeros(d, d))
             self.skew_b = nn.Parameter(torch.zeros(d, d))
+
+        def align_loss(
+            self,
+            metric_a: np.ndarray,
+            metric_b: np.ndarray,
+            fiber_a: np.ndarray | None = None,
+            fiber_b: np.ndarray | None = None,
+        ) -> dict[str, float]:
+            """Compute alignment loss using this layer's ``rank_tol`` and ``fiber_floor``."""
+            return cross_modal_align_loss_np(
+                metric_a,
+                metric_b,
+                fiber_a=fiber_a,
+                fiber_b=fiber_b,
+                config=self.config,
+            )
 
         def forward(
             self,

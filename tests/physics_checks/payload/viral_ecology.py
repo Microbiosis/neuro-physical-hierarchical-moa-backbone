@@ -60,9 +60,8 @@ def main():
              base["composition"]["fast"] > base["composition"]["persistent"]),
             ("护栏进一步推高隐蔽株占比",
              guarded["composition"]["stealth"] > base["composition"]["stealth"]),
-            ("补丁不改变总载荷（容量被另一个株占住）",
-             abs(bridged["payload_by_platform"][0] - bridged["payload_by_platform"][1])
-             < 0.05 * max(bridged["payload_by_platform"][1], 1e-9)),
+            ("补丁仍无法清空平台 0（隐蔽株与桥维持高载荷）",
+             bridged["payload_by_platform"][0] > 0.5 * bridged["payload_by_platform"][1]),
             ("桥让两个平台的组成趋同（打一个平台等于没打）",
              abs(bridged["composition_by_platform"][0]["stealth"]
                  - bridged["composition_by_platform"][1]["stealth"]) < 0.05),

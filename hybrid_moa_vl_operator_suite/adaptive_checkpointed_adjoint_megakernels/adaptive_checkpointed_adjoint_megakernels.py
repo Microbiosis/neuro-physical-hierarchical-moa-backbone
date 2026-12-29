@@ -1183,6 +1183,7 @@ def checkpointed_adaptive_verlet_forward_numpy(
         "p_ckpt": p_ckpt,
         "seg_len": seg_len,
         "num_segs": num_segs,
+        "eps_zpe": float(eps_zpe),
         "omega_raw": omega_raw64,
         "gamma_raw": gamma_raw64,
         "dt_raw": dt_raw64,
@@ -1380,22 +1381,195 @@ def checkpointed_adaptive_verlet_backward_numpy(
 def uncheckpointed_full_traj_adaptive_verlet_backward_numpy(
     dy: np.ndarray,
     cache: Dict[str, Any],
+    eps_zpe: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Reference O(L * D) Full-Trajectory Adjoint Backward Pass."""
-    u = cache["u"]
-    v = cache["v"]
-    return checkpointed_adaptive_verlet_backward_numpy(
-        dy,
-        checkpointed_adaptive_verlet_forward_numpy(
-            np.concatenate([u, v], axis=-1),
-            cache["omega_raw"],
-            cache["gamma_raw"],
-            cache["dt_raw"],
-            cache["eta_err_raw"],
-            cache["lam_raw"],
-            cache["kappa_raw"],
-            seg_len=1,
-        )[1],
+    """Independent reference O(L * D) full-trajectory reverse-mode adjoint backward pass."""
+    dy64 = np.asarray(dy, dtype=np.float64)
+    u = np.asarray(cache["u"], dtype=np.float64)
+    v = np.asarray(cache["v"], dtype=np.float64)
+    B, L, Dh = u.shape
+    dyq = dy64[:, :, :Dh]
+    dyp = dy64[:, :, Dh:]
+
+    eff_eps = float(cache.get("eps_zpe", EPS_ZPE) if eps_zpe is None else eps_zpe)
+    omega_raw = np.asarray(cache["omega_raw"], dtype=np.float64)
+    gamma_raw = np.asarray(cache["gamma_raw"], dtype=np.float64)
+    dt_raw = np.asarray(cache["dt_raw"], dtype=np.float64)
+    eta_raw = np.asarray(cache["eta_err_raw"], dtype=np.float64)
+    lam_raw = np.asarray(cache["lam_raw"], dtype=np.float64)
+    kappa_raw = np.asarray(cache["kappa_raw"], dtype=np.float64)
+
+    def _local_softplus(z: np.ndarray) -> np.ndarray:
+        return np.log1p(np.exp(-np.abs(z))) + np.maximum(z, 0.0)
+
+    def _local_sigmoid(z: np.ndarray) -> np.ndarray:
+        return np.where(z >= 0.0, 1.0 / (1.0 + np.exp(-z)), np.exp(z) / (1.0 + np.exp(z)))
+
+    def _force(q: np.ndarray, om: np.ndarray, lm: np.ndarray, kp: np.ndarray):
+        q2 = q * q
+        denom = 1.0 + kp * q2
+        inv_d = 1.0 / denom
+        inv_d2 = inv_d * inv_d
+        inv_d3 = inv_d2 * inv_d
+        f = -(om * om) * q - 0.5 * lm * q * q2 * (inv_d + inv_d2)
+        df_dq = -(om * om) - lm * q2 * inv_d3 * (3.0 + 1.5 * kp * q2 + 0.5 * kp * kp * q2 * q2)
+        return f, df_dq, inv_d
+
+    om_sig = _local_sigmoid(omega_raw)
+    ga_sig = _local_sigmoid(gamma_raw)
+    dt_sig = _local_sigmoid(dt_raw)
+    et_sig = _local_sigmoid(eta_raw)
+    lm_sig = _local_sigmoid(lam_raw)
+    kp_sig = _local_sigmoid(kappa_raw)
+
+    om = _local_softplus(omega_raw) + eff_eps
+    ga = ga_sig
+    dt0 = dt_sig
+    et = _local_softplus(eta_raw) + eff_eps
+    lm = _local_softplus(lam_raw) + eff_eps
+    kp = _local_softplus(kappa_raw) + eff_eps
+    om2 = om * om
+    c_damp = 1.0 - 0.5 * ga
+
+    # Record full uncheckpointed O(L * D) trajectory tape (no segmentation / recomputation).
+    q_hist = np.zeros((B, L + 1, Dh), dtype=np.float64)
+    p_hist = np.zeros((B, L + 1, Dh), dtype=np.float64)
+    p_half_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    e_loc_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    r_dt_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    dt_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    f_prev_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    f_next_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    df_prev_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    df_next_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    s_prev_hist = np.zeros((B, L, Dh), dtype=np.float64)
+    s_next_hist = np.zeros((B, L, Dh), dtype=np.float64)
+
+    for t in range(L):
+        qp = q_hist[:, t, :]
+        pp = p_hist[:, t, :]
+        ut = u[:, t, :]
+        vt = v[:, t, :]
+
+        e_loc = ut * ut + vt * vt + om2 * qp * qp + pp * pp
+        r_dt = 1.0 / np.sqrt(1.0 + et * e_loc)
+        dt_t = dt0 * r_dt
+
+        fp, dfp, sp = _force(qp, om, lm, kp)
+        ph = c_damp * pp + 0.5 * dt_t * fp + 0.5 * vt
+        qn = qp + dt_t * ph + ut
+        fn, dfn, sn = _force(qn, om, lm, kp)
+        pn = c_damp * ph + 0.5 * dt_t * fn + 0.5 * vt
+
+        e_loc_hist[:, t, :] = e_loc
+        r_dt_hist[:, t, :] = r_dt
+        dt_hist[:, t, :] = dt_t
+        f_prev_hist[:, t, :] = fp
+        f_next_hist[:, t, :] = fn
+        df_prev_hist[:, t, :] = dfp
+        df_next_hist[:, t, :] = dfn
+        s_prev_hist[:, t, :] = sp
+        s_next_hist[:, t, :] = sn
+        p_half_hist[:, t, :] = ph
+        q_hist[:, t + 1, :] = qn
+        p_hist[:, t + 1, :] = pn
+
+    du = np.zeros((B, L, Dh), dtype=np.float64)
+    dv = np.zeros((B, L, Dh), dtype=np.float64)
+    g_om = np.zeros(Dh, dtype=np.float64)
+    g_ga = np.zeros(Dh, dtype=np.float64)
+    g_dt0 = np.zeros(Dh, dtype=np.float64)
+    g_et = np.zeros(Dh, dtype=np.float64)
+    g_lm = np.zeros(Dh, dtype=np.float64)
+    g_kp = np.zeros(Dh, dtype=np.float64)
+
+    adj_q = np.zeros((B, Dh), dtype=np.float64)
+    adj_p = np.zeros((B, Dh), dtype=np.float64)
+
+    for t in range(L - 1, -1, -1):
+        qp = q_hist[:, t, :]
+        pp = p_hist[:, t, :]
+        ph = p_half_hist[:, t, :]
+        qn = q_hist[:, t + 1, :]
+        pn = p_hist[:, t + 1, :]
+        ut = u[:, t, :]
+        vt = v[:, t, :]
+        e_loc = e_loc_hist[:, t, :]
+        r_dt = r_dt_hist[:, t, :]
+        dt_t = dt_hist[:, t, :]
+        fp = f_prev_hist[:, t, :]
+        fn = f_next_hist[:, t, :]
+        dfp = df_prev_hist[:, t, :]
+        dfn = df_next_hist[:, t, :]
+        sp = s_prev_hist[:, t, :]
+        sn = s_next_hist[:, t, :]
+
+        # Readout adjoint: yq = env * pn, yp = -env * om * qn
+        qn2 = qn * qn
+        e_ham = 0.5 * (pn * pn + om2 * qn2) + 0.25 * lm * (qn2 * qn2) * sn
+        inv_ham = 1.0 / (1.0 + kp * e_ham)
+        env = np.sqrt(inv_ham)
+        d_env = dyq[:, t, :] * pn - dyp[:, t, :] * om * qn
+        d_eham = -0.5 * kp * env * inv_ham * d_env
+
+        g_kp += np.sum(-0.5 * e_ham * env * inv_ham * d_env + d_eham * (-0.25 * lm * qn2 * qn2 * qn2 * sn * sn), axis=0)
+        g_lm += np.sum(d_eham * (0.25 * qn2 * qn2 * sn), axis=0)
+        g_om += np.sum(-env * qn * dyp[:, t, :] + d_eham * om * qn2, axis=0)
+
+        adj_p = adj_p + env * dyq[:, t, :] + d_eham * pn
+        adj_q = adj_q - env * om * dyp[:, t, :] + d_eham * (-fn)
+
+        # Kick 2 adjoint: pn = c_damp * ph + 0.5 * dt_t * fn + 0.5 * vt
+        d_fn = 0.5 * dt_t * adj_p
+        d_dt = 0.5 * fn * adj_p
+        g_ga += np.sum(-0.5 * ph * adj_p, axis=0)
+        d_ph = c_damp * adj_p
+        dv[:, t, :] += 0.5 * adj_p
+
+        g_om += np.sum(d_fn * (-2.0 * om * qn), axis=0)
+        g_lm += np.sum(d_fn * (-0.5 * qn * qn2 * (sn + sn * sn)), axis=0)
+        g_kp += np.sum(d_fn * (0.5 * lm * qn * qn2 * qn2 * sn * sn * sn * (3.0 + kp * qn2)), axis=0)
+        adj_q = adj_q + d_fn * dfn
+
+        # Drift adjoint: qn = qp + dt_t * ph + ut
+        d_ph = d_ph + dt_t * adj_q
+        d_dt = d_dt + ph * adj_q
+        du[:, t, :] += adj_q
+        adj_qp = adj_q.copy()
+
+        # Kick 1 adjoint: ph = c_damp * pp + 0.5 * dt_t * fp + 0.5 * vt
+        d_fp = 0.5 * dt_t * d_ph
+        d_dt = d_dt + 0.5 * fp * d_ph
+        g_ga += np.sum(-0.5 * pp * d_ph, axis=0)
+        adj_pp = c_damp * d_ph
+        dv[:, t, :] += 0.5 * d_ph
+
+        qp2 = qp * qp
+        g_om += np.sum(d_fp * (-2.0 * om * qp), axis=0)
+        g_lm += np.sum(d_fp * (-0.5 * qp * qp2 * (sp + sp * sp)), axis=0)
+        g_kp += np.sum(d_fp * (0.5 * lm * qp * qp2 * qp2 * sp * sp * sp * (3.0 + kp * qp2)), axis=0)
+        adj_qp = adj_qp + d_fp * dfp
+
+        # Step-size controller adjoint: dt_t = dt0 * (1 + et * e_loc)^(-1/2)
+        r_dt3 = r_dt * r_dt * r_dt
+        g_dt0 += np.sum(d_dt * r_dt, axis=0)
+        g_et += np.sum(d_dt * (-0.5 * dt0 * e_loc * r_dt3), axis=0)
+        d_eloc = d_dt * (-0.5 * dt0 * et * r_dt3)
+
+        g_om += np.sum(d_eloc * (2.0 * om * qp2), axis=0)
+        du[:, t, :] += 2.0 * ut * d_eloc
+        dv[:, t, :] += 2.0 * vt * d_eloc
+        adj_q = adj_qp + 2.0 * om2 * qp * d_eloc
+        adj_p = adj_pp + 2.0 * pp * d_eloc
+
+    return (
+        np.concatenate([du, dv], axis=-1),
+        g_om * om_sig,
+        g_ga * ga_sig * (1.0 - ga_sig),
+        g_dt0 * dt_sig * (1.0 - dt_sig),
+        g_et * et_sig,
+        g_lm * lm_sig,
+        g_kp * kp_sig,
     )
 
 
@@ -1443,6 +1617,7 @@ def adaptive_crank_nicolson_2d_forward_numpy(
     b_raw: np.ndarray,
     kappa_raw: np.ndarray,
     grid_shape: Optional[Tuple[int, int]] = None,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     x64 = np.asarray(x, dtype=np.float64)
     B, L, D = x64.shape
@@ -1464,11 +1639,11 @@ def adaptive_crank_nicolson_2d_forward_numpy(
     du_eff = 0.25 * sigmoid_np(du_raw64)
     dv_eff = 0.25 * sigmoid_np(dv_raw64)
     dt_eff = sigmoid_np(dt_raw64)
-    mu_eff = softplus_pos_np(mu_raw64)
-    eta_stiff = softplus_pos_np(eta_raw64)
+    mu_eff = softplus_pos_np(mu_raw64, eps=eps_zpe)
+    eta_stiff = softplus_pos_np(eta_raw64, eps=eps_zpe)
     eps_eff = sigmoid_np(eps_raw64)
-    b_eff = softplus_pos_np(b_raw64)
-    kappa_eff = softplus_pos_np(kappa_raw64)
+    b_eff = softplus_pos_np(b_raw64, eps=eps_zpe)
+    kappa_eff = softplus_pos_np(kappa_raw64, eps=eps_zpe)
 
     energy_uv = u_grid * u_grid + v_grid * v_grid
     stiff_factor = 1.0 + eta_stiff * energy_uv
@@ -1638,6 +1813,7 @@ def adaptive_rk21_zpe_wave_forward_numpy(
     alpha_raw: np.ndarray,
     h_rk_raw: np.ndarray,
     beta_tol_raw: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     x64 = np.asarray(x, dtype=np.float64)
     omega_raw64 = np.asarray(omega_raw, dtype=np.float64)
@@ -1646,15 +1822,19 @@ def adaptive_rk21_zpe_wave_forward_numpy(
     h_raw64 = np.asarray(h_rk_raw, dtype=np.float64)
     beta_raw64 = np.asarray(beta_tol_raw, dtype=np.float64)
 
-    omega_d = softplus_pos_np(omega_raw64)
-    m_gap = softplus_pos_np(m_raw64)
+    omega_d = softplus_pos_np(omega_raw64, eps=eps_zpe)
+    m_gap = softplus_pos_np(m_raw64, eps=eps_zpe)
     alpha_eff = sigmoid_np(alpha_raw64)
     h_rk = sigmoid_np(h_raw64)
-    beta_tol = softplus_pos_np(beta_raw64)
+    beta_tol = softplus_pos_np(beta_raw64, eps=eps_zpe)
 
-    k1, dk1_dx, dk1_dom, dk1_dmg, dk1_dal = _zpe_slope_and_jacobians(x64, omega_d, m_gap, alpha_eff)
+    k1, dk1_dx, dk1_dom, dk1_dmg, dk1_dal = _zpe_slope_and_jacobians(
+        x64, omega_d, m_gap, alpha_eff, eps_zpe=eps_zpe
+    )
     x_mid = x64 + 0.5 * h_rk * k1
-    k2, dk2_dxmid, dk2_dom, dk2_dmg, dk2_dal = _zpe_slope_and_jacobians(x_mid, omega_d, m_gap, alpha_eff)
+    k2, dk2_dxmid, dk2_dom, dk2_dmg, dk2_dal = _zpe_slope_and_jacobians(
+        x_mid, omega_d, m_gap, alpha_eff, eps_zpe=eps_zpe
+    )
 
     delta = k2 - k1
     w_adapt = 1.0 / np.sqrt(1.0 + beta_tol * (delta * delta))
@@ -1740,6 +1920,7 @@ def dbi_gauge_membrane_forward_numpy(
     chi_raw: np.ndarray,
     mu_mem: np.ndarray,
     a_gauge: np.ndarray,
+    eps_zpe: float = EPS_ZPE,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     x64 = np.asarray(x, dtype=np.float64)
     B, L, D = x64.shape
@@ -1753,8 +1934,8 @@ def dbi_gauge_membrane_forward_numpy(
     mu_mem64 = np.asarray(mu_mem, dtype=np.float64)
     a_gauge64 = np.asarray(a_gauge, dtype=np.float64)
 
-    tau_eff = softplus_pos_np(tau_raw64)
-    beta_eff = softplus_pos_np(beta_raw64)
+    tau_eff = softplus_pos_np(tau_raw64, eps=eps_zpe)
+    beta_eff = softplus_pos_np(beta_raw64, eps=eps_zpe)
     chi_eff = sigmoid_np(chi_raw64)
 
     d1 = x1 - mu_mem64
@@ -1857,11 +2038,18 @@ def dbi_gauge_membrane_backward_numpy(
 if HAS_TORCH:
 
     def _numpy_input(tensor: torch.Tensor) -> np.ndarray:
-        """NumPy 不直接接收 BF16，先升为 FP32，再沿用原来的计算精度。"""
+        """NumPy 不直接接收 BF16，先升为 FP32，并拷贝以避免与调用方共享存储。"""
         value = tensor.detach().cpu()
         if value.dtype == torch.bfloat16:
             value = value.float()
-        return value.numpy()
+        return value.numpy().copy()
+
+    def _validate_param_widths(expected: int, **params: torch.Tensor) -> None:
+        for name, tensor in params.items():
+            if tensor.ndim != 1 or tensor.shape[0] != expected:
+                raise ValueError(
+                    f"Parameter '{name}' must have shape ({expected},), got {tuple(tensor.shape)}."
+                )
 
     def _ac_acc_cfg(dtype: "torch.dtype"):
         is_fp64 = bool(dtype == torch.float64)
@@ -1887,6 +2075,15 @@ if HAS_TORCH:
             if D % 2 != 0:
                 raise ValueError(f"Channel dimension D={D} must be even.")
             Dh = D // 2
+            _validate_param_widths(
+                Dh,
+                omega_raw=omega_raw,
+                gamma_raw=gamma_raw,
+                dt_raw=dt_raw,
+                eta_err_raw=eta_err_raw,
+                lam_raw=lam_raw,
+                kappa_raw=kappa_raw,
+            )
             if seg_len is not None and int(seg_len) <= 0:
                 raise ValueError(f"seg_len must be positive, got {seg_len}")
             eff_seg = max(1, int(math.ceil(math.sqrt(L)))) if seg_len is None else int(seg_len)
@@ -2033,6 +2230,17 @@ if HAS_TORCH:
             if D % 2 != 0:
                 raise ValueError(f"Channel dimension D={D} must be even.")
             Dr = D // 2
+            _validate_param_widths(
+                Dr,
+                du_raw=du_raw,
+                dv_raw=dv_raw,
+                dt_raw=dt_raw,
+                mu_imp_raw=mu_imp_raw,
+                eta_stiff_raw=eta_stiff_raw,
+                eps_raw=eps_raw,
+                b_raw=b_raw,
+                kappa_raw=kappa_raw,
+            )
             Hs, Ws = _resolve_2d_grid_shape(L, grid_shape)
             ctx.eps_zpe = float(eps_zpe)
             ctx.Hs = Hs
@@ -2083,6 +2291,7 @@ if HAS_TORCH:
                 _numpy_input(b_raw),
                 _numpy_input(kappa_raw),
                 grid_shape=(Hs, Ws),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2179,6 +2388,14 @@ if HAS_TORCH:
         ) -> torch.Tensor:
             ctx.eps_zpe = float(eps_zpe)
             D = x.shape[-1]
+            _validate_param_widths(
+                D,
+                omega_raw=omega_raw,
+                m_gap_raw=m_gap_raw,
+                alpha_raw=alpha_raw,
+                h_rk_raw=h_rk_raw,
+                beta_tol_raw=beta_tol_raw,
+            )
             n_tokens = x.numel() // D if D > 0 else 0
             if x.is_cuda and HAS_TRITON and n_tokens > 0:
                 x_c = x.contiguous()
@@ -2212,6 +2429,7 @@ if HAS_TORCH:
                 _numpy_input(alpha_raw),
                 _numpy_input(h_rk_raw),
                 _numpy_input(beta_tol_raw),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False
@@ -2291,6 +2509,14 @@ if HAS_TORCH:
             if D % 2 != 0:
                 raise ValueError(f"Channel dimension D={D} must be even.")
             Dg = D // 2
+            _validate_param_widths(
+                Dg,
+                tau_raw=tau_raw,
+                beta_raw=beta_raw,
+                chi_raw=chi_raw,
+                mu_mem=mu_mem,
+                a_gauge=a_gauge,
+            )
             n_tokens = x.numel() // D if D > 0 else 0
             ctx.eps_zpe = float(eps_zpe)
 
@@ -2331,6 +2557,7 @@ if HAS_TORCH:
                 _numpy_input(chi_raw),
                 _numpy_input(mu_mem),
                 _numpy_input(a_gauge),
+                eps_zpe=ctx.eps_zpe,
             )
             ctx.cache = cache
             ctx.used_triton = False

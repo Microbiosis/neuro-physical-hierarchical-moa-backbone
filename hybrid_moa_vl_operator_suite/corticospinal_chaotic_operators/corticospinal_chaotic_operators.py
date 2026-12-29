@@ -2207,7 +2207,7 @@ if HAS_TORCH:
             torch.manual_seed(seed)
             net_m = _Wrapper(key, in_dim=2, D=32, tau_max=16.0, dt=0.12).to(dev)
             opt_m = torch.optim.Adam(net_m.parameters(), lr=8e-3)
-            for _ in range(120):
+            for _ in range(epochs):
                 opt_m.zero_grad()
                 F.mse_loss(net_m(Xtr_m)[:, 16:, :], Ytr_m[:, 16:, :]).backward()
                 torch.nn.utils.clip_grad_norm_(net_m.parameters(), 2.0)
