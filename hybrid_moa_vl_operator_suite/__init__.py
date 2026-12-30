@@ -30,10 +30,11 @@ _MISSING = object()
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 _OPTIONAL_EXTERNAL_DEPS = {"torch", "triton", "scipy"}
 _CLI_ONLY_SYMBOLS = {"main"}
-_SKIP_MODULE_ALIASES = {"torch", "nn", "F", "np", "HAS_NUMBA", "HAS_TRITON", "LN2", "SSA_FORWARD_IR_SPEC"}
+_SKIP_MODULE_ALIASES = {"torch", "nn", "F", "np", "HAS_TORCH", "HAS_NUMBA", "HAS_TRITON", "LN2", "SSA_FORWARD_IR_SPEC"}
 _CANONICAL_EXPORTS: Dict[str, Tuple[str, str]] = {
     "ViralHostOperator": ("payload.viral_operator", "payload.viral_operator"),
     "Edge": ("payload.viral_operator", "payload.viral_operator"),
+    "RMSNorm": ("moa_operators.moa_operators", "moa_operators.moa_operators"),
 }
 _LOADED_MODULES: Dict[str, ModuleType] = {}
 _SYMBOL_TO_MODULE: Optional[Dict[str, Tuple[str, str]]] = None
