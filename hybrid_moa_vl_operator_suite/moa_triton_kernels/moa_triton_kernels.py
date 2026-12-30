@@ -411,6 +411,8 @@ if HAS_TRITON:
         out = torch.empty_like(v_vis, memory_format=torch.contiguous_format)
         if num_rows == 0 or D == 0:
             return out
+        if D > 1024:
+            raise ValueError(f"Single-block Triton kernel supports D <= 1024, got D={D}; use PyTorch eager fallback for wider tensors.")
         block_d = triton.next_power_of_2(D)
         grid = (triton.cdiv(num_rows, 1),)
         acc_dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
@@ -669,7 +671,7 @@ def fused_cross_modal_vl_bilinear_triton(
     if not HAS_TORCH:
         raise ImportError("双线性融合需要 PyTorch")
     args = (v_vis, t_txt, c_align, alpha_vis, alpha_txt, beta_bilin)
-    if HAS_TRITON and v_vis.is_cuda:
+    if HAS_TRITON and v_vis.is_cuda and v_vis.shape[-1] <= 1024:
         return _BilinearFusion.apply(*args, lam_norm)
     _validate_vl_bilinear_inputs(*args)
     dtype = torch.float64 if v_vis.dtype == torch.float64 else torch.float32
@@ -687,7 +689,7 @@ def persistent_moa_megakernel_triton(
     if not HAS_TORCH:
         raise ImportError("稀疏聚合需要 PyTorch")
     args = (proposals, gamma, scale, topk_idx, topk_weights)
-    if HAS_TRITON and proposals.is_cuda:
+    if HAS_TRITON and proposals.is_cuda and proposals.shape[-1] <= 1024:
         return _SparseAggregation.apply(*args, eps, num_sms)
     _, _, _, d, _ = _validate_sparse_topk_inputs(*args)
     dtype = torch.float64 if proposals.dtype == torch.float64 else torch.float32
