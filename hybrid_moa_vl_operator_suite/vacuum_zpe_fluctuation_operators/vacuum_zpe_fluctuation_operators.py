@@ -2006,7 +2006,15 @@ if HAS_TORCH:
             zero = x.square() + y.square() < torch.finfo(torch.float16).tiny ** 2
         else:
             zero = (x == 0) & (y == 0)
-        return x.masked_fill(zero, 1.0), y.masked_fill(zero, 0.0)
+        x_out = x.masked_fill(zero, 1.0)
+        y_out = y.masked_fill(zero, 0.0)
+        if fp16_safe_grad_clamp and sx.dtype == torch.float16 and (x_out.requires_grad or y_out.requires_grad):
+            fp16_max = float(torch.finfo(torch.float16).max)
+            if x_out.requires_grad:
+                x_out.register_hook(lambda g: torch.clamp(g, -fp16_max, fp16_max))
+            if y_out.requires_grad:
+                y_out.register_hook(lambda g: torch.clamp(g, -fp16_max, fp16_max))
+        return x_out, y_out
 
 
     def _stokes_half_phase(sx: torch.Tensor, sy: torch.Tensor, *, offset: float = 0.0,
