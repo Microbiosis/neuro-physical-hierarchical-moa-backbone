@@ -1318,6 +1318,21 @@ if HAS_TORCH:
             self.register_buffer("m2", torch.zeros(n_slots, d_in), persistent=self.persist_buffers)
             self.register_buffer("counts", torch.zeros(n_slots), persistent=self.persist_buffers)
 
+        def export_memory_state(self) -> Dict[str, "torch.Tensor"]:
+            """Explicitly snapshot CA3 statistics even when persist_buffers=False."""
+            return {
+                "means": self.means.detach().clone(),
+                "m2": self.m2.detach().clone(),
+                "counts": self.counts.detach().clone(),
+            }
+
+        def load_memory_state(self, state: Dict[str, "torch.Tensor"]) -> None:
+            """Restore CA3 statistics exported by export_memory_state()."""
+            with torch.no_grad():
+                self.means.copy_(state["means"].to(device=self.means.device, dtype=self.means.dtype))
+                self.m2.copy_(state["m2"].to(device=self.m2.device, dtype=self.m2.dtype))
+                self.counts.copy_(state["counts"].to(device=self.counts.device, dtype=self.counts.dtype))
+
         @torch.no_grad()
         def reset(self) -> None:
             self.means.zero_()
@@ -2126,7 +2141,7 @@ if HAS_TORCH:
                 Xtr, Ytr, _, _ = tasks[t]
                 Xtr, Ytr = Xtr.to(dev), Ytr.to(dev)
                 # Key "wake_only_sgd" retained for backward compatibility; uses Adam.
-                if key == "wake_only_sgd":
+                if key in ("wake_only_sgd", "wake_only_adam"):
                     opt = torch.optim.Adam(
                         list(m.neo_enc.parameters()) + list(m.neo_head.parameters()), lr=3e-3
                     )
