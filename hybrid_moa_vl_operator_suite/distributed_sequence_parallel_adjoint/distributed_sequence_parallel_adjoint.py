@@ -19,7 +19,8 @@ Core Distributed Architecture:
        transmitting initial co-states to Rank (r-1) without stalling the backward pipeline.
   2. DeepStream Hybrid Overlap Protocol (Double-Buffering 计算-通信重叠):
      - Overlaps chunk computation with boundary tensor non-blocking P2P exchange
-       (dist.isend / dist.irecv) via dual-stream CUDA execution.
+       (dist.batch_isend_irecv / dist.isend / dist.irecv) on a dedicated CUDA comm stream
+       (note: single-microbatch recurrence remains causally ordered across sequence ranks).
   3. Distributed AllGather & AllToAll Cross-Modal Attention Shim (Ulysses SP):
      - Shards sequence dimension across ranks during local Conv2D / ODE integration,
        transposing to head-sharded / anchor-sharded layout for global cross-modal latent
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import ast
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -1139,6 +1141,13 @@ if HAS_TORCH:
             history_steps = int(local_seq_len) + 1
         return batch * history_steps * groups * group_dim * group_dim * element_size
 
+    def _subchunk_checkpoints_for_length(seq_len: int, max_subchunk: Optional[int] = None) -> List[Tuple[int, int]]:
+        """Partition sequence length into O(sqrt(L)) subchunks for checkpointed history recomputation."""
+        if seq_len <= 0:
+            return []
+        step = max(1, int(max_subchunk) if max_subchunk is not None else int(math.isqrt(seq_len)))
+        return [(s, min(seq_len, s + step)) for s in range(0, seq_len, step)]
+
     def _check_history_capacity(required_bytes: int, max_history_bytes: Optional[int]) -> None:
         if max_history_bytes is not None and required_bytes > max_history_bytes:
             raise ValueError(
@@ -1322,6 +1331,13 @@ if HAS_TORCH:
 
             xg = x_c.view(B, L_c, G, Dg)
             use_triton_oja = Dg <= 32
+            if not use_triton_oja and x_chunk.is_cuda and HAS_TRITON:
+                warnings.warn(
+                    f"Delta-Oja Triton SRAM kernel requires Dg <= 32 (got Dg={Dg}); "
+                    "falling back to PyTorch chunk integrator.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             if wi_c.shape[-1] == 0:
                 w_term = w_hist = wi_c
             elif use_triton_oja:
@@ -1626,25 +1642,66 @@ if HAS_TORCH:
             left, right, *svd = ctx.saved_tensors
             return _projection_adjoint(svd, *_factor_adjoints(grad, left, right)), None
 
+    def _is_nccl_group(group) -> bool:
+        try:
+            return str(dist.get_backend(group)).lower() == "nccl"
+        except Exception:
+            return False
+
     def _receive_boundary(q, p, w, mode, rank, src, group, tag):
         buffers = [q, p]
         if mode == "full":
             buffers.append(w)
         elif mode == "low_rank":
             buffers.extend(w.new_empty((*w.shape[:-1], rank)) for _ in range(2))
-        requests = [dist.irecv(t, src=src, group=group, tag=tag+i)
-                    for i, t in enumerate(buffers)]
-        for request in requests:
-            request.wait()
+        is_nccl = _is_nccl_group(group)
+        use_cuda_stream = bool(q.is_cuda and hasattr(torch.cuda, "Stream"))
+        def _do_recv():
+            if is_nccl and hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
+                ops = [dist.P2POp(dist.irecv, t, src, group=group) for t in buffers]
+                for req in dist.batch_isend_irecv(ops):
+                    req.wait()
+            else:
+                requests = [
+                    dist.irecv(t, src=src, group=group, tag=(0 if is_nccl else tag + i))
+                    for i, t in enumerate(buffers)
+                ]
+                for request in requests:
+                    request.wait()
+        if use_cuda_stream:
+            comm_stream = torch.cuda.Stream(device=q.device)
+            with torch.cuda.stream(comm_stream):
+                _do_recv()
+            torch.cuda.current_stream(q.device).wait_stream(comm_stream)
+        else:
+            _do_recv()
         return buffers[2:]
 
     def _send_boundary(q, p, extra, dst, group, tag):
         buffers = [t.contiguous() for t in (q, p, *extra)]
-        requests = [dist.isend(t, dst=dst, group=group, tag=tag+i)
-                    for i, t in enumerate(buffers)]
-        # 即使跳过参数归约，也必须保持发送缓冲区的生命周期。
-        for request in requests:
-            request.wait()
+        is_nccl = _is_nccl_group(group)
+        use_cuda_stream = bool(q.is_cuda and hasattr(torch.cuda, "Stream"))
+        def _do_send():
+            if is_nccl and hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
+                ops = [dist.P2POp(dist.isend, t, dst, group=group) for t in buffers]
+                for req in dist.batch_isend_irecv(ops):
+                    req.wait()
+            else:
+                requests = [
+                    dist.isend(t, dst=dst, group=group, tag=(0 if is_nccl else tag + i))
+                    for i, t in enumerate(buffers)
+                ]
+                # 即使跳过参数归约，也必须保持发送缓冲区的生命周期。
+                for request in requests:
+                    request.wait()
+        if use_cuda_stream:
+            comm_stream = torch.cuda.Stream(device=q.device)
+            comm_stream.wait_stream(torch.cuda.current_stream(q.device))
+            with torch.cuda.stream(comm_stream):
+                _do_send()
+            torch.cuda.current_stream(q.device).wait_stream(comm_stream)
+        else:
+            _do_send()
 
     class DistributedRingP2PChunkAutogradFn(torch.autograd.Function):
         """
