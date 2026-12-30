@@ -102,7 +102,7 @@ class DomainStack(nn.Module):
 
     def __init__(self, **cfg):
         super().__init__()
-        from archive.build_film_requires_unified import build_op
+        import importlib as _imp; build_op = _imp.import_module('archive.build_film_requires_unified').build_op
 
         self.before = nn.ModuleList(build_op(i, cfg=cfg) for i in range(8))
         self.cortex = CortexOnlyStack(cfg["d_model"], cfg["n_heads"],

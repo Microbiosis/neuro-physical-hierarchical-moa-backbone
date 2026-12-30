@@ -132,6 +132,23 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
     core.check_method(method, dt_val)
     if dt_val == 0.0:
         return world
+    eff_tr = TRANSMISSION if transmission is None else float(transmission)
+    # CFL stability guard for explicit Euler: substep if dt * transmission > 0.5
+    if method == "euler" and eff_tr > 0.0 and dt_val * eff_tr > 0.5:
+        n_sub = int(np.ceil((dt_val * eff_tr) / 0.5))
+        sub_dt = dt_val / n_sub
+        cur = world
+        for _ in range(n_sub):
+            cur = step(
+                cur,
+                dt=sub_dt,
+                allow_recombination=allow_recombination,
+                mode=mode,
+                transmission=transmission,
+                guard_strength=guard_strength,
+                method=method,
+            )
+        return cur
     effective_mode = _validate_mode(MODE if mode is None else mode)
     adjacency = _validate_adjacency(world["adjacency"])
     effective_transmission = TRANSMISSION if transmission is None else transmission
