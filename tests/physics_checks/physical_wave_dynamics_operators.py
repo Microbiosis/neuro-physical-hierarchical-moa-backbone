@@ -153,7 +153,7 @@ def run_verification_suite() -> Dict[str, Any]:
     # Dimension 1: Zero Sibling Imports
     with open(_op.__file__, "r", encoding="utf-8") as f_src:
         tree = ast.parse(f_src.read())
-    std_and_allowed = {"__future__", "ast", "math", "sys", "dataclasses", "typing", "numpy", "torch", "triton"}
+    std_and_allowed = {"__future__", "ast", "collections", "math", "sys", "dataclasses", "typing", "numpy", "torch", "triton"}
     sibling_imports = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

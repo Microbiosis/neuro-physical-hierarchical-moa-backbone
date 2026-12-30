@@ -96,24 +96,29 @@ def initial_world(guard=0.20, seed=0):
             "neighbours": _make_ring(HOSTS)}
 
 
-def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_strength=None):
+def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_strength=None, *, method="euler"):
     dt_val = float(dt)
-    if not np.isfinite(dt_val) or dt_val < 0.0:
-        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    core.check_method(method, dt_val)
     if dt_val == 0.0:
         return world
     effective_guard_strength = GUARD_STRENGTH if guard_strength is None else guard_strength
     pool, p = world["pool"], world["payload"]
-    gain, stealth = traits(pool.alleles)
-    guard = world["guard"]
-    occupied = p.sum(axis=1, keepdims=True)
-    room = np.clip(1.0 - occupied, 0.0, None)
-    rep = 0.9 * p * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
-    rep = np.where(pool.alive[None, :], rep, 0.0)
-    delta = (gain[None, :] - 1.0) * rep - 0.15 * p - 0.10 * p
-    world["output"] = np.maximum(
-        world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
-    )
+
+    def terms(p):
+        gain, stealth = traits(pool.alleles)
+        guard = world["guard"]
+        occupied = p.sum(axis=1, keepdims=True)
+        room = np.clip(1.0 - occupied, 0.0, None)
+        rep = 0.9 * p * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
+        rep = np.where(pool.alive[None, :], rep, 0.0)
+        delta = (gain[None, :] - 1.0) * rep - 0.15 * p - 0.10 * p
+        return rep, delta
+
+    rep, delta = terms(p)
+    if method == "euler":
+        world["output"] = np.maximum(
+            world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
+        )
 
     # 点突变：换掉一个位点（事件率按 dt 缩放为 1 - exp(-rate * dt)）
     events = rep.sum(axis=0)
@@ -149,9 +154,18 @@ def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_streng
                 p[host, [a, b]] -= moved
                 p[host, child] += moved.sum()
 
-    delta += 0.06 * (world["neighbours"] @ world["output"])
+    if method == "rk2":
+        def rates(payload, output):
+            _, change = terms(payload)
+            change += 0.06 * (world["neighbours"] @ output)
+            return dict(payload=change, output=.30 * payload - .50 * output)
 
-    world["payload"] = np.maximum(p + dt_val * delta, 0.0)
+        values = dict(payload=p, output=world["output"])
+        world.update(core.heun_step(values, rates, dt_val))
+    else:
+        delta += 0.06 * (world["neighbours"] @ world["output"])
+
+        world["payload"] = np.maximum(p + dt_val * delta, 0.0)
     if guard_floor is not None:
         world["guard"] = np.maximum(world["guard"], guard_floor)
 
@@ -162,9 +176,10 @@ def step(world, dt=1.0, allow_recombination=True, guard_floor=None, guard_streng
     return world
 
 
-def simulate(world, steps=400, allow_recombination=True, guard_floor=None, guard_strength=None):
+def simulate(world, steps=400, allow_recombination=True, guard_floor=None, guard_strength=None, *, dt=1.0, method="euler"):
+    core.check_method(method, float(dt))
     for _ in range(steps):
-        step(world, allow_recombination=allow_recombination, guard_floor=guard_floor,
+        step(world, dt=dt, method=method, allow_recombination=allow_recombination, guard_floor=guard_floor,
              guard_strength=guard_strength)
     return world
 

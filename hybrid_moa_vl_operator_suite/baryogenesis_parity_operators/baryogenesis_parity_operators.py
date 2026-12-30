@@ -1794,6 +1794,10 @@ if HAS_TORCH:
 
             self.out_proj = nn.Linear(D, D, bias=False)
             self.out_norm = RMSNorm(D, eps=config.rms_norm_eps)
+            # Variance-preserving orthogonal init prevents Kaiming 1/3 shrinkage on linear projections.
+            with torch.no_grad():
+                nn.init.orthogonal_(self.in_proj.weight, gain=1.0)
+                nn.init.orthogonal_(self.out_proj.weight, gain=1.0)
 
         def forward(
             self,
@@ -2139,14 +2143,14 @@ if HAS_TORCH:
                 with torch.no_grad():
                     self.block.in_proj.weight.copy_(torch.eye(D))
                     self.block.in_proj.bias.zero_()
-                self.head = nn.Linear(3 * M + D, 4)
+                self.head = nn.Linear(3 * M, 4)
 
             def forward(self, x):
-                out, state, _ = self.block(x, return_state=True)
+                _, state, _ = self.block(x, return_state=True)
                 lrt, lit, rrt, rit, _, ybt, _ = state
                 nl = lrt.pow(2) + lit.pow(2)
                 nr = rrt.pow(2) + rit.pow(2)
-                return self.head(torch.cat([nl, nr, ybt, out.mean(dim=1)], dim=-1))
+                return self.head(torch.cat([nl, nr, ybt], dim=-1))
 
         results: Dict[str, float] = {}
         for key, label, factory in [

@@ -1114,10 +1114,11 @@ if HAS_TORCH:
         if tuple(padding_mask.shape) != tuple(x.shape[:2]):
             raise ValueError(f"padding_mask 应为 [B, L]，收到 {tuple(padding_mask.shape)}")
         if padding_mask.dtype != torch.bool:
-            binary = ((padding_mask == 0) | (padding_mask == 1)).all()
-            if padding_mask.is_cuda:
-                torch._assert_async(binary, "padding_mask 只能包含 0 或 1")
-            elif not binary:
+            if padding_mask.is_floating_point() or padding_mask.is_complex():
+                raise ValueError(
+                    f"padding_mask 必须为布尔或整数类型，收到 {padding_mask.dtype}"
+                )
+            if not ((padding_mask == 0) | (padding_mask == 1)).all().item():
                 raise ValueError("padding_mask 只能包含 0 或 1")
         return padding_mask.to(device=x.device, dtype=torch.bool)
 

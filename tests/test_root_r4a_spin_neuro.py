@@ -96,4 +96,3 @@ def test_spin_deterministic_adjoint(varying):
     for actual, repeated, ref in zip(first, second, expected):
         assert torch.equal(actual, repeated)
         torch.testing.assert_close(actual.reshape_as(ref), ref, atol=1e-11, rtol=1e-11)
-

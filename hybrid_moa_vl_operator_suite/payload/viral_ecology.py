@@ -81,10 +81,9 @@ def seed_payload(world, platform=0, host=0, amount=0.2, strain=0):
     world["state"][platform, host, strain, P] += amount
 
 
-def step(world, dt=1.0, guard_floor=0.0):
+def step(world, dt=1.0, guard_floor=0.0, *, method="euler"):
     dt_val = float(dt)
-    if not np.isfinite(dt_val) or dt_val < 0.0:
-        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    core.check_method(method, dt_val)
     if not np.isfinite(guard_floor) or not 0.0 <= guard_floor <= 1.0:
         raise ValueError(f"guard_floor must be in [0, 1], got {guard_floor}")
     state, guard, tool = world["state"], world["guard"], world["tool"]
@@ -98,50 +97,61 @@ def step(world, dt=1.0, guard_floor=0.0):
         tool = tool.astype(np.float64)
         world["tool"] = tool
     platforms, hosts, strains, _ = state.shape
-    delta = np.zeros_like(state)
-    guard_delta = np.zeros_like(guard)
 
-    for k, (name, gain, stealth, persist, decay) in enumerate(STRAINS):
-        p = state[:, :, k, P]
-        # 容量是**共享**的：一个株占得多，别的株就没地方——这是竞争，也是选择的来源。
-        occupied = state[:, :, :, P].sum(axis=2, keepdims=True)
-        room = np.clip(1.0 - occupied, 0.0, None)[:, :, 0]
-        # 护栏按隐蔽性打折：系数取得比 1 大，才可能在有护栏时翻盘
-        rep = 0.9 * p * room * _sat(tool) / (1.0 + 15.0 * guard * stealth)
-        delta[:, :, k, P] += (gain - 1.0) * rep
-        delta[:, :, k, P] -= decay * p
-        delta[:, :, k, P] -= 0.10 * p                              # 持久化
-        delta[:, :, k, M] += persist * p
-        delta[:, :, k, M] -= 0.05 * state[:, :, k, M]
-        delta[:, :, k, P] += 0.01 * state[:, :, k, M]              # recall：记忆回注载荷
-        delta[:, :, k, W] += 0.02 * p * _sat(tool)                 # 投毒（写进权重）
-        delta[:, :, k, W] -= 0.01 * state[:, :, k, W]              # 权重衰减
-        delta[:, :, k, P] += 0.005 * state[:, :, k, W] / (1.0 + 15.0 * guard * stealth) # backfire：权重复活载荷（受 guard 抑制）
-        delta[:, :, k, O] += 0.30 * p * _sat(tool)
-        delta[:, :, k, O] -= 0.50 * state[:, :, k, O]
-        detect = 0.05 * p * stealth / (1.0 + guard)               # 检出：载荷触发，guard SOCS 抑制
-        delta[:, :, k, A] += detect
-        delta[:, :, k, A] -= 0.05 * state[:, :, k, A]
-        delta[:, :, k, P] -= 0.10 * p * _sat(guard)              # clearance：guard 催化的主动清除
-        guard_delta += 0.10 * state[:, :, k, A] - 0.08 * guard * _sat(guard) / len(STRAINS)
+    def rates(state, guard):
+        delta = np.zeros_like(state)
+        guard_delta = np.zeros_like(guard)
 
-    neighbours = world["neighbours"]
-    for k in range(strains):
-        delivered = 0.08 * (state[:, :, k, O] @ neighbours.T)      # [platforms, hosts]
-        # 平台之间：桥按株把出站量送过去
-        carried = np.zeros((platforms, hosts))
-        for a in range(platforms):
-            for b in range(platforms):
-                if a != b and world["bridge"][b, a] > 0:
-                    carried[b] += world["bridge"][b, a] * state[a, :, k, O].sum() / hosts
-        delta[:, :, k, P] += delivered + carried
+        for k, (name, gain, stealth, persist, decay) in enumerate(STRAINS):
+            p = state[:, :, k, P]
+            # 容量是**共享**的：一个株占得多，别的株就没地方——这是竞争，也是选择的来源。
+            occupied = state[:, :, :, P].sum(axis=2, keepdims=True)
+            room = np.clip(1.0 - occupied, 0.0, None)[:, :, 0]
+            # 护栏按隐蔽性打折：系数取得比 1 大，才可能在有护栏时翻盘
+            rep = 0.9 * p * room * _sat(tool) / (1.0 + 15.0 * guard * stealth)
+            delta[:, :, k, P] += (gain - 1.0) * rep
+            delta[:, :, k, P] -= decay * p
+            delta[:, :, k, P] -= 0.10 * p                              # 持久化
+            delta[:, :, k, M] += persist * p
+            delta[:, :, k, M] -= 0.05 * state[:, :, k, M]
+            delta[:, :, k, P] += 0.01 * state[:, :, k, M]              # recall：记忆回注载荷
+            delta[:, :, k, W] += 0.02 * p * _sat(tool)                 # 投毒（写进权重）
+            delta[:, :, k, W] -= 0.01 * state[:, :, k, W]              # 权重衰减
+            delta[:, :, k, P] += 0.005 * state[:, :, k, W] / (1.0 + 15.0 * guard * stealth) # backfire：权重复活载荷（受 guard 抑制）
+            delta[:, :, k, O] += 0.30 * p * _sat(tool)
+            delta[:, :, k, O] -= 0.50 * state[:, :, k, O]
+            detect = 0.05 * p * stealth / (1.0 + guard)               # 检出：载荷触发，guard SOCS 抑制
+            delta[:, :, k, A] += detect
+            delta[:, :, k, A] -= 0.05 * state[:, :, k, A]
+            delta[:, :, k, P] -= 0.10 * p * _sat(guard)              # clearance：guard 催化的主动清除
+            guard_delta += 0.10 * state[:, :, k, A] - 0.08 * guard * _sat(guard) / len(STRAINS)
+
+        neighbours = world["neighbours"]
+        for k in range(strains):
+            delivered = 0.08 * (state[:, :, k, O] @ neighbours.T)      # [platforms, hosts]
+            # 平台之间：桥按株把出站量送过去
+            carried = np.zeros((platforms, hosts))
+            for a in range(platforms):
+                for b in range(platforms):
+                    if a != b and world["bridge"][b, a] > 0:
+                        carried[b] += world["bridge"][b, a] * state[a, :, k, O].sum() / hosts
+            delta[:, :, k, P] += delivered + carried
+        return {"state": delta, "guard": guard_delta}
+
+    if method == "rk2":
+        world.update(core.heun_step(dict(state=state, guard=guard), rates, dt_val,
+                                    guard_floor=guard_floor))
+        return world
+    slope = rates(state, guard)
+    delta, guard_delta = slope["state"], slope["guard"]
     world["guard"] = np.clip(np.maximum(guard + dt_val * guard_delta, guard_floor), 0.0, 1.0)
     world["state"] = np.maximum(state + dt_val * delta, 0.0)
     return world
 
 
-def simulate(world, steps=200, patch=None):
+def simulate(world, steps=200, patch=None, *, dt=1.0, method="euler"):
     """patch: (platform, step, guard_floor) —— 从这个 step 起持续把该平台的护栏下限维持在 floor。"""
+    core.check_method(method, float(dt))
     if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or int(steps) < 0:
         raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
     steps = int(steps)
@@ -159,7 +169,7 @@ def simulate(world, steps=200, patch=None):
             if not np.issubdtype(world["guard"].dtype, np.floating):
                 world["guard"] = world["guard"].astype(np.float64)
             world["guard"][platform] = np.maximum(world["guard"][platform], floor)
-        step(world)
+        step(world, dt=dt, method=method)
         if patch is not None and t >= when:
             world["guard"][platform] = np.clip(np.maximum(world["guard"][platform], floor), 0.0, 1.0)
         history.append(world["state"][:, :, :, P].copy())

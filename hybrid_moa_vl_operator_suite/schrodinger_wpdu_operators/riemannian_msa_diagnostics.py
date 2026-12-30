@@ -685,9 +685,7 @@ def compare_snn_lnn_geometry_np(
 if HAS_TORCH:
 
     def _metric_check(condition, message):
-        if condition.is_cuda:
-            torch._assert_async(condition, message)
-        elif not condition:
+        if not condition:
             raise ValueError(message)
 
 

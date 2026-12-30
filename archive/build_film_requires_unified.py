@@ -8,9 +8,9 @@
 无 CUDA 时退到小配置（仅本地开发调试）。
 
 用法：
-    python3 build_film.py capture     # 采数据 -> data.npz
-    python3 build_film.py render      # 出帧 + 合成 -> v12_mechanism.mp4
-    python3 build_film.py all
+    python archive/build_film_requires_unified.py capture     # 采数据 -> viz/data.npz
+    python archive/build_film_requires_unified.py render      # 出帧 + 合成 -> v12_mechanism.mp4
+    python archive/build_film_requires_unified.py all
 """
 from __future__ import annotations
 
@@ -108,14 +108,17 @@ def capture():
     out = {"torch_grad_norm": float(xt.grad.norm()), "torch_act": y_t.detach().cpu().numpy(),
            "torch_params": sum(p.numel() for p in layer.parameters()), "np_x_in": xt.detach().cpu().numpy()}
     for key, value in diag.items():
-        if torch.is_tensor(value):
+        if np.isscalar(value):
+            out["diag_" + key] = float(value)
+        elif torch.is_tensor(value):
             prefix = "diag_" if value.ndim == 0 else "np_"
             out[prefix + key] = value.detach().cpu().numpy()
     with torch.no_grad():
         shock = xt.detach().clone()
         shock[:, 0, :] += 50.0
         _, _, shocked = layer(shock, capture=True)
-        for key in ("g_shut_gate", "y_consolidated", "trauma_out"):
+        out["np_g_shut_shock"] = shocked["g_shut_gate"].cpu().numpy()
+        for key in ("y_consolidated", "trauma_out"):
             out["np_" + key + "_shock"] = shocked[key].cpu().numpy()
         vac = layer.before[0]
         q, p = (v.reshape(B, L, vac.n_heads, vac.d_head) for v in vac.in_proj(xt).chunk(2, -1))
@@ -125,6 +128,22 @@ def capture():
         boson = torch.einsum("bhrl,blhd->bhrd", emit, p)
         attn = (torch.einsum("blhd,bhrd->bhlr", q, boson) * scale).softmax(-1)
         out["vac_attn_abs"] = attn.mean(1).cpu().numpy()
+        sleep = layer.after[1]
+        wake, memory = sleep.in_proj(diag["sleep_input"]).chunk(2, -1)
+        heads, depth = sleep.n_heads, sleep.d_head
+        wh = wake.reshape(B, L, heads, depth)
+        mh = memory.reshape_as(wh)
+        anchors = sleep.dream_anchors.reshape(-1, heads, depth)
+        pool = (torch.einsum("rhd,blhd->bhrl", anchors, (wh + mh) / 2) * depth**-.5).softmax(-1)
+        dream = torch.einsum("bhrl,blhd->bhrd", pool, mh)
+        read = (torch.einsum("blhd,bhrd->bhlr", wh, dream) * depth**-.5).softmax(-1)
+        mixed = torch.einsum("bhlr,bhrd->blhd", read, dream).reshape(B, L, D)
+        drive = wake.square() + sleep.config.gamma_rem * mixed.square() - sleep.theta_sleep
+        gate = torch.sigmoid(sleep.kappa_vlpo * drive)
+        eps = sleep.config.eps_glymph
+        out["dream_attn_bc"] = read.mean(1).cpu().numpy()
+        out["np_sleep_x_wake"] = wake.cpu().numpy()
+        out["np_sleep_w_glymph"] = (1 - gate * eps / (wake.square() + eps)).cpu().numpy()
     if GPU:
         out["gpu_name"] = np.array([torch.cuda.get_device_name(0)])
         out["gpu_mem_gb"] = np.array([torch.cuda.max_memory_allocated() / 1e9])
@@ -181,7 +200,7 @@ def capture():
         out["jacobian"] = J
         out["jacobian_names"] = np.array([n for n, *_r in OPS][:J.shape[0]])
     except Exception as e:  # noqa: BLE001
-        print("    [jacobian] 跳过：", e, flush=True)
+        raise RuntimeError("未能采集动画所需的交叉灵敏度矩阵") from e
 
     def _bound(op_idx, scales=(0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)):
         op = build_op(op_idx)
@@ -209,6 +228,8 @@ def capture():
     out["oja_launches_eager"] = np.array([L * CFG["num_local_groups"]])
     out["oja_launches_persistent"] = np.array([1])
 
+    if len(names) != len(OPS):
+        raise RuntimeError(f"计时仅覆盖 {len(names)} / {len(OPS)} 个算子，未写出不完整数据")
     np.savez_compressed(DATA, **out)
     print(f"[capture] saved {DATA}  ({len(out)} arrays, GPU={GPU})")
     for k in ("timing_ms", "jacobian", "np_qrp_out"):
@@ -233,4 +254,4 @@ if __name__ == "__main__":
             capture()
         if args.action in ("render", "all"):
             from viz import render_film
-            render_film.main()
+            render_film.main(gif_fallback=args.gif_fallback)

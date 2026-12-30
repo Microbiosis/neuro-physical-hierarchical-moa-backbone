@@ -17,15 +17,13 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
+import tempfile
 
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTDIR = os.path.join(HERE, "out")
-FRAMES = os.path.join(OUTDIR, "frames")
 DATA = os.path.join(HERE, "data.npz")
-os.makedirs(FRAMES, exist_ok=True)
 
 import matplotlib
 
@@ -129,8 +127,7 @@ LABELS = [c[0] + " " + c[1] for c in CH]
 
 def cmap_for(hexcolor):
     cm = LinearSegmentedColormap.from_list("c", ["#161c25", hexcolor])
-    cm.set_bad(BG)
-    return cm
+    return cm.with_extremes(bad=BG)
 
 
 def new_fig():
@@ -402,7 +399,7 @@ def sc3(fig, t, d):
     stage_flow(fig, [0.026, 0.845, 0.948, 0.055], CH[2][5], c, t)
     ax = panel(fig, [0.026, 0.44, 0.44, 0.36], "boot_out · 自举编译后的硅基状态 H_silicon")
     heat(ax, d["np_boot_out"][0], c, reveal=max(0.02, t * 1.5))
-    ax2 = panel(fig, [0.50, 0.44, 0.474, 0.36], "三路 ISA 分发权重 + GPU roofline 利用率\n（Tri-ISA 仲裁器 Y_cpu → 32-lane warp 调度）")
+    ax2 = panel(fig, [0.50, 0.44, 0.474, 0.36], "三路 ISA 门值 + GPU roofline 利用率\n（Tri-ISA 仲裁器 Y_cpu → 32-lane warp 调度）")
     gx = dg(d, "stage4_cpu_x86_gate")
     ga = dg(d, "stage4_cpu_arm64_sve")
     gr = dg(d, "stage4_cpu_riscv_vsetvli")
@@ -436,7 +433,7 @@ def sc4(fig, t, d):
     if "np_sleep_w_glymph" in d:
         heat(ax3, d["np_sleep_w_glymph"][0], c, vmin=0, vmax=1)
     ax4 = panel(fig, [0.026, 0.16, 0.29, 0.24], "TPJ 代理归因 / VLPO 睡眠门")
-    mono(ax4, f"κ_eff(softplus) {dg(d, 'stage5_tulpa_tpj_agency'):.4f}\n"
+    mono(ax4, f"TPJ 平均门值 {dg(d, 'stage5_tulpa_tpj_agency'):.4f}\n"
               f"VLPO 门     {dg(d, 'stage6_vlpo_sleep_gate'):.4f}", y=0.5, size=14.5)
     ax5 = panel(fig, [0.336, 0.16, 0.29, 0.24], "冲刷前后印迹强度")
     if "np_sleep_x_wake" in d and "np_sleep_w_glymph" in d:
@@ -445,9 +442,9 @@ def sc4(fig, t, d):
         bars(ax5, [before, after], [FAINT, c], labels=["冲刷前", "冲刷后"], frac=min(1.0, t * 1.4))
         mono(ax5, f"保留 {after / max(before, 1e-9):.3f}×", y=0.04, x=0.02, size=13, ha="left")
     ax6 = panel(fig, [0.646, 0.16, 0.328, 0.24], "互补门控合成")
-    mono(ax6, "Y = H_clean + G_shut·Y_consolidated\n  + (1-G_shut)·(gate·Y_trauma)",
+    mono(ax6, "H = G_shut·H_cortex\n  + (1-G_shut)·H_input",
          y=0.5, size=13)
-    banner(fig, "清醒态先被多吸引子审议，再用睡眠把弱印迹洗掉——冲击时这一整段被挂起", c)
+    banner(fig, "门控混合皮层输出和旁路输入，睡眠算子进一步调整印迹强度", c)
     progress(fig, 3, c)
 
 
@@ -464,7 +461,7 @@ def sc5(fig, t, d):
     ax.set_yticks(range(J.shape[0]))
     ax.set_xticklabels([str(i + 1) for i in range(J.shape[1])], fontsize=11, color=DIM)
     ax.set_yticklabels([str(i + 1) for i in range(J.shape[0])], fontsize=11, color=DIM)
-    ax2 = panel(fig, [0.55, 0.42, 0.424, 0.185], "非对角交叉干扰（零串扰）")
+    ax2 = panel(fig, [0.55, 0.42, 0.424, 0.185], "独立执行时的非对角响应")
     off = float(np.max(J - np.diag(np.diag(J))))
     bignum(ax2, off, "max off-diagonal", "#ef4444", fmt="{:.2e}", size=36)
     ax3 = panel(fig, [0.026, 0.094, 0.948, 0.040], "")
@@ -479,27 +476,77 @@ def sc5(fig, t, d):
     ax6 = panel(fig, [0.75, 0.16, 0.224, 0.22], "DeltaOja launch")
     le = int(np.asarray(d.get("oja_launches_eager", np.array([0])))[0])
     lp = int(np.asarray(d.get("oja_launches_persistent", np.array([1])))[0])
-    mono(ax6, f"{le} → {lp}\n前向 ≈34× 前反向 ≈26×", y=0.5, size=13)
-    banner(fig, f"非对角精确 {off:.2e}：14 个算子零串扰，这是可测的证据，不是修辞", c)
+    mono(ax6, f"{le} → {lp}\n结构估算的启动次数", y=0.5, size=13)
+    banner(fig, f"14 路独立计算的最大非对角响应为 {off:.2e}。组合后仍需另测。", c)
     progress(fig, 4, c)
 
 
 SCENES = [sc1, sc2, sc3, sc4, sc5]
 
 
-def main():
-    if shutil.which("ffmpeg") is None:
+def _render_gif(data):
+    """逐帧写入局部调色表，避免长片所有帧同时驻留内存。"""
+    from PIL import GifImagePlugin, Image
+
+    target = os.path.join(OUTDIR, "v12_mechanism.gif")
+    scenes = [(4., sc_open), *((ch[4], fn) for ch, fn in zip(CH, SCENES)), (4., sc_end)]
+    frame = 0
+    with open(target, "wb") as stream:
+        for seconds, draw in scenes:
+            count = max(1, round(seconds * FPS))
+            for i in range(count):
+                fig = new_fig()
+                try:
+                    draw(fig, i / max(count - 1, 1), data)
+                    fig.set_dpi(DPI)
+                    fig.canvas.draw()
+                    rgb = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())).convert("RGB")
+                    image = rgb.quantize(colors=256)
+                finally:
+                    plt.close(fig)
+                if frame == 0:
+                    header, _ = GifImagePlugin.getheader(image, info={"loop": 0})
+                    stream.writelines(header)
+                # GIF 按百分之一秒计时，累计取整避免长片漂移。
+                duration = 10 * (round((frame + 1) * 100 / FPS) - round(frame * 100 / FPS))
+                stream.writelines(GifImagePlugin.getdata(
+                    image, duration=duration, include_color_table=frame > 0
+                ))
+                frame += 1
+        stream.write(b";")
+    print(f"[render] {target} 共 {frame} 帧")
+
+
+def main(*, gif_fallback=False, keep_frames=False):
+    fallback = gif_fallback or os.getenv("MOA_RENDER_GIF_FALLBACK") == "1"
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None and not fallback:
         raise FileNotFoundError(
             "ffmpeg is required to encode output video frames but was not found on PATH."
         )
-    d = dict(np.load(DATA))
+    with np.load(DATA) as data:
+        d = dict(data)
+    os.makedirs(OUTDIR, exist_ok=True)
+    if ffmpeg is None:
+        return _render_gif(d)
     total = sum(c[4] for c in CH) + 4.0 + 4.0
     print(f"[render] {len(CH)} 章（4 地层 + 不变量）+ 片头片尾，共 {total:.1f}s @ {FPS}fps")
+    # 各次运行使用独立临时目录，旧帧与用户保留的文件不参与合成或清理。
+    if keep_frames:
+        frames = tempfile.mkdtemp(prefix="frames-", dir=OUTDIR)
+        print(f"[render] 保留中间帧 {frames}")
+        _render_mp4(d, total, frames, ffmpeg)
+    else:
+        with tempfile.TemporaryDirectory(prefix="frames-", dir=OUTDIR) as frames:
+            _render_mp4(d, total, frames, ffmpeg)
+
+
+def _render_mp4(d, total, frames, ffmpeg):
     segs = []
 
     def emit(name, dur, fn):
         n = int(round(dur * FPS))
-        sub = os.path.join(FRAMES, name)
+        sub = os.path.join(frames, name)
         os.makedirs(sub, exist_ok=True)
         for i in range(n):
             fig = new_fig()
@@ -508,8 +555,8 @@ def main():
             plt.close(fig)
             if i % 60 == 0:
                 print(f"    {name}: {i}/{n}", flush=True)
-        seg = os.path.join(OUTDIR, f"{name}.mp4")
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-framerate", str(FPS),
+        seg = os.path.join(frames, f"{name}.mp4")
+        subprocess.run([ffmpeg, "-y", "-v", "error", "-framerate", str(FPS),
                         "-i", os.path.join(sub, "%04d.png"), "-c:v", "libx264",
                         "-pix_fmt", "yuv420p", "-crf", "18", seg], check=True)
         segs.append(seg)
@@ -520,23 +567,21 @@ def main():
         emit(f"s{i + 1}", CH[i][4], fn)
     emit("s6_end", 4.0, sc_end)
 
-    lst = os.path.join(OUTDIR, "list.txt")
+    lst = os.path.join(frames, "list.txt")
     with open(lst, "w") as f:
         for s in segs:
             f.write(f"file '{os.path.basename(s)}'\n")
     final = os.path.join(OUTDIR, "v12_mechanism.mp4")
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+    subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
                     "-i", lst, "-c", "copy", final], check=True)
     sz = os.path.getsize(final) / 1e6
     print(f"[render] done -> {final}  ({sz:.2f} MB, {total:.1f}s)")
 
-    if "--keep-frames" not in sys.argv:
-        for s in segs:
-            os.remove(s)
-        shutil.rmtree(FRAMES, ignore_errors=True)
-        os.remove(lst)
-        print("[render] 已清理中间帧与分段视频，output 仅保留成品")
-
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="从采集的算子状态渲染演示视频")
+    parser.add_argument("--gif-fallback", action="store_true", help="找不到 ffmpeg 时改用 GIF")
+    parser.add_argument("--keep-frames", action="store_true", help="保留 MP4 的中间帧")
+    main(**vars(parser.parse_args()))

@@ -127,10 +127,9 @@ def initial_world(adjacency=None, guard=0.20, seed=0):
     return world
 
 
-def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, guard_strength=None):
+def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, guard_strength=None, *, method="euler"):
     dt_val = float(dt)
-    if not np.isfinite(dt_val) or dt_val < 0.0:
-        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    core.check_method(method, dt_val)
     if dt_val == 0.0:
         return world
     effective_mode = _validate_mode(MODE if mode is None else mode)
@@ -143,16 +142,22 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
         raise ValueError(
             f"adjacency shape {adjacency.shape} does not match payload host count {hosts}"
         )
-    gain, stealth = R.traits(pool.alleles)
-    guard = world["guard"]
-    room = np.clip(1.0 - p.sum(axis=1, keepdims=True), 0.0, None)
-    cooperative = p / (ALLEE + p)                      # Allee 项：低剂量时复制不起来
-    rep = 0.9 * p * cooperative * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
-    rep = np.where(pool.alive[None, :], rep, 0.0)
-    delta = (gain[None, :] - 1.0) * rep - 0.25 * p
-    world["output"] = np.maximum(
-        world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
-    )
+
+    def terms(p):
+        gain, stealth = R.traits(pool.alleles)
+        guard = world["guard"]
+        room = np.clip(1.0 - p.sum(axis=1, keepdims=True), 0.0, None)
+        cooperative = p / (ALLEE + p)                      # Allee 项：低剂量时复制不起来
+        rep = 0.9 * p * cooperative * room / (1.0 + effective_guard_strength * guard[:, None] * stealth[None, :])
+        rep = np.where(pool.alive[None, :], rep, 0.0)
+        delta = (gain[None, :] - 1.0) * rep - 0.25 * p
+        return rep, delta
+
+    rep, delta = terms(p)
+    if method == "euler":
+        world["output"] = np.maximum(
+            world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
+        )
 
     events = rep.sum(axis=0)
     for slot in range(R.SLOTS):
@@ -185,8 +190,17 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
                 p[host, child] += moved.sum()
 
     matrix = core.normalise(adjacency) if effective_mode == "share" else adjacency
-    delta += effective_transmission * (matrix @ world["output"])
-    world["payload"] = np.maximum(p + dt_val * delta, 0.0)
+    if method == "rk2":
+        def rates(payload, output):
+            _, change = terms(payload)
+            change += effective_transmission * (matrix @ output)
+            return dict(payload=change, output=.30 * payload - .50 * output)
+
+        values = dict(payload=p, output=world["output"])
+        world.update(core.heun_step(values, rates, dt_val))
+    else:
+        delta += effective_transmission * (matrix @ world["output"])
+        world["payload"] = np.maximum(p + dt_val * delta, 0.0)
     extinct = world["payload"].sum(axis=0) < 1e-5
     pool.alive[extinct] = False
     world["payload"][:, extinct] = 0.0
@@ -195,10 +209,11 @@ def step(world, dt=1.0, allow_recombination=True, mode=None, transmission=None, 
 
 
 def simulate(adjacency, steps=400, allow_recombination=True, guard=0.20,
-             mode=None, transmission=None, guard_strength=None):
+             mode=None, transmission=None, guard_strength=None, *, dt=1.0, method="euler"):
+    core.check_method(method, float(dt))
     world = initial_world(adjacency=adjacency, guard=guard)
     for _ in range(steps):
-        step(world, allow_recombination=allow_recombination,
+        step(world, dt=dt, method=method, allow_recombination=allow_recombination,
              mode=mode, transmission=transmission, guard_strength=guard_strength)
     return world
 

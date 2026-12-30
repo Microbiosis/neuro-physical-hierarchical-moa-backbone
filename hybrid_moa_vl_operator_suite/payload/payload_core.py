@@ -13,6 +13,42 @@ import numpy as np
 # ---------------------------------------------------------------- 数值
 
 
+def check_method(method, dt):
+    if method not in ("euler", "rk2"):
+        raise ValueError("method 必须为 euler 或 rk2")
+    if not np.isfinite(dt) or dt < 0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    if method == "rk2" and dt > 25_000:
+        raise ValueError("dt 过大，请缩小步长")
+
+
+def heun_step(values, rates, dt, *, guard_floor=None):
+    """只推进连续状态。两个斜率都由同一组动力学方程计算，不重复采样离散事件。
+
+    将大步长拆为不超过 0.25 的子步，每个阶段投影回非负域。
+    这能限制显式积分的步长，不能保证任意刚性方程的无条件稳定性。
+    """
+    check_method("rk2", dt)
+    if dt == 0:
+        return values
+    count = int(np.ceil(dt / .25))
+    h = dt / count
+
+    def project(state):
+        result = {key: np.maximum(value, 0.) for key, value in state.items()}
+        if guard_floor is not None:
+            result["guard"] = np.clip(result["guard"], guard_floor, 1.)
+        return result
+
+    for _ in range(count):
+        first = rates(**values)
+        predictor = project({key: value + h * first[key] for key, value in values.items()})
+        second = rates(**predictor)
+        values = project({key: value + (.5 * h) * (first[key] + second[key])
+                          for key, value in values.items()})
+    return values
+
+
 def saturate(value, half=0.5):
     """饱和：没有底物时趋近 0，给足时趋近 1。"""
     if not np.isfinite(half) or half <= 0.0:

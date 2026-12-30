@@ -12,10 +12,10 @@
   B  cortex  : 仅 Stage III（MoA 注意力 + 3 个异构新皮层柱 + 聚合 + 迭代精炼）
   C  base    : 纯底座（冻结编码器 → mean-pool → 分类头）
 
-底座冻结（fp16），只训练算子栈 + 分类头 —— 这样比较的是「算子栈本身带来什么」。
+底座冻结，只训练算子栈 + 分类头 —— 这样比较的是「算子栈本身带来什么」。
 
 用法：
-    python3 bench_end2end.py --epochs 2 --train-size 20000 --batch 16
+    python archive/bench_end2end_requires_unified.py --epochs 2 --train-size 20000 --batch 16
 """
 from __future__ import annotations
 
@@ -118,6 +118,13 @@ class DomainStack(nn.Module):
             h, diag = op(x)
             if capture:
                 state[key + "_out"] = h
+                if key == "brane":
+                    state["stage1a_supermembrane_dbi"] = diag["mean_dbi_action_factor"]
+                elif key == "qtf":
+                    state["stage1b_quantum_wkb_tunneling"] = diag["mean_wkb_tunneling_coeff"]
+                elif key == "qrp":
+                    state["stage1c_dqi_reliability"] = diag["mean_dqi_reliability"]
+                    state["stage1c_block_lambda_eff"] = diag["mean_lambda_eff"]
             x = x + h
         gate = diag["g_shut_tensor"]
         cortex, aux, metrics = self.cortex(x, capture=capture)
@@ -126,9 +133,20 @@ class DomainStack(nn.Module):
             state["g_shut_gate"] = gate
             state["stage2c_corticolimbic_shutdown_gate"] = gate.mean()
         for key, op in zip(("tulpa_out", "y_consolidated", "boot_out"), self.after):
-            h, _ = op(x)
+            h, diag = op(x)
             if capture:
                 state[key] = h
+                if key == "tulpa_out":
+                    state["stage5_tulpa_tpj_agency"] = diag["mean_tpj_external_agency"]
+                elif key == "y_consolidated":
+                    state["stage6_vlpo_sleep_gate"] = diag["mean_vlpo_sleep_gate"]
+                    state["sleep_input"] = x
+                else:
+                    state["stage4_cpu_x86_gate"] = diag["mean_x86_speculative_gate"]
+                    state["stage4_cpu_arm64_sve"] = diag["mean_arm64_sve_predicate"]
+                    state["stage4_cpu_riscv_vsetvli"] = diag["mean_riscv_vsetvli_lmul"]
+                    state["stage4_gpu_roofline_utilization"] = diag["mean_gpu_roofline_utilization"]
+                    state["stage4_bootstrap_fixed_point"] = diag["bootstrap_fixed_point_verified"]
             x = x + h
         return x, aux, {**metrics, **state}
 
@@ -220,25 +238,44 @@ class Model(nn.Module):
         elif variant == "cortex":
             self.stack = CortexOnlyStack(d_model=d_model, **cfg_kwargs)
         elif variant == "dense3":
-            self.stack = DenseEnsemble(d_model=d_model, **cfg_kwargs)
+            self.stack = DenseEnsemble(d_model=d_model, **{k: v for k, v in cfg_kwargs.items() if k != "top_k"})
         elif variant == "single1":
             self.stack = SingleColumn(d_model=d_model, n_heads=cfg_kwargs["n_heads"],
                                       n_cols=1, refinement=cfg_kwargs["refinement"])
         elif variant == "single3":
             self.stack = SingleColumn(d_model=d_model, n_heads=cfg_kwargs["n_heads"],
                                       n_cols=3, refinement=cfg_kwargs["refinement"])
-        else:
+        elif variant == "base":
             self.stack = None
+        else:
+            raise ValueError(f"未知的模型 variant {variant!r}")
         self.head = Head(d_model, n_cls)
 
     def forward(self, input_ids, attention_mask):
         with torch.no_grad():
             out = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
-        if self.stack is not None:
-            h, aux, metrics = self.stack(out)
+        valid = attention_mask.bool()
+        lengths = valid.sum(dim=1)
+        aux = out.new_zeros(())
+        metrics = {}
+        if self.stack is None:
+            pooled = out.masked_fill(~valid[..., None], 0).sum(1) / lengths.clamp_min(1)[:, None]
         else:
-            h, aux, metrics = out, torch.zeros((), device=out.device), {}
-        pooled = h.mean(dim=1)          # 三变体统一 mean-pool，排除池化差异
+            # 物理演化与路由统计都会跨位置聚合。按有效长度分组，让它们只接收真实位置。
+            pooled = out.new_zeros((out.size(0), out.size(-1)))
+            total = lengths.sum().clamp_min(1)
+            for length in lengths.unique().tolist():
+                if not length:
+                    continue
+                rows = (lengths == length).nonzero(as_tuple=True)[0]
+                compact = out[rows][valid[rows]].reshape(len(rows), length, out.size(-1))
+                h, group_aux, group_metrics = self.stack(compact)
+                pooled = pooled.index_copy(0, rows, h.mean(1))
+                weight = length * len(rows) / total
+                aux = aux + weight * group_aux
+                if "proposal_importance" in group_metrics:
+                    key = "proposal_importance"
+                    metrics[key] = metrics.get(key, 0.) + weight * group_metrics[key]
         return self.head(pooled), aux, metrics
 
 
@@ -260,7 +297,8 @@ def load_sst2(train_size: int, max_len: int):
     tok = AutoTokenizer.from_pretrained("distilbert-base-uncased")
 
     def enc(batch):
-        return tok(batch["sentence"], truncation=True, max_length=max_len, padding="max_length")
+        text = batch["sentence"] if "sentence" in batch else batch["text"]
+        return tok(text, truncation=True, max_length=max_len, padding="max_length")
 
     train = ds["train"].shuffle(seed=42).select(range(min(train_size, len(ds["train"]))))
     valid = ds["validation"] if "validation" in ds else ds["test"]
@@ -282,7 +320,8 @@ def run(variant: str, train, valid, cfg_kwargs: dict, args, seed: int = 0):
     np.random.seed(seed)
 
     backbone = AutoModel.from_pretrained("distilbert-base-uncased")
-    model = Model(backbone, variant, 768, 2, cfg_kwargs).cuda()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = Model(backbone, variant, 768, 2, cfg_kwargs).to(device)
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in trainable)
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
@@ -296,11 +335,12 @@ def run(variant: str, train, valid, cfg_kwargs: dict, args, seed: int = 0):
     log = []
     for ep in range(args.epochs):
         model.train()
+        model.backbone.eval()
         run_loss, seen, correct = 0.0, 0, 0
         for i, b in enumerate(tr_loader):
-            ids = b["input_ids"].cuda()
-            mask = b["attention_mask"].cuda()
-            y = b["label"].cuda()
+            ids = b["input_ids"].to(device)
+            mask = b["attention_mask"].to(device)
+            y = b["label"].to(device)
             logits, aux, _ = model(ids, mask)
             loss = loss_fn(logits, y) + 0.01 * aux
             opt.zero_grad(set_to_none=True)
@@ -331,14 +371,15 @@ def run(variant: str, train, valid, cfg_kwargs: dict, args, seed: int = 0):
 
 @torch.no_grad()
 def evaluate(model, loader, collect_routing: bool = False):
+    device = next(model.parameters()).device
     model.eval()
     correct = seen = 0
     imp_sum = None
     n_batches = 0
     for b in loader:
-        ids = b["input_ids"].cuda()
-        mask = b["attention_mask"].cuda()
-        y = b["label"].cuda()
+        ids = b["input_ids"].to(device)
+        mask = b["attention_mask"].to(device)
+        y = b["label"].to(device)
         logits, _, metrics = model(ids, mask)
         correct += int((logits.argmax(-1) == y).sum())
         seen += y.size(0)
@@ -416,7 +457,7 @@ def main() -> int:
     with open(args.out, "w") as f:
         json.dump({"args": vars(args), "results": results}, f, indent=2)
     print("saved", args.out, flush=True)
-    return 0
+    return int(any("error" in r for r in results))
 
 
 if __name__ == "__main__":

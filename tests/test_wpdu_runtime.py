@@ -278,7 +278,7 @@ class WPDURuntimeTests(unittest.TestCase):
         diag = msa.PullbackMSADiagnostic()
         actual = diag.pullback_metric(lambda t: t.sin() + t, p)
         ref = msa.pullback_metric_np(lambda t: np.sin(t) + t, p.numpy())
-        np.testing.assert_allclose(actual.numpy(), ref, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(actual.detach().numpy(), ref, atol=1e-9, rtol=1e-9)
 
 
 if __name__ == "__main__":

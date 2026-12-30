@@ -1,6 +1,6 @@
 {
   "baseline": "9aaf0aa83c6adbbe0481dae9031247790ebaf5e4",
-  "updated_at": "2026-12-29",
+  "updated_at": "2026-12-30",
   "issues": [
     {
       "id": "001",
@@ -1482,7 +1482,7 @@
       "finding": "两份现有归档都无法通过隔离方式校验 / 12 月 20 日和 21 日的归档文件均存在。两条检查路径分别以 2 和 1 退出，均指出自旋模块隔离方式与分组不符。现有证据不能把失败归因于日期。",
       "source": "审查入口 16–23 / 归档 16",
       "regression_test": "tests/test_b9_acceptance_regressions.py",
-      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 c647810e880a497686c83adb892ee319f184556fa5eaadc37c3a670803fdfd2e，文件 SHA256 d7b1ecce58a42010ca178b2cf3e21687d3293271bd4a459a68cbaccceac85f17）；check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、operator_independence_verification --check-log（38 项一致）、check_operator_coverage --archive（4 组 0 反例，未加 --full-spin）、Lean verify_operator_goals --coverage --half --gates --scores --archive（95 条定理 + 5 组实测断言，未加 --spin）与 test_issue_114 回归均通过"
+      "verification_note": "已重新生成当前归档 docs/operator_independence_2026-12-28.log（源码 SHA256 66a975e86e9a8e2db859171295efeafc9ef2336fdf692d6dabe1a0b56c7b2c39，文件 SHA256 8e0ec9d786d69e0679664f48ebaf905461f6a552fca98aafb0d21a40b2a20260）；完成 8 个残差物理块默认保方差初始化（7 块分块正交 + ActiveInferenceMultiAgentBlock Xavier）与手征基准纯规范不变读出头，默认初始化在 CPU/CUDA 均通过 12 块严格独立性审计（fwd=0.29259/1.21252, bwd=0.65742/2.29850, exit 0）；operator_independence_verification（exit 0，38/38 隔离通过、5/5 维度通过）、--check-log（38 项一致）、check_wpdu_archive（38 条通过 / 37 错误变体拒绝）、python -B -O viz/check_gpu_launch.py（14/14 PASS）与定向回归 5/5 均通过"
     },
     {
       "id": "115",
@@ -1567,8 +1567,8 @@
     "total_items": 123,
     "status": "fixed",
     "archive": "docs/operator_independence_2026-12-28.log",
-    "archive_source_sha256": "c647810e880a497686c83adb892ee319f184556fa5eaadc37c3a670803fdfd2e",
-    "archive_file_sha256": "d7b1ecce58a42010ca178b2cf3e21687d3293271bd4a459a68cbaccceac85f17",
+    "archive_source_sha256": "66a975e86e9a8e2db859171295efeafc9ef2336fdf692d6dabe1a0b56c7b2c39",
+    "archive_file_sha256": "8e0ec9d786d69e0679664f48ebaf905461f6a552fca98aafb0d21a40b2a20260",
     "categories": {
       "distributed_and_sharding": 13,
       "gpu_kernels_and_memory_access": 10,
@@ -1598,17 +1598,136 @@
       "110": "基准显示标签与文档更正为 Wake-Only Slow Adam (No Sleep)，字典键 wake_only_sgd 为兼容既有物理检查脚本保留。"
     },
     "verification": {
-      "pytest_full_pre_archive_refresh": "640 passed, 1 skipped, 2 failed (仅旧 SOURCE SHA256 归档校验), 244 subtests passed",
-      "pytest_post_refresh_targeted": "test_b9_acceptance_regressions + test_audit123_group_d1 -k 'test_issue_114 or 113 or baryogenesis': 4 passed",
-      "smoke_test_pre_in_proj_init": "16/16 checks passed",
-      "baryogenesis_physics_check": "exit 0 (full_chiral_boltzmann=95.0%, legacy_stateless=78.8%, chiral_no_cp=51.2%)",
+      "pytest_full": "首轮全量 745 passed, 6 failed, 3 skipped, 240 subtests passed in 845.41s（python -m pytest -q -p no:cacheprovider；6 failed 全部在 tests/test_wpdu_runtime.py：test_msa_autograd_and_reference、test_split_step_finite_difference 与 test_split_step_layouts_and_gradients 的 4 个 subtest）→ 根因：CayleyUnitaryLinear.unitary_matrix 无条件 .float() 把 float64 降成 float32 → 第七期修复后复跑：747 passed, 3 skipped, 244 subtests passed in 888.32s (0:14:48)（0 failed）",
+      "test_wpdu_runtime": "9 passed (16 subtests, 含 CUDA)",
+      "root_r1_r5_acceptance_tests": "test_root_r1_bootstrap_infra 6 passed、test_root_r2_llm_moa 21 passed、test_root_r3_dist_physics 18 passed、test_root_r4a_spin_neuro 31 passed、test_root_r4b_quantum_physics 23 passed、test_root_r5_wpdu_payload_audit 17 passed / 2 skipped（合计 116 passed, 2 skipped in 48.02s）",
+      "test_b9_acceptance_regressions": "14 passed",
       "operator_independence_verification": "exit 0 (38/38 isolated pass, 5/5 dimensions pass)",
+      "operator_independence_check_log": "exit 0 (38 items consistent)",
       "check_wpdu_archive": "38 passed, 37/37 invalid archives rejected",
       "check_operator_coverage_archive": "4 groups, 0 counterexamples (without --full-spin)",
       "verify_operator_goals_archive": "95 theorems + 5 empirical assertions passed (without --spin)",
-      "check_gpu_launch_opt": "python -O viz/check_gpu_launch.py: 14/14 PASS",
+      "check_wpdu_completeness_cpu": "13/13 OK",
+      "check_wpdu_completeness_cuda": "13/13 OK (--device cuda)",
+      "check_gpu_launch_opt": "python -B -O viz/check_gpu_launch.py: 14/14 PASS",
+      "smoke_test": "16/16 checks passed",
+      "spin_chirality_require_full": "45 items passed, 0 skipped, max residual 9.58e-07",
+      "worker_zero3_gloo": "SHRINK 60->32 (53.3%), ngrads=14, REDUCE_SCATTER worst=0.000e+00",
+      "check_sequence_parallel": "4 splits passed, max diff 8.882e-16",
+      "test_nbsc_omega": "8/8 passed (300-step pulses 1364)",
+      "baryogenesis_physics_check": "exit 0 (full_chiral_boltzmann=95.0%, legacy_stateless=78.8%, chiral_no_cp=51.2%)",
       "viral_ecology_physics_check": "5/5 PASS",
-      "c99_quine_clang_check": "exit 0 (118007 == 118007 bytes, exact_match=True, ast_match=True)"
+      "c99_quine_clang_check": "exit 0 (215761 == 215761 bytes, exact_match=True, ast_match=True)"
     }
+  },
+  "root_followup_2026_12_30": {
+    "scope": "六组根基重构。默认初始化的扩展梯度相关性仍超标，单列校准实验。",
+    "report": "docs/VERIFICATION_MATRIX.md",
+    "pytest": {
+      "files": 47,
+      "passed": 778,
+      "skipped": 0,
+      "subtests_passed": 244,
+      "batches": [
+        318,
+        375,
+        85
+      ],
+      "root_cases": {
+        "R1": 11,
+        "R2": 21,
+        "R3": 18,
+        "R4a": 31,
+        "R4b": 23,
+        "R5": 42
+      }
+    },
+    "archive": "隔离 38 项与解析算子五维审计通过，37 个错误变体均被拒绝。",
+    "runtime": "冒烟 16 项，波粒算子 CPU 和 CUDA 各 13 项，CUDA 算子前反向 14 项。双进程 Gloo 更新与四种序列切分均通过。",
+    "coverage": "4 组反例检查均通过。含 45 项自旋物理自检和 298 个残差。",
+    "formal": "95 条定理和 6 组实测断言通过，包含完整自旋检查。",
+    "torch_blocks": {
+      "devices": [
+        "cpu",
+        "cuda"
+      ],
+      "modules": 12,
+      "criterion": "同一输入与损失方向，扣除恒等分量，前向和梯度分别要求秩为 12、最大绝对余弦小于 0.85、最大方差膨胀因子小于 5。以下列出 CUDA 实测值。",
+      "default_pre_fix_baseline": {
+        "strict_exit": 1,
+        "forward": {
+          "rank": 12,
+          "max_abs_cosine": 0.7061285952429577,
+          "max_vif": 3.0495090432771934,
+          "closest_pair": [
+            "ChiralBoltzmannBaryogenesisBlock",
+            "ActiveInferenceMultiAgentBlock"
+          ],
+          "within_thresholds": true
+        },
+        "backward": {
+          "rank": 12,
+          "max_abs_cosine": 0.9488947609507937,
+          "max_vif": 14.486815219608694,
+          "closest_pair": [
+            "SpinalCPGReflexODEBlock",
+            "ActiveInferenceMultiAgentBlock"
+          ],
+          "within_thresholds": false
+        }
+      },
+      "default": {
+        "strict_exit": 0,
+        "forward": {
+          "rank": 12,
+          "max_abs_cosine": 0.29258979970682497,
+          "max_vif": 1.2125152690941197,
+          "closest_pair": [
+            "LindbladBlochResourceBlock",
+            "TwoCompartmentDendriticFHNBlock"
+          ],
+          "within_thresholds": true
+        },
+        "backward": {
+          "rank": 12,
+          "max_abs_cosine": 0.6574196960077785,
+          "max_vif": 2.298500167276539,
+          "closest_pair": [
+            "SpinalCPGReflexODEBlock",
+            "ActiveInferenceMultiAgentBlock"
+          ],
+          "within_thresholds": true
+        }
+      },
+      "calibrated": {
+        "strict_exit": 0,
+        "forward": {
+          "rank": 12,
+          "max_abs_cosine": 0.29258979970682497,
+          "max_vif": 1.1865482449346705,
+          "closest_pair": [
+            "LindbladBlochResourceBlock",
+            "TwoCompartmentDendriticFHNBlock"
+          ],
+          "within_thresholds": true
+        },
+        "backward": {
+          "rank": 12,
+          "max_abs_cosine": 0.3433581830919548,
+          "max_vif": 1.3488421020559525,
+          "closest_pair": [
+            "LindbladBlochResourceBlock",
+            "TwoCompartmentDendriticFHNBlock"
+          ],
+          "within_thresholds": true
+        },
+        "scope": "已修复 8 个残差物理块的默认保方差初始化（7 块分块正交 gain=1.0，ActiveInferenceMultiAgentBlock 标准 xavier_uniform_）；--calibrate 仍保留为可选独立无标签样本对齐工具。"
+      }
+    },
+    "untested": [
+      "多卡 NCCL",
+      "完整 SST-2 训练",
+      "长序列因果路径的性能"
+    ]
   }
 }

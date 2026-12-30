@@ -749,6 +749,132 @@ def verify_isolation_archive(path: Path) -> bool:
         return _validate_isolation_log(stream, _suite_revision(), STANDALONE_OPERATOR_FILES)
 
 
+def calibrate_residual_projection(module, sample):
+    """用单独的无标签样本对齐残差分支与输入的均方根，只用于新模型初始化。"""
+    import torch
+
+    projection = module.out_proj
+    if not isinstance(projection, torch.nn.Linear) or projection.bias is not None:
+        raise ValueError("校准要求无偏置的线性残差投影")
+    observed = []
+    handle = projection.register_forward_hook(
+        lambda _layer, _inputs, value: observed.append(value.detach().double().square().mean())
+    )
+    try:
+        with torch.no_grad():
+            module(sample)
+    finally:
+        handle.remove()
+    if len(observed) != 1 or not torch.isfinite(observed[0]) or observed[0] <= 0:
+        raise ValueError("未得到唯一非零残差投影")
+    scale = (sample.detach().double().square().mean() / observed[0]).sqrt()
+    if not torch.isfinite(scale) or scale <= 0:
+        raise ValueError("校准样本须有有限且非零的能量")
+    with torch.no_grad():
+        projection.weight.mul_(scale)
+    return float(scale)
+
+
+def verify_first_principles_torch_blocks_independence(device="cpu", *, calibrate=False):
+    """同一输入、同一损失方向，逐块实测表征、输入梯度和参数扰动响应。"""
+    import torch
+    import hybrid_moa_vl_operator_suite as ops
+
+    def measure(rows, *common):
+        flat = torch.stack(rows).detach().double().flatten(1)
+        centered = flat - flat.mean(1, keepdim=True)
+        if common:
+            # 单独报告去除已知公共旁路后的相关性，原始指标始终保留。
+            vectors = torch.stack([z.detach().double().reshape(-1) for z in common], dim=1)
+            basis = torch.linalg.qr(vectors - vectors.mean(0), mode="reduced").Q
+            centered = centered - (centered @ basis) @ basis.T
+        normalized = torch.nn.functional.normalize(centered, dim=1)
+        gram = normalized @ normalized.T
+        rank = int(torch.linalg.matrix_rank(centered))
+        if rank != len(rows):
+            raise AssertionError(f"表征矩阵秩不足 {rank}/{len(rows)}")
+        off = gram.triu(1).abs().amax()
+        vif = torch.linalg.inv(gram).diag().amax()
+        pair = divmod(int(gram.triu(1).abs().argmax()), len(rows))
+        return {"rank": rank, "max_abs_cosine": float(off), "max_vif": float(vif),
+                "closest_pair": [names[i] for i in pair]}
+
+    device = torch.device(device)
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.random.default_generator.manual_seed(2026)
+        width = 32
+        x = torch.randn(3, 9, width).to(device).requires_grad_()
+        direction = torch.randn(x.shape).to(device)
+        blocks = [
+            ops.GaussianQuantumOpticsZPEBlock(ops.GaussianQuantumOpticsConfig(d_model=width)),
+            ops.ChiralBoltzmannBaryogenesisBlock(ops.ChiralBoltzmannConfig(d_model=width)),
+            ops.SymplecticRelativisticBraneBlock(ops.SymplecticRelativisticBraneConfig(d_model=width)),
+            ops.SplitStepSchrodingerTidalBlock(ops.SplitStepSchrodingerConfig(d_model=width)),
+            ops.LindbladBlochResourceBlock(ops.LindbladBlochResourceConfig(d_model=width)),
+            ops.SpinalCPGReflexODEBlock(ops.SpinalCPGReflexODEConfig(d_model=width)),
+            ops.DelayedCorticospinalChaoticODEBlock(ops.DelayedCorticospinalODEConfig(d_model=width)),
+            ops.CorticolimbicBistableMemoryBlock(ops.CorticolimbicBistableMemoryConfig(d_model=width)),
+            ops.TwoCompartmentDendriticFHNBlock(ops.TwoCompartmentDendriticFHNConfig(d_model=width)),
+            ops.ActiveInferenceMultiAgentBlock(ops.ActiveInferenceMultiAgentConfig(d_model=width)),
+            ops.ImplicitFixedPointRooflineBlock(ops.ImplicitFixedPointRooflineConfig(d_model=width)),
+            ops.WakeSleepConsolidationOp(ops.WakeSleepCLSConfig(
+                d_in=width, d_out=width, d_neo=32, d_dg=32, n_dream_anchors=4, n_ca3_slots=4)),
+        ]
+        names = [type(module).__name__ for module in blocks]
+        scales = {}
+        if calibrate:
+            # 校准集独立于验证集，校准过程不读取验证余弦、梯度或 VIF。
+            sample = torch.randn(8, 12, width, generator=torch.Generator().manual_seed(901)).to(device)
+            for block in blocks:
+                if isinstance(block, (ops.SpinalCPGReflexODEBlock, ops.ActiveInferenceMultiAgentBlock,
+                                      ops.ChiralBoltzmannBaryogenesisBlock)):
+                    scales[type(block).__name__] = calibrate_residual_projection(block.to(device).eval(), sample)
+
+
+        def output(module):
+            value = module(x.flatten(0, 1) if isinstance(module, ops.WakeSleepConsolidationOp) else x)
+            value = value[0] if isinstance(value, tuple) else value
+            return value.reshape_as(x)
+
+        outputs, gradients = [], []
+        for module in blocks:
+            y = output(module.to(device).eval())
+            outputs.append(y.detach())
+            gradients.append(torch.autograd.grad(y, x, direction)[0])
+        baseline = torch.stack(outputs)
+        response = []
+        with torch.no_grad():
+            for module in blocks:
+                params = [p for p in module.parameters() if p.requires_grad]
+                saved = [p.clone() for p in params]
+                try:
+                    for param in params:
+                        param.add_(torch.randn(param.shape).to(param), alpha=.01)
+                    changed = torch.stack([output(other) for other in blocks])
+                    response.append((changed - baseline).abs().flatten(1).amax(1))
+                finally:
+                    for param, original in zip(params, saved):
+                        param.copy_(original)
+        sensitivity = torch.stack(response, dim=1)
+        # SpinalCPG 和 ActiveInference 等都包含相同的均方根归一化残差。
+        # 该额外对照只定位公共项来源，不覆盖原始或仅扣除恒等映射的结果。
+        rms = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+        rms_grad = torch.autograd.grad(rms, x, direction)[0]
+        stats = {"names": names, "calibration": scales, "forward": measure(outputs, x), "backward": measure(gradients, direction),
+                 "residual_forward": measure(outputs, x, rms),
+                 "residual_backward": measure(gradients, direction, rms_grad),
+                 "raw_forward": measure(outputs), "raw_backward": measure(gradients),
+                 "diagonal_min": float(sensitivity.diagonal().min()),
+                 "off_diagonal_max": float(sensitivity.fill_diagonal_(0).max())}
+        if not (stats["off_diagonal_max"] == 0 and stats["diagonal_min"] > 0):
+            raise AssertionError(f"扰动响应不符合独立执行条件 {stats}")
+        for key in ("forward", "backward", "raw_forward", "raw_backward", "residual_forward", "residual_backward"):
+            row = stats[key]
+            row["within_thresholds"] = row["max_abs_cosine"] < .85 and row["max_vif"] < 5.
+        return stats
+
+
 def run_five_dimensional_operator_independence_verification() -> None:
     if not __debug__:
         raise RuntimeError("该审计使用断言，请在未启用 -O 的解释器中运行")
@@ -1082,9 +1208,22 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-log", type=Path, help="仅核对隔离归档与当前源码和清单的一致性")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--torch-blocks", action="store_true", help="单独检查 12 个真实张量模块")
+    modes.add_argument("--check-log", type=Path, help="仅核对隔离归档与当前源码和清单的一致性")
+    parser.add_argument("--calibrate", action="store_true", help="以独立样本校准三个归一化残差块的初始投影")
+    parser.add_argument("--strict-correlation", action="store_true", help="按仅去除恒等分量的余弦和 VIF 验收")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="张量模块审计设备")
     args = parser.parse_args()
-    if args.check_log is None:
+    if (args.strict_correlation or args.calibrate) and not args.torch_blocks:
+        parser.error("校准和相关性验收需配合 --torch-blocks")
+    if args.torch_blocks:
+        import json
+        result = verify_first_principles_torch_blocks_independence(device=args.device, calibrate=args.calibrate)
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        if args.strict_correlation and not all(result[key]["within_thresholds"] for key in ("forward", "backward")):
+            raise SystemExit("张量块相关性未通过，要求最大绝对余弦 < 0.85 且最大 VIF < 5")
+    elif args.check_log is None:
         run_five_dimensional_operator_independence_verification()
     else:
         try:

@@ -13,8 +13,8 @@ Controlled comparison (3 random seeds, identical capacity & Adam schedule):
    geometry alignment + private-fiber variance floor.
 
 All evaluation metrics are computed strictly on a held-out test split.
-Note: This script implements standalone NumPy analytic gradients and does not
-invoke ``CrossModalSemigroupLayer`` or ablate individual terms separately.
+The three-way comparison uses NumPy analytic gradients. A separate PyTorch
+experiment exercises ``CrossModalSemigroupLayer`` and the pullback metric with autograd.
 """
 
 from __future__ import annotations
@@ -453,21 +453,141 @@ def _evaluate(
     }
 
 
+def train_tensor_alignment(device=None):
+    """固定两路不同尺度映射，优化实际半群层，分别测量点误差与拉回度量距离。"""
+    import torch
+    from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators.cross_modal_semigroup import (
+        CrossModalSemigroupConfig, CrossModalSemigroupLayer,
+    )
+    from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators.riemannian_msa_diagnostics import (
+        PullbackMSADiagnostic,
+    )
+
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    layer = CrossModalSemigroupLayer(CrossModalSemigroupConfig(shared_dim=4)).to(device).double()
+    diagnostic = PullbackMSADiagnostic(spd_ridge=1e-10)
+    points = torch.randn((64, 4), generator=torch.Generator().manual_seed(100),
+                         dtype=torch.float64).to(device)
+    scale = points.new_tensor([.5, 1., 1.4, 2.])
+    optimizer = torch.optim.Adam(layer.parameters(), lr=.08)
+
+    def pair(z):
+        return layer(z, z * scale)
+
+    def measure():
+        with torch.no_grad():
+            a, b = pair(points)
+            distance = diagnostic(lambda z: pair(z)[0], lambda z: pair(z)[1], points[:2])
+            return float((a - b).square().mean()), float(distance["msa_distance"])
+
+    loss_before, msa_before = measure()
+    for _ in range(16):
+        optimizer.zero_grad(set_to_none=True)
+        a, b = pair(points)
+        loss = (a - b).square().mean()
+        loss.backward()
+        optimizer.step()
+    loss_after, msa_after = measure()
+    metrics = dict(device=str(device), loss_before=loss_before, loss_after=loss_after,
+                   msa_before=msa_before, msa_after=msa_after)
+    if not (loss_after < loss_before and msa_after < msa_before):
+        raise AssertionError(f"张量对齐实验未改善 {metrics}")
+    return metrics
+
+
+def train_digit_views(device=None):
+    """将真实手写数字图像的奇偶行分作两路，保留独立测试集。"""
+    import torch
+    from sklearn.datasets import load_digits
+    from hybrid_moa_vl_operator_suite.schrodinger_wpdu_operators.cross_modal_semigroup import (
+        CrossModalSemigroupConfig, CrossModalSemigroupLayer,
+    )
+
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    dataset = load_digits()
+    order = np.random.default_rng(2026).permutation(len(dataset.target))
+    x = torch.as_tensor(dataset.images[order] / 16., device=device, dtype=torch.float32)
+    labels = torch.as_tensor(dataset.target[order], device=device, dtype=torch.long)
+    train, test = slice(0, 1400), slice(1400, None)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(2026)
+        encoders = torch.nn.ModuleList([torch.nn.Linear(32, 16) for _ in range(2)])
+        fusion = CrossModalSemigroupLayer(CrossModalSemigroupConfig(shared_dim=16))
+        classifier = torch.nn.Linear(32, 10)
+    modules = torch.nn.ModuleList([encoders, fusion, classifier]).to(device)
+    optimizer = torch.optim.Adam(modules.parameters(), lr=.025)
+
+    def predict(index):
+        views = [torch.tanh(enc(x[index, i::2, :].flatten(1))) for i, enc in enumerate(encoders)]
+        return classifier(torch.cat(fusion(*views), dim=1))
+
+    with torch.no_grad():
+        initial = float(torch.nn.functional.cross_entropy(predict(test), labels[test]))
+    for _ in range(60):
+        optimizer.zero_grad(set_to_none=True)
+        torch.nn.functional.cross_entropy(predict(train), labels[train]).backward()
+        optimizer.step()
+    with torch.no_grad():
+        scores = predict(test)
+        final = float(torch.nn.functional.cross_entropy(scores, labels[test]))
+        accuracy = float((scores.argmax(-1) == labels[test]).float().mean())
+    if not (final < initial and accuracy > .80):
+        raise AssertionError("双视图手写数字实验未收敛")
+    return dict(train_size=1400, test_size=len(labels[test]), test_loss_before=initial,
+                test_loss_after=final, test_accuracy=accuracy)
+
+
+def _evaluate_seed(method, seed, train, test):
+    """每次训练有独立的随机数生成器，汇总时仍按原方法和种子顺序取值。"""
+    return _evaluate(_train_model(train, method=method, seed=seed), train, test)
+
+
 def main() -> int:
     """Run controlled multi-seed 2D-Conv comparison."""
+    import argparse
+    import multiprocessing
+    import os
+    import sys
+    from concurrent.futures import ProcessPoolExecutor
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tensor-only", action="store_true", help="仅运行真实张量对齐")
+    parser.add_argument("--digits", action="store_true", help="增加离线手写数字双视图实验，需 scikit-learn")
+    parser.add_argument("--workers", type=int, default=min(9, os.cpu_count() or 1),
+                        help="三种方法与三组种子的并行进程上限，设为 1 可顺序执行")
+    args = parser.parse_args()
+    if args.workers <= 0:
+        parser.error("--workers 必须为正整数")
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    def run_tensor():
+        print("张量对齐", train_tensor_alignment(), flush=True)
+        if args.digits:
+            print("手写数字双视图", train_digit_views(), flush=True)
+
+    if args.tensor_only:
+        run_tensor()
+        return 0
     train = generate_dual_modality_dataset(n_samples=640, seed=100)
     test = generate_dual_modality_dataset(n_samples=160, seed=200)
-    seeds = [0, 1, 2]
-    results: dict[str, list[dict[str, float]]] = {
-        "cosine": [],
-        "infonce": [],
-        "msa_dsr": [],
-    }
-
-    for method in ("cosine", "infonce", "msa_dsr"):
-        for sd in seeds:
-            model = _train_model(train, method=method, seed=sd)
-            results[method].append(_evaluate(model, train, test))
+    results = {method: [] for method in ("cosine", "infonce", "msa_dsr")}
+    jobs = [(method, sd) for sd in range(3) for method in results]
+    if args.workers == 1:
+        run_tensor()
+        for method, seed in jobs:
+            results[method].append(_evaluate_seed(method, seed, train, test))
+    else:
+        # 子进程仅使用 NumPy。主进程同时加载张量库，在支持时使用 CUDA。
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        with ProcessPoolExecutor(max_workers=min(args.workers, len(jobs)),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            pending = [(method, pool.submit(_evaluate_seed, method, seed, train, test))
+                       for method, seed in jobs]
+            run_tensor()
+            for method, future in pending:
+                results[method].append(future.result())
 
     keys = [
         "shared_r2_vis",

@@ -599,9 +599,10 @@ class CayleyUnitaryLinear(_MODULE_BASE):
         """Compute the exact complex unitary matrix ``U = (I - A)(I + A)^{-1}``."""
         complex_half = getattr(torch, "complex32", None)
         solve_dtype = torch.complex64 if dtype == complex_half else dtype
-        w = torch.complex(self.w_re.float(), self.w_im.float()).to(
-            device=device, dtype=solve_dtype
-        )
+        half_dtypes = (torch.float16, torch.bfloat16)
+        w_re = self.w_re.float() if self.w_re.dtype in half_dtypes else self.w_re
+        w_im = self.w_im.float() if self.w_im.dtype in half_dtypes else self.w_im
+        w = torch.complex(w_re, w_im).to(device=device, dtype=solve_dtype)
         a = 0.5 * (w - w.conj().transpose(-2, -1))
         eye = torch.eye(a.shape[-1], device=device, dtype=solve_dtype)
         u = torch.linalg.solve(eye + a, eye - a)

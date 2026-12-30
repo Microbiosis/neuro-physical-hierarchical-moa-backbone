@@ -134,38 +134,51 @@ def initial_world(pool_size=1, guard=0.02, seed=0):
             "neighbours": _make_ring(HOSTS)}
 
 
-def step(world, dt=1.0, mutate=True, guard_floor=0.0):
+def step(world, dt=1.0, mutate=True, guard_floor=0.0, *, method="euler"):
     dt_val = float(dt)
-    if not np.isfinite(dt_val) or dt_val < 0.0:
-        raise ValueError(f"dt must be finite and non-negative, got {dt}")
+    core.check_method(method, dt_val)
     if not isinstance(mutate, bool):
         raise ValueError(f"mutate must be a bool, got {mutate!r}")
     if dt_val == 0.0:
         return world
     pool, p, guard = world["pool"], world["payload"], world["guard"]
-    strains = SLOTS
-    occupied = p.sum(axis=1, keepdims=True)
-    room = np.clip(1.0 - occupied, 0.0, None)
-    gain, stealth, persist, decay = pool.genome.T
 
-    effective = 1.0 + (gain - 1.0) * ((1.0 - VISIBILITY_COST) + VISIBILITY_COST * stealth)
-    rep = REPLICATION * p * room * (1.0 / (1.0 + GUARD_STRENGTH * guard[:, None] * stealth[None, :]))
-    rep = np.where(pool.alive[None, :], rep, 0.0)
-    delta_p = (effective[None, :] - 1.0) * rep - decay[None, :] * p - 0.10 * p
-    world["memory"] = np.maximum(
-        world["memory"] + dt_val * (persist[None, :] * p - 0.05 * world["memory"]), 0.0
-    )
-    delta_p += 0.01 * world["memory"]                                  # recall
-    world["weights"] = np.maximum(
-        world["weights"] + dt_val * (0.02 * p - 0.01 * world["weights"]), 0.0
-    )
-    delta_p += 0.005 * world["weights"] / (1.0 + GUARD_STRENGTH * guard[:, None] * stealth[None, :])  # backfire
-    world["output"] = np.maximum(
-        world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
-    )
-    detect = 0.05 * p * stealth[None, :] / (1.0 + guard[:, None])
-    guard_delta = 0.10 * detect.sum(axis=1) - 0.08 * guard * _sat(guard)
-    delta_p -= 0.10 * p * _sat(guard[:, None])                    # clearance
+    def terms(p, guard):
+        occupied = p.sum(axis=1, keepdims=True)
+        room = np.clip(1.0 - occupied, 0.0, None)
+        gain, stealth, persist, decay = pool.genome.T
+
+        effective = 1.0 + (gain - 1.0) * ((1.0 - VISIBILITY_COST) + VISIBILITY_COST * stealth)
+        rep = REPLICATION * p * room * (1.0 / (1.0 + GUARD_STRENGTH * guard[:, None] * stealth[None, :]))
+        rep = np.where(pool.alive[None, :], rep, 0.0)
+        delta_p = (effective[None, :] - 1.0) * rep - decay[None, :] * p - 0.10 * p
+        return rep, delta_p, persist, stealth
+
+    def rates(payload, guard, memory, weights, output):
+        _, change, persist, stealth = terms(payload, guard)
+        change += .01 * memory + .005 * weights / (1. + GUARD_STRENGTH * guard[:, None] * stealth)
+        change += .08 * (world["neighbours"] @ output) - .10 * payload * _sat(guard[:, None])
+        detect = .05 * payload * stealth / (1. + guard[:, None])
+        return dict(payload=change, memory=persist * payload - .05 * memory,
+                    weights=.02 * payload - .01 * weights, output=.30 * payload - .50 * output,
+                    guard=.10 * detect.sum(axis=1) - .08 * guard * _sat(guard))
+
+    rep, delta_p, persist, stealth = terms(p, guard)
+    if method == "euler":
+        world["memory"] = np.maximum(
+            world["memory"] + dt_val * (persist[None, :] * p - 0.05 * world["memory"]), 0.0
+        )
+        delta_p += 0.01 * world["memory"]                                  # recall
+        world["weights"] = np.maximum(
+            world["weights"] + dt_val * (0.02 * p - 0.01 * world["weights"]), 0.0
+        )
+        delta_p += 0.005 * world["weights"] / (1.0 + GUARD_STRENGTH * guard[:, None] * stealth[None, :])  # backfire
+        world["output"] = np.maximum(
+            world["output"] + dt_val * (0.30 * p - 0.50 * world["output"]), 0.0
+        )
+        detect = 0.05 * p * stealth[None, :] / (1.0 + guard[:, None])
+        guard_delta = 0.10 * detect.sum(axis=1) - 0.08 * guard * _sat(guard)
+        delta_p -= 0.10 * p * _sat(guard[:, None])                    # clearance
 
     if mutate:
         # 复制事件率按 dt 缩放：Poisson 抵达概率 1 - exp(-events * MUTATION * dt)
@@ -183,10 +196,14 @@ def step(world, dt=1.0, mutate=True, guard_floor=0.0):
                         world[key][:, slot] -= moved
                         world[key][:, child] += moved
 
-    delta_p += 0.08 * (world["neighbours"] @ world["output"])
+    if method == "rk2":
+        values = {key: world[key] for key in ("payload", "guard", "memory", "weights", "output")}
+        world.update(core.heun_step(values, rates, dt_val, guard_floor=guard_floor))
+    else:
+        delta_p += 0.08 * (world["neighbours"] @ world["output"])
 
-    world["payload"] = np.maximum(p + dt_val * delta_p, 0.0)
-    world["guard"] = np.clip(np.maximum(guard + dt_val * guard_delta, guard_floor), 0.0, 1.0)
+        world["payload"] = np.maximum(p + dt_val * delta_p, 0.0)
+        world["guard"] = np.clip(np.maximum(guard + dt_val * guard_delta, guard_floor), 0.0, 1.0)
 
     # 清掉已经绝迹的谱系，把槽位还回池子——否则多样性只是"槽位占用数"，不是生态
     extinct = world["payload"].sum(axis=0) < 1e-5
@@ -198,9 +215,10 @@ def step(world, dt=1.0, mutate=True, guard_floor=0.0):
     return world
 
 
-def simulate(world, steps=400, mutate=True, guard_floor=0.0):
+def simulate(world, steps=400, mutate=True, guard_floor=0.0, *, dt=1.0, method="euler"):
+    core.check_method(method, float(dt))
     for _ in range(steps):
-        step(world, mutate=mutate, guard_floor=guard_floor)
+        step(world, dt=dt, method=method, mutate=mutate, guard_floor=guard_floor)
     return world
 
 

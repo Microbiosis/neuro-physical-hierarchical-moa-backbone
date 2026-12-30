@@ -128,7 +128,7 @@ def run_verification_suite() -> Dict[str, Any]:
     print("\n[3] 5-Dimensional Formal Operator Independence Audit (五维正交独立性审计):")
     with open(_op.__file__, "r", encoding="utf-8") as f_src:
         tree = ast.parse(f_src.read())
-    allowed = {"__future__", "ast", "math", "dataclasses", "typing", "numpy", "torch", "triton"}
+    allowed = {"__future__", "ast", "collections", "math", "dataclasses", "typing", "numpy", "torch", "triton"}
     sib = [
         n.name.split(".")[0]
         for node in ast.walk(tree)

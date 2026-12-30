@@ -1399,6 +1399,11 @@ if HAS_TORCH:
 
             self.out_proj = nn.Linear(5 * M, config.d_model, bias=False)
             self.out_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+            # Per-drive orthogonal init preserves unit variance per physical channel at initialization.
+            with torch.no_grad():
+                for _ch in self.in_proj.weight.chunk(7, dim=0):
+                    nn.init.orthogonal_(_ch, gain=1.0)
+                nn.init.orthogonal_(self.out_proj.weight, gain=1.0)
 
         def evolve_dynamics(
             self,

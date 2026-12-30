@@ -1336,6 +1336,10 @@ if HAS_TORCH:
             # Readout combines Host belief, 3 sub-agent beliefs, and agency-gated prediction errors (7*M)
             self.out_proj = nn.Linear(7 * M, config.d_model, bias=False)
             self.out_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+            # Variance-preserving Xavier init balances residual scale without saturating precision gates.
+            with torch.no_grad():
+                nn.init.xavier_uniform_(self.in_proj.weight)
+                nn.init.xavier_uniform_(self.out_proj.weight)
 
         def evolve_beliefs(
             self,

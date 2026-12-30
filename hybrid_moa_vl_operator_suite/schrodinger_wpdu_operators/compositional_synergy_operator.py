@@ -948,9 +948,7 @@ if HAS_TORCH:
                 (-b3).clamp_min(0).amax(),
             ))
         residual = torch.stack(errors).amax()
-        if residual.is_cuda:
-            torch._assert_async(torch.isfinite(residual), "混合矩阵含非有限值。")
-        elif not torch.isfinite(residual):
+        if not torch.isfinite(residual):
             raise ValueError("混合矩阵含非有限值。")
         return residual
 

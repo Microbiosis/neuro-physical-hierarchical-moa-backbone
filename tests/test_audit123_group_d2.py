@@ -218,8 +218,6 @@ def test_item_056_qrp_rejects_invalid_reliability_eps(bad_eps: float) -> None:
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("device", DEVICES)
 def test_item_057_qrp_tiny_energy_eps_no_nan_backward(dtype: torch.dtype, device: str) -> None:
-    if device == "cpu" and dtype == torch.float16:
-        pytest.skip("CPU fp16 smoke covered on CUDA; still test bf16/fp32 on CPU") if torch.cuda.is_available() else None
     energy_eps = 1e-25 if dtype == torch.float32 else 1e-8
     a = torch.full((2, 4, 8), -10.0, device=device, dtype=dtype, requires_grad=True)
     p = torch.zeros((2, 4, 8), device=device, dtype=dtype, requires_grad=True)

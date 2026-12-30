@@ -126,10 +126,8 @@ def _topology(segments, return_delay_s):
 
 
 def _validate_range(condition, message):
-    """主机立即报错，CUDA 在当前流中检查输入，避免每个状态字段回读。"""
-    if condition.is_cuda:
-        torch._assert_async(condition, message)
-    elif not condition:
+    """校验失败时立即抛出 ValueError（设备张量同步判定）。"""
+    if not condition:
         raise ValueError(message)
 
 

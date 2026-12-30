@@ -408,7 +408,7 @@ def test_item_083_pullback_msa_diagnostic_supports_bf16(device: str) -> None:
     res = diag(lambda x: x, lambda x: x * torch.tensor([1.0, 4.0], device=device, dtype=x.dtype), pts)
     assert math.isfinite(res["msa_distance"])
     assert math.isfinite(res["msa_similarity"])
-    assert res["msa_distance"] == pytest.approx(0.75, abs=0.05)
+    assert float(res["msa_distance"]) == pytest.approx(0.75, abs=0.05)
 
 
 # ---------------------------------------------------------------------------

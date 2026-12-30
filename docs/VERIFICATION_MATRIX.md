@@ -36,8 +36,9 @@
 | 补充反例检查 | `python -B tests/check_operator_coverage.py --full-spin --archive docs/operator_independence_2026-12-28.log` | **4 组 0 反例**（2026-12-28，含 CPU/CUDA/Triton 光学路径、45 项 / 298 残差严格自检、隔离方式与子进程结论） |
 | P42 全表复算 | `python -B tests/check_spin_tables.py` | [动量标签、30 个色散值和 42 个能隙值](OPERATOR_VERIFICATION_GAPS.md#dispersion)全部通过，最大绝对差分别为 `3.974e-10`、0、`4.956e-13` |
 | 序列并行与完整序列对照 | `python -B tests/plugin_acceptance/check_sequence_parallel.py` | 双进程 CPU 四组切分（`4+4`、`3+4`、`0+7`、`7+0`）均通过，最大差 `8.882e-16`，多卡待测 |
-| 五维独立性审计 | `python -B -m tests.audit.operator_independence_verification` | [当前五维审计](operator_independence_2026-12-28.log)通过（2026-12-29 重跑），归档 SHA256 `d7b1ecce…`（源码摘要 `c647810e…`）与 38 个实现路径核对；`check_wpdu_archive.py` 拒绝 **37/37** 错误归档 |
+| 五维独立性审计 | `python -B -m tests.audit.operator_independence_verification` | [当前五维审计](operator_independence_2026-12-28.log)通过（2026-12-30 重跑），归档 SHA256 `8e0ec9d7…`（源码摘要 `66a975e8…`）与 38 个实现路径核对；`check_wpdu_archive.py` 拒绝 **37/37** 错误归档 |
 | 2026-12-29 123 项静态搜查修复回归 | `pytest` + `check_operator_coverage.py --archive` + `verify_operator_goals.py --archive` + `python -O viz/check_gpu_launch.py` | 归档刷新前全量 `pytest`：`640 passed, 1 skipped, 244 subtests passed`（仅 2 项旧摘要校验失败）；刷新后 `test_issue_114`/113 定向复核 `4/4 passed`，`check_operator_coverage.py --archive` **4 组 0 反例**（未加 `--full-spin`），`verify_operator_goals.py --coverage --half --gates --scores --archive` **95 条定理 + 5 组实测断言通过**（未加 `--spin`），`python -O viz/check_gpu_launch.py` **14/14 PASS** |
+| 2026-12-29 六条根基重构（R1–R5）收尾回归 | `python -m pytest -q -p no:cacheprovider` + 归档/完整性/独立验收 | 首轮全量 `pytest`：`745 passed, 6 failed, 3 skipped, 240 subtests passed in 845.41s`（6 项失败均在 `tests/test_wpdu_runtime.py`：`test_msa_autograd_and_reference`、`test_split_step_finite_difference` 与 `test_split_step_layouts_and_gradients` 的 4 个 subtest）→ 根因是 `CayleyUnitaryLinear.unitary_matrix` 无条件 `.float()` 把 float64 降成 float32 → 第七期修复后复跑 `python -m pytest -q -p no:cacheprovider`：`747 passed, 3 skipped, 244 subtests passed in 888.32s (0:14:48)`（0 failed），`test_wpdu_runtime.py` **9 passed**；六个验收文件（`test_root_r1` 6、`r2` 21、`r3` 18、`r4a` 31、`r4b` 23、`r5` 17 passed，r5 另有 2 skipped）合计 `116 passed, 2 skipped`；`test_b9_acceptance_regressions` **14 passed**；`operator_independence_verification` exit 0（38/38 隔离、5/5 维度）且 `--check-log` **38 项一致**；`check_wpdu_archive` **38 条通过 / 37 错误变体拒绝**；`check_wpdu_completeness` CPU 与 `--device cuda` 均 **13/13 OK**；`smoke_test` **16/16**；`python -B -O viz/check_gpu_launch.py` **14/14 PASS**；`check_operator_coverage --archive` **4 组 0 反例**（未加 `--full-spin`）；`verify_operator_goals` **95 条定理 + 5 组实测断言**（未加 `--spin`） |
 | 双进程 Gloo 分片训练 | `python -B tests/plugin_acceptance/worker_zero3_gloo.py` | 每进程 60 → 32 个元素，14 组梯度，`REDUCE_SCATTER worst=0.000e+00`，`SUM diff=1.332e-15`，连续两次更新最大绝对差 `1.735e-18` |
 | 自旋手性严格自检 | `python -B -m tests.physics_checks.spin_chirality --require-full` | **45 项通过，跳过 0 项，最大残差 `9.58e-07`**（2026-12-28） |
 | NBSC-Ω 验收 | `python -B tests/plugin_acceptance/test_nbsc_omega.py` | **8/8 通过**（2026-12-28） |
@@ -53,7 +54,54 @@
 | 第四维 · 固定扰动 | 逐路加 5 | 14 路最大绝对输出差的最小值 `8.1562e-02`，各路独立求值使非对角项恰为 0 |
 | 第五维 · 合成目标 | 四折逐路删减（训练折内拟合归一化统计） | 完整模型 R² 为 0.99971697，等权时 ΔR² 范围为 [+0.02957, +0.04939]。第 14 路零权重负对照为 `−5.62152288e-08` |
 
-扩展模型与基础设施不参与 Dimension II–V，因为它们没有统一的参数化接口。
+原有五维审计的第二至第五维只覆盖 14 路解析算子。另有 12 个真实张量模块的独立实验，结果如下。
+
+### 2026 年 12 月 30 日六组重构复验
+
+本轮覆盖 Windows 单机、CPU 双进程 Gloo 和单张 CUDA 显卡。12 月 29 日的试验保留为历史记录。
+
+- 运行 `python -B -m pytest tests --collect-only -q -p no:cacheprovider` 收集到 47 个测试文件。按文件分为三批，各通过 318、375、85 项，合计 **778 项通过，0 项跳过，另有 244 个子测试通过**。六组专项共 146 项，已计入总数。渲染命令行修正后定向重跑 12 项，未重复计数。
+- CPU 半精度自动转换有一条均方根归一化无法使用融合实现的警告，前向和梯度有限性检查通过。双进程序列并行四种切分最大绝对误差为 8.882×10⁻¹⁶。
+- 按上表命令运行 `--full-spin` 和 Lean 的 `--spin`。45 项自旋检查产生 298 个残差，4 组反例检查均通过。Lean 检查通过 95 条定理和 6 组实测断言。
+
+| 组别 | 触发条件 | 回归标准与证据 |
+|---|---|---|
+| [R1 自举与归档](../tests/test_root_r1_bootstrap_infra.py) | 编译目录变化、无编译器、缺少视频编码器、替换填充位置的内容 | 原生二进制可重现，解释路径可自发射。两种浮点精度的原生前向与梯度通过对照。五个场景能绘制，GIF 回读 8 帧。原分类分数最大偏差 0.08931，按有效长度分组后，改写或删除填充位置的偏差为 0。未知模型变体直接报错。 |
+| [R2 注意力与聚合](../tests/test_root_r2_llm_moa.py) | 分组注意力、重复索引、左填充、空行和中间空位 | 公开接口反向可用，分块结果与参考值对齐，填充位置不进入停止损失。 |
+| [R3 分布式与伴随](../tests/test_root_r3_dist_physics.py) | 保存与恢复的分片数不同，交错调用伴随层，双向通信 | 分片重排恢复数值，错误元数据被拒绝。独立双进程检查中，每进程参数元素从 60 降至 32，连续两次更新最大误差 1.735×10⁻¹⁸。 |
+| [R4a 自旋与神经算子](../tests/test_root_r4a_spin_neuro.py) | 八维自旋反演、前缀扰动、重复求导 | 按重建残差验收等价解，覆盖两种规范模式和两种分裂顺序。因果前缀与参数梯度均有回归用例。 |
+| [R4b 量子物理算子](../tests/test_root_r4b_quantum_physics.py) | 半精度写回、光滑偏振、未来位置变化 | 检查单位长度、有限梯度和前缀一致性。部分周期层按前缀重算，长序列开销待测。 |
+| [R5 波粒算子与数值积分](../tests/test_root_r5_wpdu_payload_audit.py) | 半精度、复数双接口、块内因果、较大时间步 | 诊断保留设备与梯度。四个连续状态模型可选 `method="rk2"`，默认仍为欧拉法。单变量反向采样估计的期望与方差用积分和抽样核验。可选直通估计有偏，方差和稳定性结论限于已测样例。 |
+
+CPU 与 CUDA 的波粒算子完整性各通过 13 项。CUDA 前反向通过 14 项，冒烟检查通过 16 项。算子包 64 个 Python 文件中的 171 个 `forward` 方法均无直接的 `.item()`、`.cpu()`、`.numpy()` 或 `.tolist()` 调用。此扫描不覆盖辅助函数、异常检查或底层线性代数运行时的同步。
+
+#### 12 个真实张量模块的独立性
+
+[扩展审计](../tests/audit/operator_independence_verification.py)和上面的 14 路解析算子审计分别执行。输入为同一批 `3 × 9 × 32` 张量，输入梯度使用相同损失方向。扣除公共恒等分量后，要求两组秩均为 12、最大绝对余弦低于 0.85、最大方差膨胀因子低于 5。CPU 和 CUDA 的结果在下表精度内一致。
+
+| 初始化 | 前向最大绝对余弦 / 方差膨胀因子 | 梯度最大绝对余弦 / 方差膨胀因子 | 严格检查 |
+|---|---|---|---|
+| 旧默认（Kaiming Uniform，2026-12-30 修复前基线） | 0.70613 / 3.04951 | 0.94889 / 14.48682 | 失败，退出码 1 |
+| **当前默认（分块正交 / Xavier 保方差）** | **0.29259 / 1.21252** | **0.65742 / 2.29850** | **通过，退出码 0** |
+| 独立样本校准（`--calibrate`） | 0.29259 / 1.18655 | 0.34336 / 1.34884 | 通过，退出码 0 |
+
+1. 根因：8 个采用 `in_proj` / `out_proj` 的残差物理块默认使用 Kaiming Uniform（每次线性映射方差缩为 1/3），导致 `out_proj` 残差分支 RMS 衰减至 `0.059`–`0.220`（`ActiveInferenceMultiAgentBlock` 仅 `0.059`），梯度 90%–98% 被共享 `RMSNorm(x)` 旁路主导。
+2. 根基修复（零数据校准、零手工增益表、零前向公式改动）：其中 7 个块采用分块正交保方差初始化（`in_proj` 按物理驱动分块 `nn.init.orthogonal_(chunk, gain=1.0)`、`out_proj` 正交 `gain=1.0`）；`ActiveInferenceMultiAgentBlock` 采用标准 `nn.init.xavier_uniform_`（避免精度门过饱和，同时在 `tulpa` 外部基准取得 `R²=0.9928`、`mse/legacy=0.069`、`mse/uncoupled=0.212`）。同时将 `_FullChiralBoltzBlockNet` 读出头统一为纯规范不变 `[nl, nr, ybt]`（移除 U(1) 随机相位噪声 `out.mean(dim=1)`，5 个种子均值 97.0%、最小值 95.0%）。
+3. 两种模式的前向和梯度均满秩 `12/12`，逐块扰动 `12 × 12` 对角元均为正（最小 `0.07441`）、非对角元最大值为 `0`。CPU 与 CUDA 在默认初始化及 `--calibrate` 下均以退出码 `0` 通过严格检查；原始未去恒等分量的最大绝对余弦为默认 `0.95360`（前向）/ `0.97106`（梯度），校准后为 `0.90942` / `0.91457`。
+4. 回归保护：`tests/test_root_r5_wpdu_payload_audit.py::test_real_blocks_and_alignment` 已锁定 `assert stats["backward"]["within_thresholds"]`；`python -B -O viz/check_gpu_launch.py` **14/14 PASS**；`tests/audit/operator_independence_verification.py` **38/38 `[ISOLATED PASS]`**；`check_wpdu_archive.py` **38 条通过 / 37 错误变体拒绝**；定向回归 5/5 通过。
+
+```powershell
+python -B -m tests.audit.operator_independence_verification --torch-blocks --strict-correlation --device cpu
+python -B -m tests.audit.operator_independence_verification --torch-blocks --strict-correlation --calibrate --device cpu
+```
+
+将 `cpu` 换成 `cuda` 可复查显卡结果；两条命令当前均返回退出码 `0`。
+
+#### 跨模态实验
+
+`python -B tests/exp_cross_modal_msa_vs_cosine.py` 的真实张量训练在 CUDA 上将对齐损失从 0.085142 降至 0.000198，度量相似性分析距离从 0.489796 降至 0.032560。三种方法各运行三个种子，默认并行，本机一次耗时 14.34 秒。与顺序执行时打印的各项指标一致，可用 `--workers 1` 顺序复核。
+
+加 `--digits` 可运行离线手写数字双视图实验。用 1400 个训练样本、397 个留出样本，准确率为 95.97%。两种视图取自同一图像的奇偶行。完整 SST-2 训练、真实跨模态大规模任务和多卡 NCCL 通信尚未实测。
 
 ---
 

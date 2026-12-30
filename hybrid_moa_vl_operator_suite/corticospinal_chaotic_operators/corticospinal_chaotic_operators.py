@@ -1158,9 +1158,7 @@ if HAS_TORCH:
     def _validate_delays(pyragas, axon):
         valid = (pyragas >= 0).all() & (axon >= 0).all()
         message = "Continuous delays tau_p and tau_a must be non-negative (>= 0)."
-        if valid.is_cuda:
-            torch._assert_async(valid, message)
-        elif not valid:
+        if not valid:
             raise ValueError(message)
 
 
@@ -1886,6 +1884,11 @@ if HAS_TORCH:
 
             self.out_proj = nn.Linear(D, D, bias=False)
             self.out_norm = RMSNorm(D, eps=config.rms_norm_eps)
+            # Per-drive orthogonal init preserves unit variance per physical channel at initialization.
+            with torch.no_grad():
+                for _ch in self.in_proj.weight.chunk(3, dim=0):
+                    nn.init.orthogonal_(_ch, gain=1.0)
+                nn.init.orthogonal_(self.out_proj.weight, gain=1.0)
 
         def effective_delays(self) -> Tuple[torch.Tensor, torch.Tensor]:
             """Maps raw delay logits smoothly into `(tau_min, tau_max)` with `tau >= 1.0`."""
