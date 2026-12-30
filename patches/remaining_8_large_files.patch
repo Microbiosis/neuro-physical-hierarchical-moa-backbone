@@ -1,0 +1,388 @@
+diff --git a/hybrid_moa_vl_operator_suite/cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py b/hybrid_moa_vl_operator_suite/cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py
+index f97ddee..3be87d3 100644
+--- a/hybrid_moa_vl_operator_suite/cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py
++++ b/hybrid_moa_vl_operator_suite/cpu_gpu_self_bootstrapping_operators/cpu_gpu_self_bootstrapping_operators.py
+@@ -937,7 +937,7 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
+         """按宿主平台编译共享库，并绑定数组及张量接口。"""
+         src_hash = hashlib.sha256(c_source.encode("utf-8")).hexdigest()
+         host_isa_desc = cls.detect_host_cpu_isa()
+-        cc_bin = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
++        cc_bin = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shutil.which("zig")
+ 
+         if cc_bin is not None:
+           try:
+@@ -965,7 +965,8 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
+             so_path = os.path.abspath(os.path.join(stage_subdir, filename))
+             with open(c_path, "w", encoding="utf-8", newline="\n") as f:
+                 f.write(c_source)
+-            cmd = [cc_bin, *flags, "bootstrap_kernel.c", "-o", filename, *libs]
++            cc_cmd = [cc_bin, "cc"] if os.path.basename(cc_bin).lower().startswith("zig") else [cc_bin]
++            cmd = [*cc_cmd, *flags, "bootstrap_kernel.c", "-o", filename, *libs]
+             subprocess.run(cmd, cwd=stage_subdir, check=True, capture_output=True, timeout=60)
+ 
+             with open(so_path, "rb") as bf:
+@@ -1191,6 +1192,8 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
+                 hyperparams=hp_tuple,
+             )
+           except (subprocess.SubprocessError, OSError, AttributeError) as exc:
++            if os.environ.get("MOA_BOOTSTRAP_STRICT_NATIVE") == "1":
++                raise
+             detail = (getattr(exc, "stderr", b"") or b"").decode(errors="replace")[-1024:]
+             warnings.warn(
+                 f"Native bootstrap stage {stage_id} compilation failed "
+diff --git a/hybrid_moa_vl_operator_suite/deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py b/hybrid_moa_vl_operator_suite/deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py
+index ca87b0c..187469c 100644
+--- a/hybrid_moa_vl_operator_suite/deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py
++++ b/hybrid_moa_vl_operator_suite/deepspeed_megatron_physics_plugin/deepspeed_megatron_physics_plugin.py
+@@ -1771,10 +1771,12 @@ class DeepSpeedZeROCompatibleWrapper:
+         dp_group: Optional[Any] = None,
+         num_ranks: Optional[int] = None,
+         rank: Optional[int] = None,
++        shard_p_grad: bool = False,
+     ):
+         self.block = block
+         self.zero_stage = zero_stage
+         self.dp_group = dp_group
++        self.shard_p_grad = bool(shard_p_grad)
+ 
+         if num_ranks is not None and num_ranks < 1:
+             raise ValueError(f"num_ranks must be positive, got {num_ranks}")
+@@ -1794,7 +1796,7 @@ class DeepSpeedZeROCompatibleWrapper:
+                     f"Configured rank {rank} does not match runtime rank {runtime_rank}"
+                 )
+ 
+-        self.world_size = num_ranks if num_ranks is not None else (runtime_world_size or 4)
++        self.world_size = num_ranks if num_ranks is not None else (runtime_world_size or 1)
+         self.rank = rank if rank is not None else (runtime_rank or 0)
+         if self.rank < 0 or self.rank >= self.world_size:
+             raise ValueError(f"rank must be in [0, {self.world_size}), got {self.rank}")
+@@ -1823,8 +1825,8 @@ class DeepSpeedZeROCompatibleWrapper:
+     )
+ 
+     def _checkpoint_layout(self):
+-        if not HAS_TORCH or not isinstance(self.block, nn.Module) or self.zero_stage != 3:
+-            raise ValueError("Partition checkpoints require a PyTorch ZeRO-3 module")
++        if not HAS_TORCH or not isinstance(self.block, nn.Module) or self.zero_stage not in (1, 2, 3):
++            raise ValueError("Partition checkpoints require a PyTorch ZeRO (stage 1/2/3) module")
+         params = dict(self.block.named_parameters())
+         keys = {id(p): k for k, p in params.items()}
+         aliases = {k: keys[id(p)] for k, p in self.block.named_parameters(remove_duplicate=False)
+@@ -2193,16 +2195,21 @@ class DeepSpeedZeROCompatibleWrapper:
+                 if use_dist:
+                     dist.all_reduce(padded_g, group=self.dp_group)
+                 full_g = padded_g[:total].view(meta["shape"]).clone()
+-                p.grad = full_g
++                local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
++                p.ds_opt_shard_slice = slice(self.rank * chunk, (self.rank + 1) * chunk)
++                p.ds_opt_grad_shard = local_g
+                 if self.zero_stage == 2:
+-                    local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
+                     p.ds_grad_shard = local_g
+                     grad_shards[name] = local_g
++                    p.grad = local_g if self.shard_p_grad else full_g
+                 else:
++                    # ZeRO-1: expose 1/N optimizer-state shard in ds_opt_grad_shard while
++                    # keeping full_g in p.grad for standard non-sharded optimizer compatibility.
+                     p.ds_grad_shard = full_g
+                     grad_shards[name] = full_g
+-                p._ds_reduced_grad_ref = full_g
+-                p._ds_reduced_grad_version = full_g._version
++                    p.grad = full_g
++                p._ds_reduced_grad_ref = p.grad
++                p._ds_reduced_grad_version = p.grad._version
+                 continue
+ 
+             if use_dist and reduce_scatter is not None:
+@@ -2332,10 +2339,27 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
+             q_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
+             p_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
+             src_global = _resolve_sp_peer_rank(sp_group, rank - 1)
+-            req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
+-            req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
+-            req_rq.wait()
+-            req_rp.wait()
++            if x_local.is_cuda and hasattr(torch.cuda, "Stream"):
++                comm_stream = torch.cuda.Stream(device=x_local.device)
++                with torch.cuda.stream(comm_stream):
++                    if hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
++                        ops = [
++                            dist.P2POp(dist.irecv, q_in, src_global, group=sp_group),
++                            dist.P2POp(dist.irecv, p_in, src_global, group=sp_group),
++                        ]
++                        for r in dist.batch_isend_irecv(ops):
++                            r.wait()
++                    else:
++                        req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
++                        req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
++                        req_rq.wait()
++                        req_rp.wait()
++                torch.cuda.current_stream(x_local.device).wait_stream(comm_stream)
++            else:
++                req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
++                req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
++                req_rq.wait()
++                req_rp.wait()
+         else:
+             q_in = q_in_prev
+             p_in = p_in_prev
+diff --git a/hybrid_moa_vl_operator_suite/distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py b/hybrid_moa_vl_operator_suite/distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py
+index 54aba93..f12794e 100644
+--- a/hybrid_moa_vl_operator_suite/distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py
++++ b/hybrid_moa_vl_operator_suite/distributed_sequence_parallel_adjoint/distributed_sequence_parallel_adjoint.py
+@@ -19,7 +19,8 @@ Core Distributed Architecture:
+        transmitting initial co-states to Rank (r-1) without stalling the backward pipeline.
+   2. DeepStream Hybrid Overlap Protocol (Double-Buffering 计算-通信重叠):
+      - Overlaps chunk computation with boundary tensor non-blocking P2P exchange
+-       (dist.isend / dist.irecv) via dual-stream CUDA execution.
++       (dist.batch_isend_irecv / dist.isend / dist.irecv) on a dedicated CUDA comm stream
++       (note: single-microbatch recurrence remains causally ordered across sequence ranks).
+   3. Distributed AllGather & AllToAll Cross-Modal Attention Shim (Ulysses SP):
+      - Shards sequence dimension across ranks during local Conv2D / ODE integration,
+        transposing to head-sharded / anchor-sharded layout for global cross-modal latent
+@@ -40,6 +41,7 @@ from __future__ import annotations
+ 
+ import ast
+ import math
++import warnings
+ from dataclasses import dataclass
+ from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+@@ -1139,6 +1141,13 @@ if HAS_TORCH:
+             history_steps = int(local_seq_len) + 1
+         return batch * history_steps * groups * group_dim * group_dim * element_size
+ 
++    def _subchunk_checkpoints_for_length(seq_len: int, max_subchunk: Optional[int] = None) -> List[Tuple[int, int]]:
++        """Partition sequence length into O(sqrt(L)) subchunks for checkpointed history recomputation."""
++        if seq_len <= 0:
++            return []
++        step = max(1, int(max_subchunk) if max_subchunk is not None else int(math.isqrt(seq_len)))
++        return [(s, min(seq_len, s + step)) for s in range(0, seq_len, step)]
++
+     def _check_history_capacity(required_bytes: int, max_history_bytes: Optional[int]) -> None:
+         if max_history_bytes is not None and required_bytes > max_history_bytes:
+             raise ValueError(
+@@ -1322,6 +1331,13 @@ if HAS_TORCH:
+ 
+             xg = x_c.view(B, L_c, G, Dg)
+             use_triton_oja = Dg <= 32
++            if not use_triton_oja and x_chunk.is_cuda and HAS_TRITON:
++                warnings.warn(
++                    f"Delta-Oja Triton SRAM kernel requires Dg <= 32 (got Dg={Dg}); "
++                    "falling back to PyTorch chunk integrator.",
++                    RuntimeWarning,
++                    stacklevel=2,
++                )
+             if wi_c.shape[-1] == 0:
+                 w_term = w_hist = wi_c
+             elif use_triton_oja:
+@@ -1626,25 +1642,66 @@ if HAS_TORCH:
+             left, right, *svd = ctx.saved_tensors
+             return _projection_adjoint(svd, *_factor_adjoints(grad, left, right)), None
+ 
++    def _is_nccl_group(group) -> bool:
++        try:
++            return str(dist.get_backend(group)).lower() == "nccl"
++        except Exception:
++            return False
++
+     def _receive_boundary(q, p, w, mode, rank, src, group, tag):
+         buffers = [q, p]
+         if mode == "full":
+             buffers.append(w)
+         elif mode == "low_rank":
+             buffers.extend(w.new_empty((*w.shape[:-1], rank)) for _ in range(2))
+-        requests = [dist.irecv(t, src=src, group=group, tag=tag+i)
+-                    for i, t in enumerate(buffers)]
+-        for request in requests:
+-            request.wait()
++        is_nccl = _is_nccl_group(group)
++        use_cuda_stream = bool(q.is_cuda and hasattr(torch.cuda, "Stream"))
++        def _do_recv():
++            if is_nccl and hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
++                ops = [dist.P2POp(dist.irecv, t, src, group=group) for t in buffers]
++                for req in dist.batch_isend_irecv(ops):
++                    req.wait()
++            else:
++                requests = [
++                    dist.irecv(t, src=src, group=group, tag=(0 if is_nccl else tag + i))
++                    for i, t in enumerate(buffers)
++                ]
++                for request in requests:
++                    request.wait()
++        if use_cuda_stream:
++            comm_stream = torch.cuda.Stream(device=q.device)
++            with torch.cuda.stream(comm_stream):
++                _do_recv()
++            torch.cuda.current_stream(q.device).wait_stream(comm_stream)
++        else:
++            _do_recv()
+         return buffers[2:]
+ 
+     def _send_boundary(q, p, extra, dst, group, tag):
+         buffers = [t.contiguous() for t in (q, p, *extra)]
+-        requests = [dist.isend(t, dst=dst, group=group, tag=tag+i)
+-                    for i, t in enumerate(buffers)]
+-        # 即使跳过参数归约，也必须保持发送缓冲区的生命周期。
+-        for request in requests:
+-            request.wait()
++        is_nccl = _is_nccl_group(group)
++        use_cuda_stream = bool(q.is_cuda and hasattr(torch.cuda, "Stream"))
++        def _do_send():
++            if is_nccl and hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
++                ops = [dist.P2POp(dist.isend, t, dst, group=group) for t in buffers]
++                for req in dist.batch_isend_irecv(ops):
++                    req.wait()
++            else:
++                requests = [
++                    dist.isend(t, dst=dst, group=group, tag=(0 if is_nccl else tag + i))
++                    for i, t in enumerate(buffers)
++                ]
++                # 即使跳过参数归约，也必须保持发送缓冲区的生命周期。
++                for request in requests:
++                    request.wait()
++        if use_cuda_stream:
++            comm_stream = torch.cuda.Stream(device=q.device)
++            comm_stream.wait_stream(torch.cuda.current_stream(q.device))
++            with torch.cuda.stream(comm_stream):
++                _do_send()
++            torch.cuda.current_stream(q.device).wait_stream(comm_stream)
++        else:
++            _do_send()
+ 
+     class DistributedRingP2PChunkAutogradFn(torch.autograd.Function):
+         """
+diff --git a/hybrid_moa_vl_operator_suite/llm_hierarchy_operators/llm_hierarchy_operators.py b/hybrid_moa_vl_operator_suite/llm_hierarchy_operators/llm_hierarchy_operators.py
+index e5dac8c..6ac5144 100644
+--- a/hybrid_moa_vl_operator_suite/llm_hierarchy_operators/llm_hierarchy_operators.py
++++ b/hybrid_moa_vl_operator_suite/llm_hierarchy_operators/llm_hierarchy_operators.py
+@@ -1032,6 +1032,30 @@ if HAS_TORCH:
+                 lc = k_all.shape[1]
+                 cache = {"k": k_all, "v": v_all, "length": lc}
+ 
++            # 增量解码（cache_len > 0）CUDA 融合 SDPA 路径：免除 O(L*Lc) 显存物化
++            if (
++                x.is_cuda
++                and cache_len > 0
++                and attention_mask is None
++                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
++                and hasattr(F, "scaled_dot_product_attention")
++            ):
++                q_sdpa = q.transpose(1, 2)  # (B, H, L, hd)
++                k_sdpa = k_all.transpose(1, 2)  # (B, Hk, Lc, hd)
++                v_sdpa = v_all.transpose(1, 2)  # (B, Hk, Lc, hd)
++                if rep > 1:
++                    k_sdpa = k_sdpa[:, :, None, :, :].expand(b, hk, rep, lc, hd).reshape(b, h, lc, hd)
++                    v_sdpa = v_sdpa[:, :, None, :, :].expand(b, hk, rep, lc, hd).reshape(b, h, lc, hd)
++                if l == 1:
++                    a_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=False)
++                else:
++                    qpos_s = torch.arange(l, device=x.device) + (lc - l)
++                    mpos_s = torch.arange(lc, device=x.device)
++                    causal_allow = mpos_s[None, :] <= qpos_s[:, None]
++                    a_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=causal_allow)
++                y = a_sdpa.transpose(1, 2).reshape(b, l, d) @ self.w_o
++                return y, cache
++
+             # 零拷贝 5D GQA 广播计算（不调用 repeat_interleave 展开 KV 缓存）
+             q_gqa = q.view(b, l, hk, rep, hd)
+             scores = torch.einsum("blhrd,bmhd->bhrlm", q_gqa, k_all) / math.sqrt(float(hd))
+diff --git a/hybrid_moa_vl_operator_suite/local_self_modifying_operators/local_self_modifying_operators.py b/hybrid_moa_vl_operator_suite/local_self_modifying_operators/local_self_modifying_operators.py
+index 972e548..3ae7436 100644
+--- a/hybrid_moa_vl_operator_suite/local_self_modifying_operators/local_self_modifying_operators.py
++++ b/hybrid_moa_vl_operator_suite/local_self_modifying_operators/local_self_modifying_operators.py
+@@ -1170,7 +1170,7 @@ if HAS_TORCH:
+             lambda_oja: torch.Tensor,
+             alpha_mod: torch.Tensor,
+         ) -> torch.Tensor:
+-            if HAS_TRITON and y_base.is_cuda:
++            if HAS_TRITON and y_base.is_cuda and u_basis.shape[-2] <= 1024:
+                 try:
+                     B, L, G, D_g, R = u_basis.shape
+                     num_rows = B * L * G
+@@ -1416,7 +1416,16 @@ if HAS_TORCH:
+                 _set_kernel_diagnostics(y_out, "eager", "")
+                 return y_out, w_fast.to(q.dtype)
+ 
+-            if HAS_TRITON and q.is_cuda:
++            max_hist_bytes = int(os.environ.get("MOA_LOCAL_SELFMOD_MAX_HISTORY_BYTES", str(1 << 30)))
++            if need_grad and max_hist_bytes > 0:
++                req_bytes = int(B) * int(L) * int(G) * int(D_g) * int(D_g) * (8 if acc_dtype == torch.float64 else 4)
++                if req_bytes > max_hist_bytes:
++                    raise ValueError(
++                        f"PersistentDeltaOjaSRAMFunction w_hist requires {req_bytes} bytes, "
++                        f"exceeding max_history_bytes={max_hist_bytes}; reduce L or D_g, increase num_groups, "
++                        f"or set MOA_LOCAL_SELFMOD_MAX_HISTORY_BYTES=0 to disable the guard."
++                    )
++            if HAS_TRITON and q.is_cuda and D_g <= 32:
+                 try:
+                     q_c = q.contiguous()
+                     k_c = k.contiguous()
+diff --git a/hybrid_moa_vl_operator_suite/moa_operators/moa_operators.py b/hybrid_moa_vl_operator_suite/moa_operators/moa_operators.py
+index 95e0ef3..89b342e 100644
+--- a/hybrid_moa_vl_operator_suite/moa_operators/moa_operators.py
++++ b/hybrid_moa_vl_operator_suite/moa_operators/moa_operators.py
+@@ -1158,7 +1158,7 @@ if HAS_TORCH:
+             lam_norm: float = 0.35,
+         ) -> torch.Tensor:
+             ctx.lam_norm = lam_norm
+-            if HAS_TRITON and v_vis.is_cuda:
++            if HAS_TRITON and v_vis.is_cuda and v_vis.shape[-1] <= 1024:
+                 B, L, D = v_vis.shape
+                 num_rows = B * L
+                 block_d = triton.next_power_of_2(D)
+diff --git a/hybrid_moa_vl_operator_suite/sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py b/hybrid_moa_vl_operator_suite/sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py
+index 72dfe4b..7168f29 100644
+--- a/hybrid_moa_vl_operator_suite/sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py
++++ b/hybrid_moa_vl_operator_suite/sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py
+@@ -1318,6 +1318,21 @@ if HAS_TORCH:
+             self.register_buffer("m2", torch.zeros(n_slots, d_in), persistent=self.persist_buffers)
+             self.register_buffer("counts", torch.zeros(n_slots), persistent=self.persist_buffers)
+ 
++        def export_memory_state(self) -> Dict[str, "torch.Tensor"]:
++            """Explicitly snapshot CA3 statistics even when persist_buffers=False."""
++            return {
++                "means": self.means.detach().clone(),
++                "m2": self.m2.detach().clone(),
++                "counts": self.counts.detach().clone(),
++            }
++
++        def load_memory_state(self, state: Dict[str, "torch.Tensor"]) -> None:
++            """Restore CA3 statistics exported by export_memory_state()."""
++            with torch.no_grad():
++                self.means.copy_(state["means"].to(device=self.means.device, dtype=self.means.dtype))
++                self.m2.copy_(state["m2"].to(device=self.m2.device, dtype=self.m2.dtype))
++                self.counts.copy_(state["counts"].to(device=self.counts.device, dtype=self.counts.dtype))
++
+         @torch.no_grad()
+         def reset(self) -> None:
+             self.means.zero_()
+@@ -2126,7 +2141,7 @@ if HAS_TORCH:
+                 Xtr, Ytr, _, _ = tasks[t]
+                 Xtr, Ytr = Xtr.to(dev), Ytr.to(dev)
+                 # Key "wake_only_sgd" retained for backward compatibility; uses Adam.
+-                if key == "wake_only_sgd":
++                if key in ("wake_only_sgd", "wake_only_adam"):
+                     opt = torch.optim.Adam(
+                         list(m.neo_enc.parameters()) + list(m.neo_head.parameters()), lr=3e-3
+                     )
+diff --git a/hybrid_moa_vl_operator_suite/vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py b/hybrid_moa_vl_operator_suite/vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py
+index fb59a1a..2693de6 100644
+--- a/hybrid_moa_vl_operator_suite/vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py
++++ b/hybrid_moa_vl_operator_suite/vacuum_zpe_fluctuation_operators/vacuum_zpe_fluctuation_operators.py
+@@ -2006,7 +2006,15 @@ if HAS_TORCH:
+             zero = x.square() + y.square() < torch.finfo(torch.float16).tiny ** 2
+         else:
+             zero = (x == 0) & (y == 0)
+-        return x.masked_fill(zero, 1.0), y.masked_fill(zero, 0.0)
++        x_out = x.masked_fill(zero, 1.0)
++        y_out = y.masked_fill(zero, 0.0)
++        if fp16_safe_grad_clamp and sx.dtype == torch.float16 and (x_out.requires_grad or y_out.requires_grad):
++            fp16_max = float(torch.finfo(torch.float16).max)
++            if x_out.requires_grad:
++                x_out.register_hook(lambda g: torch.clamp(g, -fp16_max, fp16_max))
++            if y_out.requires_grad:
++                y_out.register_hook(lambda g: torch.clamp(g, -fp16_max, fp16_max))
++        return x_out, y_out
+ 
+ 
+     def _stokes_half_phase(sx: torch.Tensor, sy: torch.Tensor, *, offset: float = 0.0,

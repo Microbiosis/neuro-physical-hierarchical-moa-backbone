@@ -317,8 +317,23 @@ class ViralHostOperator:
         current = state
         unconverged = 0
         for t in range(steps):
-            current, ok = self.forward(current, coupling, isolated=isolated,
-                                       dt=dt, interventions=interventions)
+            current_try, ok = self.forward(current, coupling, isolated=isolated,
+                                           dt=dt, interventions=interventions)
+            if not ok and dt_val > 0.0:
+                # Adaptive substepping fallback (split step into 4 substeps) before reporting non-convergence
+                sub_cur = current
+                sub_ok = True
+                for _ in range(4):
+                    sub_cur, step_ok = self.forward(
+                        sub_cur, coupling, isolated=isolated,
+                        dt=dt_val / 4.0, interventions=interventions,
+                    )
+                    if not step_ok:
+                        sub_ok = False
+                        break
+                if sub_ok:
+                    current_try, ok = sub_cur, True
+            current = current_try
             unconverged += 0 if ok else 1
             if strict and not ok:
                 self._last_unconverged = unconverged

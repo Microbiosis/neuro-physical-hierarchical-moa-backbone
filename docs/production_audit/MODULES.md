@@ -39,21 +39,21 @@
 | [schrodinger_wpdu_operators.py](../../hybrid_moa_vl_operator_suite/schrodinger_wpdu_operators/schrodinger_wpdu_operators.py) | 1178 | 整族自检 | 0 | 0 | 分步演化、布局、耗散、轨迹及多层状态 |
 | [schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py](../../hybrid_moa_vl_operator_suite/schrodinger_wpdu_operators/snn_lnn_hybrid_operator.py) | 664 | 整族自检 | 0 | 0 | 能量界、静默旁路、液态步与参考结果 |
 | [sleep_subconscious_neuro_operators.py](../../hybrid_moa_vl_operator_suite/sleep_subconscious_neuro_operators/sleep_subconscious_neuro_operators.py) | 2324 | 单文件自检 | 4 | 4 | 睡眠与整合，主前向、清醒更新和下调分别运行 |
-| [spin_chirality/fock.py](../../hybrid_moa_vl_operator_suite/spin_chirality/fock.py) | 138 | 整族自检 | 0 | 0 | 联合检查与 3 组隔离输出 |
-| [spin_chirality/kogut_susskind.py](../../hybrid_moa_vl_operator_suite/spin_chirality/kogut_susskind.py) | 80 | 整族自检 | 0 | 0 | 格点表象，联合入口及隔离检查 |
-| [spin_chirality/ks_basis.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_basis.py) | 346 | 整族自检 | 0 | 0 | P41 动量分区 |
-| [spin_chirality/ks_dispersion.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_dispersion.py) | 825 | 整族仅导入 | 0 | 0 | P40 色散截距 |
-| [spin_chirality/ks_ed.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_ed.py) | 137 | 整族自检 | 0 | 0 | P34 精确对角化 |
-| [spin_chirality/ks_lanczos.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_lanczos.py) | 449 | 整族仅导入 | 0 | 0 | P35、P42 联合求解 |
-| [spin_chirality/ks_mps.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_mps.py) | 966 | 整族仅导入 | 0 | 0 | P36 张量网络 |
-| [spin_chirality/ks_omega.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_omega.py) | 602 | 整族仅导入 | 0 | 0 | P42 色散与全表复算，30 个色散值、42 个能隙值 |
-| [spin_chirality/ks_photon.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_photon.py) | 399 | 整族仅导入 | 0 | 0 | P37 电场关联 |
-| [spin_chirality/ks_photon_mass.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_photon_mass.py) | 776 | 整族仅导入 | 0 | 0 | P39 质量定位 |
-| [spin_chirality/ks_photon_weight.py](../../hybrid_moa_vl_operator_suite/spin_chirality/ks_photon_weight.py) | 895 | 整族仅导入 | 0 | 0 | P38 谱权重 |
-| [spin_chirality/lattice1d.py](../../hybrid_moa_vl_operator_suite/spin_chirality/lattice1d.py) | 404 | 整族自检 | 0 | 0 | 一维格点，联合检查与 6 组隔离输出 |
-| [spin_chirality/lattice4d.py](../../hybrid_moa_vl_operator_suite/spin_chirality/lattice4d.py) | 409 | 整族自检 | 0 | 0 | 四维格点，P17 及隔离索引探针 |
+| [spin_chirality/fock.py](../../tests/physics_checks/spin_chirality/fock.py) | 138 | 整族自检 | 0 | 0 | 联合检查与 3 组隔离输出 |
+| [spin_chirality/kogut_susskind.py](../../tests/physics_checks/spin_chirality/kogut_susskind.py) | 80 | 整族自检 | 0 | 0 | 格点表象，联合入口及隔离检查 |
+| [spin_chirality/ks_basis.py](../../tests/physics_checks/spin_chirality/ks_basis.py) | 346 | 整族自检 | 0 | 0 | P41 动量分区 |
+| [spin_chirality/ks_dispersion.py](../../tests/physics_checks/spin_chirality/ks_dispersion.py) | 825 | 整族仅导入 | 0 | 0 | P40 色散截距 |
+| [spin_chirality/ks_ed.py](../../tests/physics_checks/spin_chirality/ks_ed.py) | 137 | 整族自检 | 0 | 0 | P34 精确对角化 |
+| [spin_chirality/ks_lanczos.py](../../tests/physics_checks/spin_chirality/ks_lanczos.py) | 449 | 整族仅导入 | 0 | 0 | P35、P42 联合求解 |
+| [spin_chirality/ks_mps.py](../../tests/physics_checks/spin_chirality/ks_mps.py) | 966 | 整族仅导入 | 0 | 0 | P36 张量网络 |
+| [spin_chirality/ks_omega.py](../../tests/physics_checks/spin_chirality/ks_omega.py) | 602 | 整族仅导入 | 0 | 0 | P42 色散与全表复算，30 个色散值、42 个能隙值 |
+| [spin_chirality/ks_photon.py](../../tests/physics_checks/spin_chirality/ks_photon.py) | 399 | 整族仅导入 | 0 | 0 | P37 电场关联 |
+| [spin_chirality/ks_photon_mass.py](../../tests/physics_checks/spin_chirality/ks_photon_mass.py) | 776 | 整族仅导入 | 0 | 0 | P39 质量定位 |
+| [spin_chirality/ks_photon_weight.py](../../tests/physics_checks/spin_chirality/ks_photon_weight.py) | 895 | 整族仅导入 | 0 | 0 | P38 谱权重 |
+| [spin_chirality/lattice1d.py](../../tests/physics_checks/spin_chirality/lattice1d.py) | 404 | 整族自检 | 0 | 0 | 一维格点，联合检查与 6 组隔离输出 |
+| [spin_chirality/lattice4d.py](../../tests/physics_checks/spin_chirality/lattice4d.py) | 409 | 整族自检 | 0 | 0 | 四维格点，P17 及隔离索引探针 |
 | [spin_chirality/operator.py](../../hybrid_moa_vl_operator_suite/spin_chirality/operator.py) | 3886 | 整族自检 | 5 | 4 | P1–P45 联合入口，另查实际显卡前反向与时变序列 |
-| [spin_chirality/schwinger.py](../../hybrid_moa_vl_operator_suite/spin_chirality/schwinger.py) | 191 | 整族自检 | 0 | 0 | 联合检查与 2 组隔离输出 |
+| [spin_chirality/schwinger.py](../../tests/physics_checks/spin_chirality/schwinger.py) | 191 | 整族自检 | 0 | 0 | 联合检查与 2 组隔离输出 |
 | [spinal_cord_pathway_operators.py](../../hybrid_moa_vl_operator_suite/spinal_cord_pathway_operators/spinal_cord_pathway_operators.py) | 2218 | 单文件自检 | 9 | 4 | 反射与节律动力学，方向导数、单批对照、跨设备梯度 |
 | [supermembrane_spacetime_operators.py](../../hybrid_moa_vl_operator_suite/supermembrane_spacetime_operators/supermembrane_spacetime_operators.py) | 2473 | 单文件自检 | 6 | 6 | 相对论膜，方向导数及双端归一化，见 R10 |
 | [tulpa_neuro_operators.py](../../hybrid_moa_vl_operator_suite/tulpa_neuro_operators/tulpa_neuro_operators.py) | 1977 | 单文件自检 | 9 | 4 | 主动推断，方向导数、单批对照、跨设备梯度 |

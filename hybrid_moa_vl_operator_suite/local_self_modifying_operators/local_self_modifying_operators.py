@@ -1170,7 +1170,7 @@ if HAS_TORCH:
             lambda_oja: torch.Tensor,
             alpha_mod: torch.Tensor,
         ) -> torch.Tensor:
-            if HAS_TRITON and y_base.is_cuda:
+            if HAS_TRITON and y_base.is_cuda and u_basis.shape[-2] <= 1024:
                 try:
                     B, L, G, D_g, R = u_basis.shape
                     num_rows = B * L * G
@@ -1416,7 +1416,16 @@ if HAS_TORCH:
                 _set_kernel_diagnostics(y_out, "eager", "")
                 return y_out, w_fast.to(q.dtype)
 
-            if HAS_TRITON and q.is_cuda:
+            max_hist_bytes = int(os.environ.get("MOA_LOCAL_SELFMOD_MAX_HISTORY_BYTES", str(1 << 30)))
+            if need_grad and max_hist_bytes > 0:
+                req_bytes = int(B) * int(L) * int(G) * int(D_g) * int(D_g) * (8 if acc_dtype == torch.float64 else 4)
+                if req_bytes > max_hist_bytes:
+                    raise ValueError(
+                        f"PersistentDeltaOjaSRAMFunction w_hist requires {req_bytes} bytes, "
+                        f"exceeding max_history_bytes={max_hist_bytes}; reduce L or D_g, increase num_groups, "
+                        f"or set MOA_LOCAL_SELFMOD_MAX_HISTORY_BYTES=0 to disable the guard."
+                    )
+            if HAS_TRITON and q.is_cuda and D_g <= 32:
                 try:
                     q_c = q.contiguous()
                     k_c = k.contiguous()

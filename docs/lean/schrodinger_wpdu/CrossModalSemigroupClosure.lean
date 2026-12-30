@@ -156,13 +156,18 @@ theorem common_support_sr_conformal_invariance
     field_simp [hratio_ne, ne_of_gt hrMax]
   rw [heq]
 
-/-- 8. Updating only the shared base subspace preserves the orthogonal private fiber energy. -/
+/-- 8. Block-diagonal shared-subspace update `F (s, p) = (f s, p)` on the product space
+    preserves both private-fiber energy and exact orthogonality between the embedded shared
+    and private subspaces (`Sum.elim (f s) 0 ⬝ᵥ Sum.elim 0 p = 0`). -/
 theorem private_fiber_energy_preserved {dShared dPriv : ℕ}
     (f : (Fin dShared → ℝ) → (Fin dShared → ℝ))
-    (zShared : Fin dShared → ℝ)
-    (zPriv : Fin dPriv → ℝ) :
-    let _ := f zShared
-    ∑ j : Fin dPriv, (zPriv j) ^ 2 = ∑ j : Fin dPriv, (zPriv j) ^ 2 := by
-  rfl
+    (z : (Fin dShared → ℝ) × (Fin dPriv → ℝ)) :
+    let F : (Fin dShared → ℝ) × (Fin dPriv → ℝ) → (Fin dShared → ℝ) × (Fin dPriv → ℝ) :=
+      fun x => (f x.1, x.2)
+    (∑ j : Fin dPriv, ((F z).2 j) ^ 2 = ∑ j : Fin dPriv, (z.2 j) ^ 2) ∧
+    (∑ x : Fin dShared ⊕ Fin dPriv,
+        Sum.elim (F z).1 (fun _ => (0 : ℝ)) x * Sum.elim (fun _ => (0 : ℝ)) (F z).2 x = 0) := by
+  refine ⟨rfl, ?_⟩
+  simp [Fintype.sum_sum_type]
 
 end CrossModalSemigroupClosure

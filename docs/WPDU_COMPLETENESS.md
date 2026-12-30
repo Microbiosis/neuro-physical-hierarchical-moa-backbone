@@ -173,7 +173,7 @@ python -B tests/check_wpdu_completeness.py --device cpu
 python -B tests/check_wpdu_completeness.py --device cuda
 python -B -m pytest -p no:cacheprovider -q --disable-warnings tests
 python -B smoke_test.py
-python -B hybrid_moa_vl_operator_suite/audit/operator_independence_verification.py --check-log docs/operator_independence_2026-12-20.log
+python -B tests/audit/operator_independence_verification.py --check-log docs/operator_independence_2026-12-28.log
 python -B formal/verify_operator_goals.py --coverage --gates --half --scores --spin --archive docs/operator_independence_2026-12-20.log
 python -B tests/check_operator_coverage.py --full-spin
 ```
@@ -186,6 +186,6 @@ python -B tests/check_operator_coverage.py --full-spin
 
 主项目的 `--half` 针对光学算子的半精度偏振回退。按[分支定义](../formal/OperatorCoverage.lean#L28-L49)，半径小于 `1/16384` 时取固定方向和零切向量，等于阈值时进入正常分支。[单位方向与半角相位的局部导数上界](../formal/OperatorCoverage.lean#L173-L204)分别为输入扰动范数的 16384 倍和 8192 倍。[阈值处可能跳变](../formal/OperatorCoverage.lean#L69-L76)，上述分支内的界不能保证跨过阈值连续，也不能保证任意上游梯度都可写回半精度。这一结论不覆盖 WPDU 的混合精度傅里叶变换。
 
-P42 的[内部检查](../hybrid_moa_vl_operator_suite/spin_chirality/ks_omega.py)会核对动量网格、6×5 个色散值和 7×6 个能隙值。严格模式还要拒绝漏项、重复项、无有效残差和非有限残差，详见[历史缺口和复验条件](OPERATOR_VERIFICATION_GAPS.md#dispersion)。这些项目用于确认新模块接入后原有检查仍有效，未计入 WPDU 的 167 条声明。
+P42 的[内部检查](../tests/physics_checks/spin_chirality/ks_omega.py)会核对动量网格、6×5 个色散值和 7×6 个能隙值。严格模式还要拒绝漏项、重复项、无有效残差和非有限残差，详见[历史缺口和复验条件](OPERATOR_VERIFICATION_GAPS.md#dispersion)。这些项目用于确认新模块接入后原有检查仍有效，未计入 WPDU 的 167 条声明。
 
 串行运行 `tests/check_operator_coverage.py --full-spin` 再次得到 45 项真实自检、298 个残差。半精度梯度、严格自检、隔离方式和子进程结果判定四组检查全部通过。删除 P42，或者把结果替换为空字典、仅含幅度的字典、达到阈值的残差或 NaN 时，严格模式均拒绝通过。

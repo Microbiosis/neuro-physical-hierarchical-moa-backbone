@@ -937,7 +937,7 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
         """按宿主平台编译共享库，并绑定数组及张量接口。"""
         src_hash = hashlib.sha256(c_source.encode("utf-8")).hexdigest()
         host_isa_desc = cls.detect_host_cpu_isa()
-        cc_bin = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        cc_bin = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shutil.which("zig")
 
         if cc_bin is not None:
           try:
@@ -965,7 +965,8 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
             so_path = os.path.abspath(os.path.join(stage_subdir, filename))
             with open(c_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(c_source)
-            cmd = [cc_bin, *flags, "bootstrap_kernel.c", "-o", filename, *libs]
+            cc_cmd = [cc_bin, "cc"] if os.path.basename(cc_bin).lower().startswith("zig") else [cc_bin]
+            cmd = [*cc_cmd, *flags, "bootstrap_kernel.c", "-o", filename, *libs]
             subprocess.run(cmd, cwd=stage_subdir, check=True, capture_output=True, timeout=60)
 
             with open(so_path, "rb") as bf:
@@ -1191,6 +1192,8 @@ BOOTSTRAP_API void c_cpu_gpu_bootstrap_backward(
                 hyperparams=hp_tuple,
             )
           except (subprocess.SubprocessError, OSError, AttributeError) as exc:
+            if os.environ.get("MOA_BOOTSTRAP_STRICT_NATIVE") == "1":
+                raise
             detail = (getattr(exc, "stderr", b"") or b"").decode(errors="replace")[-1024:]
             warnings.warn(
                 f"Native bootstrap stage {stage_id} compilation failed "

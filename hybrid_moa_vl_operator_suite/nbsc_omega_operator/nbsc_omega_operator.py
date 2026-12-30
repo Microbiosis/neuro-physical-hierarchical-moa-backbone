@@ -532,3 +532,5 @@ class NBSCOperator(_NBSC_MODULE_BASE):
 # ==============================================================================
 # Standalone verification suite
 # ==============================================================================
+
+SUPPORTS_TRITON: bool = False
