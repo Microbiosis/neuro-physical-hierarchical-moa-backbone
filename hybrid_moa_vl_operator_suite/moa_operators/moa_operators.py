@@ -1158,7 +1158,7 @@ if HAS_TORCH:
             lam_norm: float = 0.35,
         ) -> torch.Tensor:
             ctx.lam_norm = lam_norm
-            if HAS_TRITON and v_vis.is_cuda:
+            if HAS_TRITON and v_vis.is_cuda and v_vis.shape[-1] <= 1024:
                 B, L, D = v_vis.shape
                 num_rows = B * L
                 block_d = triton.next_power_of_2(D)
