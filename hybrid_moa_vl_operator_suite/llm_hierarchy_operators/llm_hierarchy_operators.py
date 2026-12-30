@@ -1032,6 +1032,30 @@ if HAS_TORCH:
                 lc = k_all.shape[1]
                 cache = {"k": k_all, "v": v_all, "length": lc}
 
+            # 增量解码（cache_len > 0）CUDA 融合 SDPA 路径：免除 O(L*Lc) 显存物化
+            if (
+                x.is_cuda
+                and cache_len > 0
+                and attention_mask is None
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and hasattr(F, "scaled_dot_product_attention")
+            ):
+                q_sdpa = q.transpose(1, 2)  # (B, H, L, hd)
+                k_sdpa = k_all.transpose(1, 2)  # (B, Hk, Lc, hd)
+                v_sdpa = v_all.transpose(1, 2)  # (B, Hk, Lc, hd)
+                if rep > 1:
+                    k_sdpa = k_sdpa[:, :, None, :, :].expand(b, hk, rep, lc, hd).reshape(b, h, lc, hd)
+                    v_sdpa = v_sdpa[:, :, None, :, :].expand(b, hk, rep, lc, hd).reshape(b, h, lc, hd)
+                if l == 1:
+                    a_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, is_causal=False)
+                else:
+                    qpos_s = torch.arange(l, device=x.device) + (lc - l)
+                    mpos_s = torch.arange(lc, device=x.device)
+                    causal_allow = mpos_s[None, :] <= qpos_s[:, None]
+                    a_sdpa = F.scaled_dot_product_attention(q_sdpa, k_sdpa, v_sdpa, attn_mask=causal_allow)
+                y = a_sdpa.transpose(1, 2).reshape(b, l, d) @ self.w_o
+                return y, cache
+
             # 零拷贝 5D GQA 广播计算（不调用 repeat_interleave 展开 KV 缓存）
             q_gqa = q.view(b, l, hk, rep, hd)
             scores = torch.einsum("blhrd,bmhd->bhrlm", q_gqa, k_all) / math.sqrt(float(hd))
