@@ -1771,10 +1771,12 @@ class DeepSpeedZeROCompatibleWrapper:
         dp_group: Optional[Any] = None,
         num_ranks: Optional[int] = None,
         rank: Optional[int] = None,
+        shard_p_grad: bool = False,
     ):
         self.block = block
         self.zero_stage = zero_stage
         self.dp_group = dp_group
+        self.shard_p_grad = bool(shard_p_grad)
 
         if num_ranks is not None and num_ranks < 1:
             raise ValueError(f"num_ranks must be positive, got {num_ranks}")
@@ -1794,7 +1796,7 @@ class DeepSpeedZeROCompatibleWrapper:
                     f"Configured rank {rank} does not match runtime rank {runtime_rank}"
                 )
 
-        self.world_size = num_ranks if num_ranks is not None else (runtime_world_size or 4)
+        self.world_size = num_ranks if num_ranks is not None else (runtime_world_size or 1)
         self.rank = rank if rank is not None else (runtime_rank or 0)
         if self.rank < 0 or self.rank >= self.world_size:
             raise ValueError(f"rank must be in [0, {self.world_size}), got {self.rank}")
@@ -1823,8 +1825,8 @@ class DeepSpeedZeROCompatibleWrapper:
     )
 
     def _checkpoint_layout(self):
-        if not HAS_TORCH or not isinstance(self.block, nn.Module) or self.zero_stage != 3:
-            raise ValueError("Partition checkpoints require a PyTorch ZeRO-3 module")
+        if not HAS_TORCH or not isinstance(self.block, nn.Module) or self.zero_stage not in (1, 2, 3):
+            raise ValueError("Partition checkpoints require a PyTorch ZeRO (stage 1/2/3) module")
         params = dict(self.block.named_parameters())
         keys = {id(p): k for k, p in params.items()}
         aliases = {k: keys[id(p)] for k, p in self.block.named_parameters(remove_duplicate=False)
@@ -2193,16 +2195,21 @@ class DeepSpeedZeROCompatibleWrapper:
                 if use_dist:
                     dist.all_reduce(padded_g, group=self.dp_group)
                 full_g = padded_g[:total].view(meta["shape"]).clone()
-                p.grad = full_g
+                local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
+                p.ds_opt_shard_slice = slice(self.rank * chunk, (self.rank + 1) * chunk)
+                p.ds_opt_grad_shard = local_g
                 if self.zero_stage == 2:
-                    local_g = padded_g[self.rank * chunk : (self.rank + 1) * chunk].clone()
                     p.ds_grad_shard = local_g
                     grad_shards[name] = local_g
+                    p.grad = local_g if self.shard_p_grad else full_g
                 else:
+                    # ZeRO-1: expose 1/N optimizer-state shard in ds_opt_grad_shard while
+                    # keeping full_g in p.grad for standard non-sharded optimizer compatibility.
                     p.ds_grad_shard = full_g
                     grad_shards[name] = full_g
-                p._ds_reduced_grad_ref = full_g
-                p._ds_reduced_grad_version = full_g._version
+                    p.grad = full_g
+                p._ds_reduced_grad_ref = p.grad
+                p._ds_reduced_grad_version = p.grad._version
                 continue
 
             if use_dist and reduce_scatter is not None:
@@ -2332,10 +2339,27 @@ class _DistributedSequenceParallelAutogradFn(torch.autograd.Function if HAS_TORC
             q_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
             p_in = torch.empty((B, dh), dtype=x_local.dtype, device=x_local.device)
             src_global = _resolve_sp_peer_rank(sp_group, rank - 1)
-            req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
-            req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
-            req_rq.wait()
-            req_rp.wait()
+            if x_local.is_cuda and hasattr(torch.cuda, "Stream"):
+                comm_stream = torch.cuda.Stream(device=x_local.device)
+                with torch.cuda.stream(comm_stream):
+                    if hasattr(dist, "batch_isend_irecv") and hasattr(dist, "P2POp"):
+                        ops = [
+                            dist.P2POp(dist.irecv, q_in, src_global, group=sp_group),
+                            dist.P2POp(dist.irecv, p_in, src_global, group=sp_group),
+                        ]
+                        for r in dist.batch_isend_irecv(ops):
+                            r.wait()
+                    else:
+                        req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
+                        req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
+                        req_rq.wait()
+                        req_rp.wait()
+                torch.cuda.current_stream(x_local.device).wait_stream(comm_stream)
+            else:
+                req_rq = dist.irecv(q_in, src=src_global, group=sp_group)
+                req_rp = dist.irecv(p_in, src=src_global, group=sp_group)
+                req_rq.wait()
+                req_rp.wait()
         else:
             q_in = q_in_prev
             p_in = p_in_prev
