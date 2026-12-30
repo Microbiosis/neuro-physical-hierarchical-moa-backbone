@@ -874,7 +874,7 @@ if HAS_TORCH:
             beta_vmpfc: float,
         ) -> torch.Tensor:
             ctx.beta_vmpfc = beta_vmpfc
-            if HAS_TRITON and x_sens.is_cuda:
+            if HAS_TRITON and x_sens.is_cuda and x_sens.shape[-1] <= 1024:
                 B, L, D = x_sens.shape
                 num_rows = B * L
                 block_d = triton.next_power_of_2(D)
