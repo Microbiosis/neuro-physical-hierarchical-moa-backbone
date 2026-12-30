@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import warnings
 
 import numpy as np
 
@@ -43,8 +44,8 @@ def _cjk_family(path):
         f = ft2font.FT2Font(path)
         if 0x4E00 in f.get_charmap():        # '一'
             return f.family_name
-    except Exception:  # noqa: BLE001
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        warnings.warn(f"viz/render_film.py optional font/probe warning: {exc}", RuntimeWarning, stacklevel=2)
     return None
 
 
@@ -84,8 +85,8 @@ def _register_cjk_font():
             if fam:
                 font_manager.fontManager.addfont(r)
                 return fam
-    except Exception:  # noqa: BLE001
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        warnings.warn(f"viz/render_film.py optional font/probe warning: {exc}", RuntimeWarning, stacklevel=2)
     return None
 
 
