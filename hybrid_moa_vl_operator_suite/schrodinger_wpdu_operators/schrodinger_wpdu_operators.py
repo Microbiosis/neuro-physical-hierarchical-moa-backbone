@@ -19,6 +19,7 @@ modules without PyTorch raises a clear `ImportError`.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Literal
@@ -783,6 +784,14 @@ class UnitarySchrodingerOperator(_MODULE_BASE):
     ) -> SchrodingerOutput:
         """Evolve a 1D or 2D wave field unitarily and return SchrodingerOutput."""
         fmt = self.cfg.complex_format
+        orig_dtype = psi.dtype
+        low_prec_real = orig_dtype in (torch.float16, torch.bfloat16)
+        low_prec_complex = hasattr(torch, "complex32") and orig_dtype == torch.complex32
+        needs_fp32_guard = low_prec_real or low_prec_complex
+        if low_prec_real:
+            psi = psi.float()
+        elif low_prec_complex:
+            psi = psi.to(torch.complex64)
         if fmt == "complex" and not torch.is_complex(psi):
             psi = pack_wave(psi, None, "complex")
 
@@ -831,15 +840,22 @@ class UnitarySchrodingerOperator(_MODULE_BASE):
             raise ValueError(
                 f"n_steps must be a non-negative integer, got {n_steps!r}."
             )
-        psi_cur = psi
-        for _ in range(n_steps):
-            psi_cur = self._strang_split_step(
-                psi_cur, v_ext, kinetic_disp, dt, kerr_g, layout
-            )
+        autocast_ctx = (
+            torch.autocast(device_type=psi.device.type, enabled=False)
+            if (needs_fp32_guard and hasattr(torch, "autocast") and psi.device.type in ("cpu", "cuda"))
+            else contextlib.nullcontext()
+        )
+        with autocast_ctx:
+            psi_cur = psi
+            for _ in range(n_steps):
+                psi_cur = self._strang_split_step(
+                    psi_cur, v_ext, kinetic_disp, dt, kerr_g, layout
+                )
 
         norm_out = _wave_l2_norm(psi_cur, fmt, layout)
+        out_psi = psi_cur.to(orig_dtype) if (needs_fp32_guard and fmt == "real_imag") else psi_cur
         return SchrodingerOutput(
-            psi=psi_cur,
+            psi=out_psi,
             born_prob=_wave_prob_density(psi_cur, fmt),
             norm_drift=(norm_out - norm_in).abs().max(),
             v_ext=v_ext,
