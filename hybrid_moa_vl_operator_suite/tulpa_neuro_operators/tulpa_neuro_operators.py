@@ -868,7 +868,7 @@ if HAS_TORCH:
             lambda_sat: float,
         ) -> torch.Tensor:
             ctx.lambda_sat = lambda_sat
-            if HAS_TRITON and h_host.is_cuda:
+            if HAS_TRITON and h_host.is_cuda and h_host.shape[-1] <= 1024:
                 B, L, D, P = t_tulpa.shape
                 num_rows = B * L
                 block_d = triton.next_power_of_2(D)
