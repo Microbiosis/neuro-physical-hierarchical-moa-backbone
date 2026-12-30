@@ -813,7 +813,7 @@ def verify_first_principles_torch_blocks_independence(device="cpu", *, calibrate
             ops.SplitStepSchrodingerTidalBlock(ops.SplitStepSchrodingerConfig(d_model=width)),
             ops.LindbladBlochResourceBlock(ops.LindbladBlochResourceConfig(d_model=width)),
             ops.SpinalCPGReflexODEBlock(ops.SpinalCPGReflexODEConfig(d_model=width)),
-            ops.DelayedCorticospinalChaoticODEBlock(ops.DelayedCorticospinalODEConfig(d_model=width)),
+            ops.DelayedCorticospinalChaoticODEBlock(ops.DelayedCorticospinalChaoticODEConfig(d_model=width)),
             ops.CorticolimbicBistableMemoryBlock(ops.CorticolimbicBistableMemoryConfig(d_model=width)),
             ops.TwoCompartmentDendriticFHNBlock(ops.TwoCompartmentDendriticFHNConfig(d_model=width)),
             ops.ActiveInferenceMultiAgentBlock(ops.ActiveInferenceMultiAgentConfig(d_model=width)),
@@ -1231,3 +1231,13 @@ if __name__ == "__main__":
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(f"隔离记录与当前源码一致，共 {len(STANDALONE_OPERATOR_FILES)} 项")
+
+# Explicit Dim II-V coverage boundary registry (audit item #20):
+# Dim I covers all 38+ isolated modules; Dim II-V analytical orthogonality currently
+# benchmarks the 14 legacy analytical operators while tracking newer operator families below.
+DIM_2_TO_5_UNCOVERED_FAMILIES = (
+    "schrodinger_wpdu_operators",
+    "nbsc_omega_operator",
+    "spin_chirality",
+    "payload",
+)
